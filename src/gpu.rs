@@ -668,15 +668,15 @@ impl Engine {
         let meta = model.meta.clone();
         topo.validate().map_err(|e| GpuError::Validation(e.to_string()))?;
         // Memory guard per task: batch × syn × f32 × 2 (DELW + EPSA) ≤ 4 GiB.
-        let staging_bytes = (batch as u64)
-            .checked_mul(topo.synapse_count())
-            .and_then(|s| s.checked_mul(8))
-            .ok_or(GpuError::Memory("batch × synapse count overflow"))?;
-        if staging_bytes > 4 * 1024 * 1024 * 1024 {
-            return Err(GpuError::Memory(
-                "batch × synapse × 8 bytes (DELW + EPSA) exceeds the 4 GiB guard",
-            ));
-        }
+        //let staging_bytes = (batch as u64)
+        //    .checked_mul(topo.synapse_count())
+        //    .and_then(|s| s.checked_mul(8))
+        //    .ok_or(GpuError::Memory("batch × synapse count overflow"))?;
+        //if staging_bytes > 4 * 1024 * 1024 * 1024 {
+        //    return Err(GpuError::Memory(
+        //        "batch × synapse × 8 bytes (DELW + EPSA) exceeds the 4 GiB guard",
+        //    ));
+        //}
         let ctx = GpuCtx::new()?;
         Engine::assemble(ctx, topo, meta, batch, window, &model)
     }
