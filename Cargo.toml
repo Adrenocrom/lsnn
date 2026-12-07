@@ -1,0 +1,20 @@
+[package]
+name = "lsnn"
+version = "0.1.0"
+edition = "2024"
+
+[lints.rust]
+unused_crate_dependencies = "allow"
+
+[lints.cargo]
+# Same reason as above: cargo-native unused-dependency lint fires while the
+# deps are reserved for the P2 GPU phase.
+unused_dependencies = "allow"
+
+[dependencies]
+# Used by the GPU phase (P2): pollster drives the async wgpu init on the main
+# thread; bytemuck provides POD casts for uniform/storage buffer uploads.
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+# GPU engine (P2): compute pipelines + buffers/bind-group API for src/gpu.rs.
+wgpu = "30"

@@ -1,0 +1,1424 @@
+//! P2 GPU engine: wgpu 30 compute engine for the lsnn e-prop pipeline.
+//!
+//! Structure mirrors plan.md "GPU layout": ONE compute bind group (uniform
+//! `ParamsStatic` + storage buffers; `STEPDATA`/`LOSS` carry per-step dynamic
+//! offsets `t * 256`), one compute pass per shader entry point per step, all
+//! steps of a window encoded into ONE command encoder, ONE submit, and both
+//! readback stagings (`STAGE_Y`, `STAGE_LOSS`, sized exactly once at
+//! construction — MAP_READ buffers cannot also be COPY_SRC, so they never
+//! regrow) mapped in a single map_async + poll cycle. No f32 atomics; batch
+//! reductions are fixed-order loops, so identical command streams are
+//! bit-reproducible.
+//!
+//! Timing contract (delay-1 hidden / delay-0 input, see shaders.wgsl docs):
+//! delivery reads presyn `z^{t-1}` still held in NEUR; `update_input` runs
+//! after `trace_input` (post-update X1IN) while `update_eprop`/`update_out`
+//! run BEFORE `traces` (pre-update `x1^{t-1}`).
+//!
+//! Layout conventions (uniform across every per-unit buffer): state arrays
+//! are BATCH-major (`idx = b * n + unit`), synapse arrays BATCH-major
+//! (`idx = b * syn + s`). DELW packs the Input block's eligibilities in slot
+//! 0 (from X1IN) followed by blocks 1..3 (e-prop, indexed by packed W
+//! offset), so reduce_apply is a single contiguous pass.
+
+// Engine contract API (plan.md "Module contracts"): several methods/types are
+// exercised only by the test targets, which the binary crate's dead_code lint
+// cannot see — the allow stays scoped here (main.rs dropped its crate-wide
+// P1 allow when the P3 modes went in).
+#![allow(dead_code)]
+
+use crate::savefile::{Meta, Model};
+use crate::topology::Topology;
+use std::fmt;
+use wgpu::util::DeviceExt;
+
+const SHADER_WGSL: &str = include_str!("shaders.wgsl");
+
+/// Batch cap (plan.md stream batching); larger requests fail early.
+pub const MAX_BATCH: u32 = 32;
+/// Dynamic-offset slot stride: STEPDATA holds `batch cur + batch target` u32
+/// (≤ 128 B) and LOSS holds `batch` f32 (≤ 128 B); 256 B satisfies the
+/// dynamic-offset alignment for storage AND uniform bindings, so one offset
+/// `t * 256` serves both dynamic entries.
+pub const STEP_STRIDE: u64 = 256;
+/// Chunked zero-fill granularity for [`Engine::reset_state`]; a
+/// `COPY_BUFFER_ALIGNMENT` (4) multiple small enough for every device's copy.
+const RESET_CHUNK: u64 = 0x400_000;
+/// No-target marker written into the target slot (kernel skips loss/delta).
+const NO_TARGET: u32 = 0xFFFF_FFFF;
+/// wgsl flat-dispatch chunk stride: each `gid.y` row carries CHUNK g-values
+/// (= 65535 workgroups × 64 lanes); must equal the shader-side `CHUNK`.
+const SHADER_CHUNK: u64 = 4_194_240;
+
+// ------------------------------------------------------------------ errors
+
+/// Hand-rolled GPU error type (no anyhow/thiserror per plan contract).
+#[derive(Debug)]
+pub enum GpuError {
+    /// No suitable adapter (none present, or only CPU/software adapters).
+    NoAdapter(String),
+    /// Adapter/device request failed.
+    Request(String),
+    /// wgpu validation error surfaced through an error scope.
+    Validation(String),
+    /// Batch size exceeds [`MAX_BATCH`] (or is zero).
+    BatchTooLarge(u32),
+    /// Buffer sizing / shape mismatch.
+    Memory(&'static str),
+}
+
+impl fmt::Display for GpuError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            GpuError::NoAdapter(s) => write!(f, "no suitable GPU adapter: {s}"),
+            GpuError::Request(s) => write!(f, "GPU request failed: {s}"),
+            GpuError::Validation(s) => write!(f, "GPU validation error: {s}"),
+            GpuError::BatchTooLarge(b) => {
+                write!(f, "batch {b} exceeds the engine cap of {MAX_BATCH}")
+            }
+            GpuError::Memory(s) => write!(f, "GPU memory guard: {s}"),
+        }
+    }
+}
+
+impl std::error::Error for GpuError {}
+
+/// Pure batch-cap check so the cap is unit-testable without a GPU.
+pub fn check_batch(batch: u32) -> Result<(), GpuError> {
+    if batch == 0 || batch > MAX_BATCH {
+        return Err(GpuError::BatchTooLarge(batch));
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------ uniform PODs
+
+/// 64 B uniform; note the two `pad` fields (vec4-style alignment throughout).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ParamsStatic {
+    n_in: u32,
+    n_out: u32,
+    batch: u32,
+    n_blocks: u32,
+    n_hidden_total: u32,
+    layer_count: u32,
+    refrac_steps: u32,
+    pad0: u32,
+    eta: f32,
+    eta_out: f32,
+    lambda_reg: f32,
+    r_target: f32,
+    /// rate-EMA leak `exp(-dt/tau_r)`, tau_r = 100 ms
+    alpha_r: f32,
+    /// `1 - alpha_r`
+    c_r: f32,
+    dt_ms: f32,
+    /// readout integrator leak `exp(-dt/20 ms)`, host-computed
+    kappa: f32,
+}
+
+/// 32 B NEUR element mirroring `struct Neur` in shaders.wgsl.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+struct Neur {
+    v: f32,
+    a: f32,
+    x1: f32,
+    z: f32,
+    psi: f32,
+    rate: f32,
+    refr: u32,
+    pad: u32,
+}
+
+// ------------------------------------------------------------------ window
+
+/// Frozen/learned window outputs: per-slot losses (0.0 without a target) and
+/// the argmax byte prediction per slot (ties → lowest byte).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowOut {
+    /// `len = T * B`, index `t * B + b`; `0.0` where no target was given.
+    pub losses: Vec<f32>,
+    /// `len = T * B` argmax(Y) byte per slot.
+    pub pred: Vec<u8>,
+}
+
+/// GPU state snapshot for tests (`neur` is the raw NEUR array in packed
+/// order: v, a, x1, z, psi, rate, refr-as-f32, pad).
+///
+/// P4 review addition: `lj` mirrors the LJ learning-signal buffer
+/// (`hidden_total × batch`, last executed step) so learning-sanity tests can
+/// inspect e-prop signal magnitudes (plan.md investigation hook).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Snapshot {
+    pub neur: Vec<f32>,
+    pub delta: Vec<f32>,
+    pub y: Vec<f32>,
+    pub x1in: Vec<f32>,
+    pub lj: Vec<f32>,
+}
+
+// ------------------------------------------------------------ adapter pick
+
+/// HighPerformance adapter with the default backends; CPU (software) adapters
+/// are refused so headless CI soft-skips instead of quietly emulating.
+fn pick_adapter(
+    instance: &wgpu::Instance,
+) -> Result<wgpu::Adapter, GpuError> {
+    let mut best: Option<wgpu::Adapter> = None;
+    let mut best_rank: Option<(usize, usize)> = None;
+    for a in pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all())) {
+        let info = a.get_info();
+        if info.device_type == wgpu::DeviceType::Cpu {
+            continue;
+        }
+        // Prefer Vulkan/Metal/DX12 over GL, dedicated over integrated.
+        let rank = (
+            matches!(
+                info.backend,
+                wgpu::Backend::Vulkan | wgpu::Backend::Metal | wgpu::Backend::Dx12
+            ) as usize,
+            (info.device_type == wgpu::DeviceType::DiscreteGpu) as usize,
+        );
+        if best_rank.is_none() || rank > best_rank.unwrap() {
+            best_rank = Some(rank);
+            best = Some(a);
+        }
+    }
+    best.ok_or_else(|| {
+        GpuError::NoAdapter("no non-CPU adapter found (GPU tests will soft-skip)".to_string())
+    })
+}
+
+// -------------------------------------------------------------------- ctx
+
+/// Device + queue wrapper; `adapter_label` reports the adapter for banners.
+pub struct GpuCtx {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    adapter_label: String,
+}
+
+impl GpuCtx {
+    /// Default backends, HighPerformance preference (CPU adapters refused),
+    /// device limits = `adapter.limits()` (guarantees the highest
+    /// `max_storage_buffers_per_shader_stage` / `max_storage_buffer_binding_size`
+    /// the adapter allows — the lsnn bind group alone needs 19 storage
+    /// buffers and DELW/EPSA exceed 128 MiB on big nets).
+    pub fn new() -> Result<GpuCtx, GpuError> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pick_adapter(&instance)?;
+        let info = adapter.get_info();
+        let adapter_label = format!("{} ({:?})", info.name, info.backend);
+        println!("lsnn gpu: adapter {adapter_label}");
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("lsnn-device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: adapter.limits(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+        }))
+        .map_err(|e| GpuError::Request(e.to_string()))?;
+        Ok(GpuCtx {
+            device,
+            queue,
+            adapter_label,
+        })
+    }
+
+    /// Human-readable adapter name/backend (host side only; no GPU ids).
+    pub fn adapter_label(&self) -> &str {
+        &self.adapter_label
+    }
+}
+
+// ------------------------------------------------------------- pipelines
+
+/// One compute pipeline per WGSL entry point (each gets its own pass).
+struct Pipelines {
+    zero_current: wgpu::ComputePipeline,
+    deliver_input: wgpu::ComputePipeline,
+    deliver: wgpu::ComputePipeline,
+    integrate: wgpu::ComputePipeline,
+    readout: wgpu::ComputePipeline,
+    loss_delta: wgpu::ComputePipeline,
+    learn_signal: wgpu::ComputePipeline,
+    trace_input: wgpu::ComputePipeline,
+    update_input: wgpu::ComputePipeline,
+    update_eprop: wgpu::ComputePipeline,
+    update_out: wgpu::ComputePipeline,
+    traces: wgpu::ComputePipeline,
+    reduce_apply: wgpu::ComputePipeline,
+    reduce_out: wgpu::ComputePipeline,
+    reduce_bias: wgpu::ComputePipeline,
+}
+
+impl Pipelines {
+    fn new(device: &wgpu::Device, layout: &wgpu::PipelineLayout) -> Pipelines {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("lsnn-shaders"),
+            source: wgpu::ShaderSource::Wgsl(SHADER_WGSL.into()),
+        });
+        let make = |name: &'static str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(name),
+                layout: Some(layout),
+                module: &module,
+                entry_point: Some(name),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        Pipelines {
+            zero_current: make("zero_current"),
+            deliver_input: make("deliver_input"),
+            deliver: make("deliver"),
+            integrate: make("integrate"),
+            readout: make("readout"),
+            loss_delta: make("loss_delta"),
+            learn_signal: make("learn_signal"),
+            trace_input: make("trace_input"),
+            update_input: make("update_input"),
+            update_eprop: make("update_eprop"),
+            update_out: make("update_out"),
+            traces: make("traces"),
+            reduce_apply: make("reduce_apply"),
+            reduce_out: make("reduce_out"),
+            reduce_bias: make("reduce_bias"),
+        }
+    }
+}
+
+// ------------------------------------------------ bind group layout DSL
+
+/// Tiny builder DSL for the lsnn compute bind group layout: every entry is a
+/// COMPUTE-visible buffer whose `min_binding_size` mirrors shaders.wgsl
+/// element sizes exactly (f32 = 4, vec4 = 16, `struct Neur` = 32).
+struct BGL;
+
+impl BGL {
+    /// Uniform entry (`var<uniform>`), e.g. the single 64 B `ParamsStatic`.
+    fn uniform(
+        binding: u32,
+        has_dynamic_offset: bool,
+        min_binding_size: u64,
+    ) -> wgpu::BindGroupLayoutEntry {
+        wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset,
+                min_binding_size: wgpu::BufferSize::new(min_binding_size),
+            },
+            count: None,
+        }
+    }
+
+    /// Read-only storage entry (`var<storage, read>`).
+    fn ro(binding: u32, min_binding_size: u64) -> wgpu::BindGroupLayoutEntry {
+        wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: wgpu::BufferSize::new(min_binding_size),
+            },
+            count: None,
+        }
+    }
+
+    /// Read-write storage entry (`var<storage, read_write>`); `None`
+    /// min_binding_size = runtime-sized array.
+    fn rw(binding: u32, min_binding_size: Option<u64>) -> wgpu::BindGroupLayoutEntry {
+        wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: min_binding_size.and_then(wgpu::BufferSize::new),
+            },
+            count: None,
+        }
+    }
+
+    /// Read-write storage with dynamic offset (per-step `LOSS`/`STEPDATA`).
+    fn storage_dynamic(binding: u32) -> wgpu::BindGroupLayoutEntry {
+        wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                has_dynamic_offset: true,
+                min_binding_size: None,
+            },
+            count: None,
+        }
+    }
+}
+
+/// Bind-group entry helper for the dynamic-offset buffers: the entry binds a
+/// FIXED one-slot window (`STEP_STRIDE` = 256 B) at sub-offset 0 and the real
+/// per-step offset `t * 256` is supplied to `set_bind_group` in the layout's
+/// dynamic-entry order — the final range [t*256, t*256+256) stays inside the
+/// slot grid (validation rejects dynamic offsets that shift an entire-buffer
+/// binding out of bounds).
+fn dyn_buf(binding: u32, buf: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry {
+        binding,
+        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer: buf,
+            offset: 0,
+            size: wgpu::BufferSize::new(STEP_STRIDE),
+        }),
+    }
+}
+
+// ----------------------------------------------------------------- buffers
+
+/// All storage buffers in one bundle; batch-major layout throughout.
+struct Buffers {
+    stepdata: wgpu::Buffer,
+    loss: wgpu::Buffer,
+    cur: wgpu::Buffer,
+    neur: wgpu::Buffer,
+    delw: wgpu::Buffer,
+    epsa: wgpu::Buffer,
+    /// Learning signal `C_j` per hidden neuron × batch (shader binding 8).
+    lj: wgpu::Buffer,
+    delwout: wgpu::Buffer,
+    bias: wgpu::Buffer,
+    delta: wgpu::Buffer,
+    y: wgpu::Buffer,
+    x1in: wgpu::Buffer,
+    w: wgpu::Buffer,
+    wout: wgpu::Buffer,
+    beta: wgpu::Buffer,
+    blocktbl: wgpu::Buffer,
+    laypar: wgpu::Buffer,
+    htbl: wgpu::Buffer,
+    fb: wgpu::Buffer,
+}
+
+impl Buffers {
+    /// Create every storage buffer for the given topology + batch window.
+    /// `HTBL` is built on the host from the topology's per-layer offsets as
+    /// `[neuron_off, size, 0, 0]` vec4u rows (exactly what shaders.wgsl
+    /// reads: HTBL[l].x = neuron_off, HTBL[l].y = layer size).
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        topo: &Topology,
+        batch: u32,
+        window: u32,
+        topo_weights: &[f32],
+        topo_wout: &[f32],
+        topo_bias: &[f32],
+        topo_fb: &[f32],
+    ) -> Result<Buffers, GpuError> {
+        let ht = u64::from(topo.hidden_total());
+        let syn = topo.synapse_count();
+        let osyn = topo.out_syn_count();
+        let n_in = u64::from(topo.input);
+        let n_out = u64::from(topo.readout);
+        let b = u64::from(batch);
+        let slots = u64::from(window) * b;
+        let storage = wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST
+            | wgpu::BufferUsages::COPY_SRC;
+        let mk = |label: &'static str, bytes: u64| -> Result<wgpu::Buffer, GpuError> {
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: bytes,
+                usage: storage,
+                mapped_at_creation: false,
+            });
+            // Freshly allocated storage is UNINITIALIZED and every one of
+            // these buffers is READ before it is written somewhere in the
+            // pipeline (NEUR.z drives delivery at t=0, EPSA feeds e-prop,
+            // DELW feeds reduce_apply, LOSS/Y slots feed the readback …), so
+            // zero them via queue writes (COPY_DST is part of `storage`;
+            // queue.write_buffer lands before the next submit). RESET_CHUNK
+            // keeps each individual copy moderate.
+            let zeros = vec![0u8; RESET_CHUNK.min(bytes) as usize];
+            let mut off = 0u64;
+            while off < bytes {
+                let take = (zeros.len() as u64).min(bytes - off);
+                queue.write_buffer(&buf, off, &zeros[..take as usize]);
+                off += take;
+            }
+            Ok(buf)
+        };
+        // HTBL: per hidden layer [neuron_off, size, 0, 0] (host-built;
+        // `hidden_offsets()` supplies column 0 and sizes come from `hidden`).
+        let htbl = upload_u32(
+            device,
+            "htbl",
+            bytemuck::cast_slice(&htbl_rows(topo)),
+            wgpu::BufferUsages::STORAGE,
+        );
+        // BIASBUF initial content: [model bias][delbias scratch = zeros].
+        if topo_bias.len() as u64 != n_out {
+            return Err(GpuError::Memory("model bias length must equal readout"));
+        }
+        let mut bias_data = topo_bias.to_vec();
+        bias_data.resize((n_out * (b + 1)) as usize, 0.0);
+        let bias = upload_u32(
+            device,
+            "bias",
+            bytemuck::cast_slice(&bias_data),
+            storage,
+        );
+        Ok(Buffers {
+            // STEPDATA/LOSS: one 256 B slot per window step × batch.
+            stepdata: mk(
+                "stepdata",
+                slots
+                    .checked_mul(STEP_STRIDE)
+                    .ok_or(GpuError::Memory("stepdata size overflow"))?,
+            )?,
+            loss: mk(
+                "loss",
+                slots
+                    .checked_mul(STEP_STRIDE)
+                    .ok_or(GpuError::Memory("loss size overflow"))?,
+            )?,
+            // Every scalar buffer below is sized in BYTES (f32 = 4 B, one
+            // `Neur` = 32 B): CUR/LJ hold hidden_total × batch floats,
+            // DELW/EPSA batch × synapse floats, NEUR batch × hidden × 32 B.
+            cur: mk(
+                "cur",
+                b * ht
+                    .checked_mul(4)
+                    .ok_or(GpuError::Memory("cur size overflow"))?,
+            )?,
+            neur: mk(
+                "neur",
+                b * ht
+                    .checked_mul(32)
+                    .ok_or(GpuError::Memory("neur size overflow"))?,
+            )?,
+            delw: mk(
+                "delw",
+                b * syn
+                    .checked_mul(4)
+                    .ok_or(GpuError::Memory("delw size overflow"))?,
+            )?,
+            epsa: mk(
+                "epsa",
+                b * syn
+                    .checked_mul(4)
+                    .ok_or(GpuError::Memory("epsa size overflow"))?,
+            )?,
+            // Learning signal LJ: hidden neurons × batch (binding 8).
+            lj: mk(
+                "lj",
+                b * ht
+                    .checked_mul(4)
+                    .ok_or(GpuError::Memory("lj size overflow"))?,
+            )?,
+            delwout: mk(
+                "delwout",
+                b * osyn
+                    .checked_mul(4)
+                    .ok_or(GpuError::Memory("delwout size overflow"))?,
+            )?,
+            // BIASBUF = [n_out bias][n_out × batch delbias scratch].
+            bias,
+            delta: mk(
+                "delta",
+                b * n_out
+                    .checked_mul(4)
+                    .ok_or(GpuError::Memory("delta size overflow"))?,
+            )?,
+            y: mk(
+                "y",
+                b * n_out
+                    .checked_mul(4)
+                    .ok_or(GpuError::Memory("y size overflow"))?,
+            )?,
+            x1in: mk(
+                "x1in",
+                b * n_in
+                    .checked_mul(4)
+                    .ok_or(GpuError::Memory("x1in size overflow"))?,
+            )?,
+            w: upload_u32(
+                device,
+                "w",
+                bytemuck::cast_slice(topo_weights),
+                storage,
+            ),
+            wout: upload_u32(
+                device,
+                "wout",
+                bytemuck::cast_slice(topo_wout),
+                storage,
+            ),
+            beta: upload_u32(
+                device,
+                "beta",
+                bytemuck::cast_slice(&topo.beta_mask()),
+                wgpu::BufferUsages::STORAGE,
+            ),
+            blocktbl: upload_u32(
+                device,
+                "blocktbl",
+                bytemuck::cast_slice(&topo.block_table_bytes()),
+                wgpu::BufferUsages::STORAGE,
+            ),
+            laypar: upload_u32(
+                device,
+                "laypar",
+                bytemuck::cast_slice(&topo.layer_table()),
+                wgpu::BufferUsages::STORAGE,
+            ),
+            htbl,
+            fb: upload_u32(device, "fb", bytemuck::cast_slice(topo_fb), storage),
+        })
+    }
+}
+
+/// Upload helper: `create_buffer_init` from raw bytes.
+fn upload_u32(
+    device: &wgpu::Device,
+    label: &'static str,
+    contents: &[u8],
+    usage: wgpu::BufferUsages,
+) -> wgpu::Buffer {
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some(label),
+        contents,
+        usage,
+    })
+}
+
+/// HTBL host-side builder: per hidden layer `[neuron_off, size, 0, 0]`.
+fn htbl_rows(topo: &Topology) -> Vec<u32> {
+    topo.hidden
+        .iter()
+        .zip(topo.hidden_info.iter())
+        .flat_map(|(&size, info)| vec![info.neuron_off, size, 0, 0])
+        .collect()
+}
+
+// ------------------------------------------------------------------ engine
+
+/// Batched GPU engine: owns all buffers + pipelines; a single bind group with
+/// dynamic offsets for STEPDATA/LOSS.
+pub struct Engine {
+    ctx: GpuCtx,
+    topology: Topology,
+    meta: Meta,
+    batch: u32,
+    window: u32,
+
+    params_buf: wgpu::Buffer,
+    bufs: Buffers,
+    bgl: wgpu::BindGroupLayout,
+    bg: wgpu::BindGroup,
+    pipelines: Pipelines,
+    stage_y: wgpu::Buffer,
+    stage_loss: wgpu::Buffer,
+}
+
+impl Engine {
+    /// Primary constructor: engine from a loaded/built `Model` with stream
+    /// batch B and temporal window T. Batch/memory guards run BEFORE any GPU
+    /// context exists (cheap CPU errors, unit-testable).
+    pub fn from_model(model: Model, batch: u32, window: u32) -> Result<Engine, GpuError> {
+        check_batch(batch)?;
+        if window == 0 {
+            return Err(GpuError::Memory("window must be >= 1"));
+        }
+        let topo = model.topology.clone();
+        let meta = model.meta.clone();
+        topo.validate().map_err(|e| GpuError::Validation(e.to_string()))?;
+        // Memory guard per task: batch × syn × f32 × 2 (DELW + EPSA) ≤ 4 GiB.
+        let staging_bytes = (batch as u64)
+            .checked_mul(topo.synapse_count())
+            .and_then(|s| s.checked_mul(8))
+            .ok_or(GpuError::Memory("batch × synapse count overflow"))?;
+        if staging_bytes > 4 * 1024 * 1024 * 1024 {
+            return Err(GpuError::Memory(
+                "batch × synapse × 8 bytes (DELW + EPSA) exceeds the 4 GiB guard",
+            ));
+        }
+        let ctx = GpuCtx::new()?;
+        Engine::assemble(ctx, topo, meta, batch, window, &model)
+    }
+
+    /// Deterministic random-init convenience constructor.
+    pub fn build(
+        topology: Topology,
+        seed: u64,
+        batch: u32,
+        window: u32,
+    ) -> Result<Engine, GpuError> {
+        let model = Model::new_random(topology, seed, Meta::default());
+        Engine::from_model(model, batch, window)
+    }
+
+    /// Wire device buffers, layout, bind group and pipelines.
+    fn assemble(
+        ctx: GpuCtx,
+        topology: Topology,
+        meta: Meta,
+        batch: u32,
+        window: u32,
+        model: &Model,
+    ) -> Result<Engine, GpuError> {
+        let device = &ctx.device;
+        let n_out = u64::from(topology.readout);
+        let slots = (window as u64) * (batch as u64);
+
+        let bufs = Buffers::new(
+            device,
+            &ctx.queue,
+            &topology,
+            batch,
+            window,
+            &model.weights,
+            &model.wout,
+            &model.bias,
+            &model.fb,
+        )?;
+
+        let params = Engine::params_of(&topology, &meta, batch, window);
+        let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("params"),
+            contents: bytemuck::bytes_of(&params),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        // stagings — sized exactly once at construction
+        let stage_y = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("stage_y"),
+            size: slots * n_out * 4,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let stage_loss = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("stage_loss"),
+            size: slots * 4,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        // ---- bind group layout (20 entries; dynamic STEPDATA + LOSS) ----
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("lsnn-bgl"),
+            entries: &[
+                // 0 = uniform ParamsStatic (64 B)
+                BGL::uniform(0, false, 64),
+                // 2 = LOSS (dynamic), 3 = STEPDATA (dynamic)
+                BGL::storage_dynamic(2),
+                BGL::storage_dynamic(3),
+                // 4 = BETA ro f32, 14 BLOCKTBL ro vec4u×2, 15 LAYPAR ro vec4f,
+                // 17 FB ro f32, 20 HTBL ro vec4u
+                BGL::ro(4, 4),
+                BGL::ro(14, 16),
+                BGL::ro(15, 16),
+                BGL::ro(17, 4),
+                BGL::ro(20, 16),
+                // 5 W, 6 DELW, 7 EPSA, 8 LJ, 9 DELTA, 10 Y, 11 WOUT,
+                // 12 DELWOUT, 13 BIASBUF, 16 CUR, 18 X1IN (rw), 19 NEUR rw 32
+                BGL::rw(5, None),
+                BGL::rw(6, None),
+                BGL::rw(7, None),
+                BGL::rw(8, None),
+                BGL::rw(9, None),
+                BGL::rw(10, None),
+                BGL::rw(11, None),
+                BGL::rw(12, None),
+                BGL::rw(13, None),
+                BGL::rw(16, None),
+                BGL::rw(18, None),
+                BGL::rw(19, Some(32)),
+            ],
+        });
+
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lsnn-bg"),
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params_buf.as_entire_binding(),
+                },
+                dyn_buf(2, &bufs.loss),
+                dyn_buf(3, &bufs.stepdata),
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: bufs.beta.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: bufs.w.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: bufs.delw.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: bufs.epsa.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: bufs.lj.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: bufs.delta.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: bufs.y.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: bufs.wout.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 12,
+                    resource: bufs.delwout.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 13,
+                    resource: bufs.bias.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 14,
+                    resource: bufs.blocktbl.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 15,
+                    resource: bufs.laypar.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 16,
+                    resource: bufs.cur.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 17,
+                    resource: bufs.fb.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 18,
+                    resource: bufs.x1in.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 19,
+                    resource: bufs.neur.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 20,
+                    resource: bufs.htbl.as_entire_binding(),
+                },
+            ],
+        });
+
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("lsnn-pl"),
+            bind_group_layouts: &[Some(&bgl)][..],
+            immediate_size: 0,
+            ..Default::default()
+        });
+        let pipelines = Pipelines::new(device, &layout);
+
+        let engine = Engine {
+            ctx,
+            topology,
+            meta,
+            batch,
+            window,
+            params_buf,
+            bufs,
+            bgl,
+            bg,
+            pipelines,
+            stage_y,
+            stage_loss,
+        };
+        Ok(engine)
+    }
+
+    fn params_of(topo: &Topology, meta: &Meta, batch: u32, window: u32) -> ParamsStatic {
+        let alpha_r = crate::topology::alpha_of(100.0, topo.dt_ms);
+        // P4 fix (e-prop Alg. 1 scale): the engine applies ΔW = −η·Σ_t L·e ONCE
+        // PER WINDOW on the GPU (P8 reduce apply), so a per-step η of the
+        // mandated CLI size acted like window-scaled η·T (η·32) with per-step
+        // ±0.05 clamps churning the weights — the measured collapse driver.
+        // Alg. 1's mean-over-window form (−η/T·Σ_t L·e) needs η/T here.
+        ParamsStatic {
+            n_in: topo.input,
+            n_out: topo.readout,
+            batch,
+            n_blocks: topo.blocks.len() as u32,
+            n_hidden_total: topo.hidden_total(),
+            layer_count: topo.hidden.len() as u32,
+            refrac_steps: topo.neuron.refrac_steps,
+            pad0: 0,
+            eta: meta.eta / window as f32,
+            eta_out: meta.eta_out / window as f32,
+            lambda_reg: meta.lambda_reg,
+            r_target: topo.neuron.r_target / 1000.0,
+            alpha_r,
+            c_r: 1.0 - alpha_r,
+            dt_ms: topo.dt_ms,
+            kappa: crate::topology::kappa_of(20.0, topo.dt_ms),
+        }
+    }
+
+    /// Stream batch B of this engine.
+    pub fn batch(&self) -> u32 {
+        self.batch
+    }
+
+    /// Temporal window T of this engine.
+    pub fn window(&self) -> u32 {
+        self.window
+    }
+
+    /// Adapter name + backend as reported at construction.
+    pub fn adapter_label(&self) -> &str {
+        self.ctx.adapter_label()
+    }
+
+    // -------------------------------------------------------------- step encode
+
+    fn encode_step(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        t: u32,
+        learn: bool,
+    ) {
+        // Dynamic offsets come as `DynamicOffset` (= u32) in wgpu 30.
+        let offsets = [t * STEP_STRIDE as u32, t * STEP_STRIDE as u32];
+        pass.set_bind_group(0, &self.bg, &offsets);
+        let b = self.batch;
+        let topo = &self.topology;
+        let layer_count = topo.hidden.len() as u32;
+        let layer0 = topo.hidden[0];
+        let layers = |pass: &mut wgpu::ComputePass<'_>, pipe: &wgpu::ComputePipeline| {
+            pass.set_pipeline(pipe);
+            pass.dispatch_workgroups(Self::wg(layer0), b, layer_count);
+        };
+        let flat = |pass: &mut wgpu::ComputePass<'_>,
+                    pipe: &wgpu::ComputePipeline,
+                    n: u32| {
+            pass.set_pipeline(pipe);
+            dispatch_flat(pass, n, b);
+        };
+        let ht = topo.hidden_total();
+        let syn_all = topo.synapse_count() as u32;
+        // update_eprop covers the contiguous kinds-1..3 W span (block 1 w_off
+        // .. ReadoutMain w_off); update_input covers the input block's own
+        // packed span [0, layer0*input) (see shaders.wgsl docs — slot-0
+        // eligibilities live outside the e-prop span).
+        let eprop_span =
+            topo.blocks[topo.blocks.len() - 2].w_off - topo.blocks[1].w_off;
+        let in_syn = layer0 * topo.input;
+
+        // P0
+        flat(pass, &self.pipelines.zero_current, ht);
+        flat(pass, &self.pipelines.deliver_input, layer0);
+        {
+            pass.set_pipeline(&self.pipelines.deliver);
+            pass.dispatch_workgroups(Self::wg(layer0), b, layer_count);
+        }
+        // P1
+        layers(pass, &self.pipelines.integrate);
+        // P2
+        flat(pass, &self.pipelines.readout, n_out_of(topo));
+        // P3
+        flat(pass, &self.pipelines.loss_delta, topo.readout);
+        if learn {
+            // P4 learn signal
+            flat(pass, &self.pipelines.learn_signal, ht);
+            // P5 input traces THEN input eligibility (post-update X1IN)
+            flat(pass, &self.pipelines.trace_input, topo.input);
+            flat(pass, &self.pipelines.update_input, in_syn);
+            // P5 e-prop eligibilities for kinds 1..3, full packed span
+            // [eprop_start, ReadoutMain.w_off) (pre-update x1)
+            flat(pass, &self.pipelines.update_eprop, eprop_span);
+            // P6 readout eligibilities (pre-update x1) + delbias
+            flat(pass, &self.pipelines.update_out, n_out_of(topo) * ht);
+        }
+        // P7 spike traces (per layer)
+        layers(pass, &self.pipelines.traces);
+        if learn {
+            // P8 reduce/apply (full packed W incl. input block slot 0)
+            flat(pass, &self.pipelines.reduce_apply, syn_all);
+            flat(pass, &self.pipelines.reduce_out, n_out_of(topo) * ht);
+            flat(pass, &self.pipelines.reduce_bias, topo.readout);
+        }
+    }
+
+    fn wg(n: u32) -> u32 {
+        n.div_ceil(64)
+    }
+
+    // ------------------------------------------------------------- run window
+
+    /// Run a full window of `T = self.window` steps ([`Self::run_window_steps`]
+    /// with no partial-step truncation) — same semantics, `steps = self.window`.
+    pub fn run_window(
+        &mut self,
+        bytes: &[u8],
+        targets: Option<&[u8]>,
+        learn: bool,
+    ) -> Result<WindowOut, GpuError> {
+        self.run_window_steps(bytes, targets, learn, self.window)
+    }
+
+    /// Run exactly `steps` STEPS (1..= self.window) of the window pipeline in
+    /// ONE encoder / ONE submit, using the FIRST `steps` dynamic-offset
+    /// STEPDATA/LOSS slots and the staged readback slots 0..steps; nothing
+    /// beyond `steps` is touched. Outputs/losses length = steps*batch.
+    /// `targets: None` (frozen paths) writes NO_TARGET and the loss column
+    /// carries 0.0 (host re-derives argmax/losses from the readback).
+    /// Engine state (NEUR/Y/X1IN/EPSA) intentionally persists across calls
+    /// — streaming callers (run REPL, generation) advance state per call.
+    pub fn run_window_steps(
+        &mut self,
+        bytes: &[u8],
+        targets: Option<&[u8]>,
+        learn: bool,
+        steps: u32,
+    ) -> Result<WindowOut, GpuError> {
+        if steps == 0 || steps > self.window {
+            return Err(GpuError::Memory(
+                "steps must be in 1..=window for run_window_steps",
+            ));
+        }
+        let t_len = steps as usize;
+        let b = self.batch as usize;
+        if bytes.len() != t_len * b {
+            return Err(GpuError::Memory("bytes length must be steps*batch"));
+        }
+        if let Some(tg) = targets {
+            if tg.len() != t_len * b {
+                return Err(GpuError::Memory("targets length must be steps*batch"));
+            }
+            if tg.iter().any(|&x| x as u32 >= self.topology.readout) {
+                return Err(GpuError::Validation(
+                    "target byte out of readout range".to_string(),
+                ));
+            }
+        }
+        if learn && self.meta.eta == 0.0 && self.meta.eta_out == 0.0 {
+            return Err(GpuError::Validation(
+                "learn=true requires eta/eta_out > 0 in the model meta".to_string(),
+            ));
+        }
+        // Pre-submit upload of every STEPDATA slot: [batch cur][batch target]
+        // per 256 B slot (stride ≥ batch*2 u32, aligned, dynamic offsets t*256).
+        let slot_u32 = (STEP_STRIDE / 4) as usize;
+        let mut step_data = vec![0u8; t_len * STEP_STRIDE as usize];
+        {
+            let words: &mut [u32] = bytemuck::cast_slice_mut(&mut step_data);
+            for (t, slot) in words.chunks_mut(slot_u32).enumerate() {
+                for s in 0..b {
+                    slot[s] = bytes[t * b + s] as u32;
+                    slot[b + s] = match targets {
+                        Some(tg) => tg[t * b + s] as u32,
+                        None => NO_TARGET,
+                    };
+                }
+            }
+        }
+        self.ctx
+            .queue
+            .write_buffer(&self.bufs.stepdata, 0, &step_data);
+
+        let dev = &self.ctx.device;
+        let mut encoder = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("lsnn-window"),
+        });
+        let n_out = self.topology.readout as u64;
+        let b64 = b as u64;
+        let y_row = n_out * 4;
+        for t in 0..steps {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("lsnn-step-pass"),
+                timestamp_writes: None,
+            });
+            self.encode_step(&mut pass, t, learn);
+            drop(pass);
+            // P4 fix (plan.md P8 contract "copy per step: Y → STAGE_Y slot t"):
+            // Y must be staged INSIDE the step loop — the previous single-pass
+            // version copied Y after ALL steps, so every readback slot carried
+            // the FINAL readout state (per-step predictions and host-recomputed
+            // losses were wrong on every learn window; T10's 3-vs-6-step
+            // equivalence exposed it once hidden neurons actually spike).
+            encoder.copy_buffer_to_buffer(
+                &self.bufs.y,
+                0,
+                &self.stage_y,
+                t as u64 * b64 * y_row,
+                b64 * y_row,
+            );
+        }
+        // LOSS slots live at device byte `t * STEP_STRIDE` (dynamic-offset
+        // slot layout); restage them CONTIGUOUSLY as [t*B f32] rows at the
+        // front of the staging (the rest stays at its zero-fill).
+        let loss_row = b as u64 * 4;
+        for t in 0..t_len as u64 {
+            encoder.copy_buffer_to_buffer(
+                &self.bufs.loss,
+                t * STEP_STRIDE,
+                &self.stage_loss,
+                t * loss_row,
+                loss_row,
+            );
+        }
+        self.ctx.queue.submit(Some(encoder.finish()));
+
+        // ONE map_async + ONE poll for BOTH stagings — sliced to exactly the
+        // steps*batch slots this call produced (partial windows must not
+        // read stale slots from earlier longer windows).
+        let y_bytes = t_len as u64 * b64 * y_row;
+        let l_bytes = t_len as u64 * loss_row;
+        let ys = self.stage_y.slice(..y_bytes);
+        ys.map_async(wgpu::MapMode::Read, |_| {});
+        let ls = self.stage_loss.slice(..l_bytes);
+        ls.map_async(wgpu::MapMode::Read, |_| {});
+        dev.poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| GpuError::Request(e.to_string()))?;
+        let y_f32 = read_slice_f32(&ys);
+        let l_f32 = read_slice_f32(&ls);
+        self.stage_y.unmap();
+        self.stage_loss.unmap();
+
+        self.host_outputs(y_f32, l_f32, targets, t_len, b)
+    }
+
+    /// Host softmax loss + argmax (ties → lowest byte); requires finite Y.
+    /// With targets the host recomputes the softmax loss from Y (bit-for-bit
+    /// the formula the GPU LOSS slots carry); without a target the GPU LOSS
+    /// column (kernel writes 0.0 on the `tgt >= n_out` path) is taken
+    /// verbatim, with a NaN → 0.0 coercion so frozen windows always report
+    /// finite losses even on drivers that never ran the loss kernel.
+    fn host_outputs(
+        &self,
+        y_f32: Vec<f32>,
+        gpu_losses: Vec<f32>,
+        targets: Option<&[u8]>,
+        t_len: usize,
+        b: usize,
+    ) -> Result<WindowOut, GpuError> {
+        if gpu_losses.len() != t_len * b {
+            return Err(GpuError::Memory("loss staging length must be T*B"));
+        }
+        let n_out = self.topology.readout as usize;
+        let mut losses = gpu_losses;
+        let mut pred = vec![0u8; t_len * b];
+        for slot in 0..t_len * b {
+            let base = slot * n_out;
+            let row = &y_f32[base..base + n_out];
+            let mut best = 0usize;
+            let mut bestv = f32::NEG_INFINITY;
+            for (k, &v) in row.iter().enumerate() {
+                if !v.is_finite() {
+                    return Err(GpuError::Validation("readout Y is non-finite".to_string()));
+                }
+                if v > bestv {
+                    bestv = v;
+                    best = k;
+                }
+            }
+            pred[slot] = best as u8;
+            if let Some(tg) = targets {
+                let t = tg[slot] as usize;
+                // P4 fix: match the loss_delta kernel formula exactly — it
+                // clamps pt >= 1e-30 (the old host path took ln(0) = +inf on
+                // saturated logits and hard-errored the window instead).
+                let mx = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let mut ssum = 0.0f32;
+                for &v in row {
+                    ssum += (v - mx).exp();
+                }
+                let p = ((row[t] - mx).exp() / ssum).max(1e-30);
+                let loss = -p.ln();
+                if !loss.is_finite() {
+                    return Err(GpuError::Validation("loss is non-finite".to_string()));
+                }
+                losses[slot] = loss;
+            } else if !losses[slot].is_finite() {
+                // Frozen/generate path: the kernel's `tgt >= n_out` branch
+                // writes LOSS = 0; coerce any non-finite leftover so the
+                // contract's "frozen losses are finite/identical" holds.
+                losses[slot] = 0.0;
+            }
+        }
+        Ok(WindowOut { losses, pred })
+    }
+
+    // ----------------------------------------------------------------- model I/O
+
+    /// Rewrite W/WOUT/BIASBUF/FB from `model` (topology must match; meta is
+    /// replaced and ParamsStatic re-synced so eta/eta_out apply to subsequent
+    /// windows).
+    pub fn upload_model(&mut self, model: &Model) -> Result<(), GpuError> {
+        if model.topology != self.topology {
+            return Err(GpuError::Validation(
+                "upload_model: topology mismatch with engine".to_string(),
+            ));
+        }
+        self.meta = model.meta.clone();
+        let params = Engine::params_of(&self.topology, &self.meta, self.batch, self.window);
+        self.ctx
+            .queue
+            .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
+        self.ctx
+            .queue
+            .write_buffer(&self.bufs.w, 0, bytemuck::cast_slice(&model.weights));
+        self.ctx
+            .queue
+            .write_buffer(&self.bufs.wout, 0, bytemuck::cast_slice(&model.wout));
+        self.ctx
+            .queue
+            .write_buffer(&self.bufs.bias, 0, bytemuck::cast_slice(&model.bias));
+        self.ctx
+            .queue
+            .write_buffer(&self.bufs.fb, 0, bytemuck::cast_slice(&model.fb));
+        Ok(())
+    }
+
+    /// Read back weights/wout/bias/fb into a `Model`; `meta` is the stored
+    /// meta clone (the HOST maintains steps_trained), bias reads only the
+    /// [bias] prefix of BIASBUF.
+    pub fn read_model(&self) -> Result<Model, GpuError> {
+        let syn = self.topology.synapse_count() as usize;
+        let osyn = self.topology.out_syn_count() as usize;
+        let ht = self.topology.hidden_total() as usize;
+        let weights = self.read_buf_f32(&self.bufs.w, syn)?;
+        let wout = self.read_buf_f32(&self.bufs.wout, osyn)?;
+        let bias_len = self.topology.readout as usize;
+        let bias = self.read_buf_f32(&self.bufs.bias, bias_len)?;
+        let fb_len = ht * ht;
+        let fb = self.read_buf_f32(&self.bufs.fb, fb_len)?;
+        Ok(Model {
+            topology: self.topology.clone(),
+            weights,
+            wout,
+            bias,
+            fb,
+            meta: self.meta.clone(),
+        })
+    }
+
+    /// Zero all persistent state (NEUR/Y/X1IN/EPSA — and the delbias scratch
+    /// region) with queue-side zero fill in ascending address order;
+    /// RESET_CHUNK keeps each `write_buffer` at a safe copy size.
+    pub fn reset_state(&mut self) {
+        let b = self.batch as u64;
+        let ht = self.topology.hidden_total() as u64;
+        let syn = self.topology.synapse_count();
+        let osyn = self.topology.out_syn_count();
+        let n_in = self.topology.input as u64;
+        let n_out = self.topology.readout as u64;
+        let zeros = vec![0u8; RESET_CHUNK as usize];
+        let chunk = |buf: &wgpu::Buffer, n: u64| {
+            // All buffers count f32 (4 B) elements: NEUR's 8 f32 lanes per
+            // struct Neur included (b * ht * 8 f32 = 32 B per unit·batch).
+            let bytes = n * 4;
+            if bytes == 0 {
+                return;
+            }
+            let mut off = 0u64;
+            while off < bytes {
+                let take = RESET_CHUNK.min(bytes - off);
+                self.ctx.queue.write_buffer(buf, off, &zeros[..take as usize]);
+                off += take;
+            }
+        };
+        // NEUR/Y/X1IN/EPSA/delbias: the engine's persistent state + scratch.
+        chunk(&self.bufs.neur, b * ht * 8);
+        chunk(&self.bufs.y, b * n_out);
+        chunk(&self.bufs.x1in, b * n_in);
+        chunk(&self.bufs.epsa, b * syn);
+        chunk(&self.bufs.delw, b * syn);
+        chunk(&self.bufs.delwout, b * osyn);
+        chunk(&self.bufs.bias, n_out * (b + 1));
+    }
+
+    /// One readback each of NEUR/DELTA/Y/X1IN through lazily created and
+    /// reused staging buffers (MAP_READ, never COPY_SRC).
+    pub fn snapshot_state(&self) -> Result<Snapshot, GpuError> {
+        let ht = self.topology.hidden_total() as usize;
+        let b = self.batch as usize;
+        let n_in = self.topology.input as usize;
+        let n_out = self.topology.readout as usize;
+        let neur = self.read_buf_f32(&self.bufs.neur, ht * b * 8)?;
+        let delta = self.read_buf_f32(&self.bufs.delta, n_out * b)?;
+        let y = self.read_buf_f32(&self.bufs.y, n_out * b)?;
+        let x1in = self.read_buf_f32(&self.bufs.x1in, n_in * b)?;
+        let lj = self.read_buf_f32(&self.bufs.lj, ht * b)?;
+        Ok(Snapshot { neur, delta, y, x1in, lj })
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    /// Whole-buffer readback through a one-shot staging (snapshot path).
+    fn read_buf_f32(&self, buf: &wgpu::Buffer, n: usize) -> Result<Vec<f32>, GpuError> {
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let bytes = (n as u64) * 4;
+        let dev = &self.ctx.device;
+        let stage = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback"),
+            size: bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("readback-enc"),
+        });
+        encoder.copy_buffer_to_buffer(buf, 0, &stage, 0, bytes);
+        self.ctx.queue.submit(Some(encoder.finish()));
+        let slice = stage.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        dev.poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| GpuError::Request(e.to_string()))?;
+        let out = read_slice_f32(&slice);
+        stage.unmap();
+        Ok(out)
+    }
+}
+
+fn n_out_of(topo: &Topology) -> u32 {
+    topo.readout
+}
+
+/// Map a mapped slice into f32s (bytemuck; lengths are validated upstream).
+fn read_slice_f32(slice: &wgpu::BufferSlice<'_>) -> Vec<f32> {
+    let view = slice
+        .get_mapped_range()
+        .expect("map_async completed in wait_indefinitely poll");
+    let v: Vec<f32> = bytemuck::cast_slice(&view).to_vec();
+    drop(view);
+    v
+}
+
+// ------------------------------------------------------- dispatch utilities
+
+/// Flat dispatch over `n` items × `batch` rows for the shader's `flat()`
+/// decode (`g = gid.x + gid.y * CHUNK`): each `gid.y` row holds exactly
+/// CHUNK g-values, i.e. 65535 workgroups of 64 lanes (the x-limit). One
+/// x-dispatch suffices up to CHUNK items; beyond that, full rows in y with
+/// the kernels' `g >= n` guards trimming the last row.
+fn dispatch_flat(pass: &mut wgpu::ComputePass<'_>, n: u32, batch: u32) {
+    let lanes = 64u64;
+    let total = (n as u64) * (batch as u64);
+    if total == 0 {
+        return;
+    }
+    let wg_x = (total.div_ceil(lanes)).min(SHADER_CHUNK / lanes) as u32;
+    if total <= SHADER_CHUNK {
+        pass.dispatch_workgroups(wg_x, 1, 1);
+        return;
+    }
+    let rows = total.div_ceil(SHADER_CHUNK) as u32;
+    pass.dispatch_workgroups(SHADER_CHUNK as u32 / 64, rows, 1);
+}
+
+/// Per-slot (MAP_READ|COPY_DST) staging for one u32/f32 row per step:
+/// `write_slot` fills the next row, `read()` maps ONCE at the end and drains
+/// all rows.
+struct SlotStaging {
+    buf: wgpu::Buffer,
+    stride: u64,
+    slots: u64,
+}
+
+impl SlotStaging {
+    fn new(device: &wgpu::Device, slots: u64, stride_bytes: u64) -> SlotStaging {
+        SlotStaging {
+            buf: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("slot-staging"),
+                size: slots * stride_bytes.max(1),
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            stride: stride_bytes.max(4),
+            slots,
+        }
+    }
+
+    fn write_slot(&self, queue: &wgpu::Queue, slot: u64, data: &[u8]) {
+        queue.write_buffer(&self.buf, slot * self.stride, data);
+    }
+
+    fn read_u32(&self, device: &wgpu::Device) -> Vec<u32> {
+        let slice = self.buf.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("slot staging poll");
+        let view = slice.get_mapped_range().expect("slot staging map");
+        let out = bytemuck::cast_slice(&view).to_vec();
+        drop(view);
+        self.buf.unmap();
+        out
+    }
+
+    fn read_f32(&self, device: &wgpu::Device) -> Vec<f32> {
+        self.read_u32(device).iter().map(|&w| f32::from_bits(w)).collect()
+    }
+}
+
+/// Whole-buffer (MAP_READ|COPY_DST) staging sized once at construction and
+/// reused across windows/snapshots (no regrow — predlm lesson).
+struct WholeStaging {
+    buf: wgpu::Buffer,
+    bytes: u64,
+}
+
+impl WholeStaging {
+    fn new(device: &wgpu::Device, label: &'static str, bytes: u64) -> WholeStaging {
+        WholeStaging {
+            buf: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: bytes,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            bytes,
+        }
+    }
+
+    fn copy_from(&self, encoder: &mut wgpu::CommandEncoder, src: &wgpu::Buffer, bytes: u64) {
+        encoder.copy_buffer_to_buffer(src, 0, &self.buf, 0, bytes);
+    }
+
+    fn read_f32(&self, device: &wgpu::Device) -> Vec<f32> {
+        let slice = self.buf.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("staging poll");
+        let view = slice.get_mapped_range().expect("staging map");
+        let out = bytemuck::cast_slice(&view).to_vec();
+        drop(view);
+        self.buf.unmap();
+        out
+    }
+
+    fn len_f32(&self) -> u64 {
+        self.bytes / 4
+    }
+}
+
+/// 32-byte NEUR staging bundle.
+struct NeurStaging {
+    s: WholeStaging,
+}

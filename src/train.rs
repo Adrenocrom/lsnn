@@ -1,0 +1,319 @@
+//! P3 train mode + shared mode plumbing (banner, model build/load, drift).
+//!
+//! Corpus training streams the UTF-8 corpus through strided windows: batch
+//! element `b` of window step `t` reads `corpus[pos0 + b + t*B]` and
+//! predicts `corpus[pos0 + b + (t+1)*B]`; `pos0` advances by `window*B` per
+//! window. Every window is ONE learn=true GPU submission; the log line
+//! (first + every 25th window) reports loss, byte-accuracy and weight drift.
+//!
+//! The helpers `print_banner` / `load_or_build_model` / `param_drift_l1` are
+//! shared with `run.rs` / `gen.rs` so all three modes emit identical header
+//! lines and identical `--load`/`--hidden` wiring (plan.md main.rs contract:
+//! `--load` → `Model::load`, else `Model::new_random(topology, seed, meta)`).
+
+use crate::gpu::Engine;
+use crate::savefile::{Meta, Model};
+use crate::topology::{NeuronParams, Topology};
+use std::path::{Path, PathBuf};
+
+/// CLI wiring for `lsnn train` (see main.rs flag defaults).
+pub struct TrainCfg {
+    pub source: PathBuf,
+    pub load: Option<PathBuf>,
+    pub save: PathBuf,
+    pub hidden: Option<Vec<usize>>,
+    pub allow_big: bool,
+    pub neuron: NeuronParams,
+    pub batch: u32,
+    pub window: u32,
+    /// Number of training windows.
+    pub steps: u32,
+    pub eta: f32,
+    pub eta_out: f32,
+    pub lambda_reg: f32,
+    pub seed: u64,
+    /// Autosave interval in windows (0 = off).
+    pub autosave_k: u32,
+}
+
+/// Train the network on the corpus file, logging/saving per cfg.
+pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
+    // read_to_string enforces UTF-8 — the model is byte-level but the corpus
+    // contract is valid UTF-8 text (task plan "Bytes, not tokens").
+    let text = match std::fs::read_to_string(&cfg.source) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            return Err(format!(
+                "corpus {} is not valid UTF-8 (the corpus must be UTF-8 text)",
+                cfg.source.display()
+            ));
+        }
+        Err(e) => return Err(format!("reading corpus {}: {e}", cfg.source.display())),
+    };
+    let corpus = text.into_bytes();
+    if corpus.is_empty() {
+        return Err(format!("corpus {} is empty", cfg.source.display()));
+    }
+
+    let model = load_or_build_model(
+        cfg.load.as_deref(),
+        cfg.hidden.as_deref(),
+        cfg.allow_big,
+        cfg.neuron,
+        cfg.seed,
+        cfg.eta,
+        cfg.eta_out,
+        cfg.lambda_reg,
+        cfg.batch,
+        cfg.window,
+    )?;
+    let topo = model.topology.clone();
+    let meta0 = model.meta.clone();
+    let base_steps = meta0.steps_trained;
+    let mut engine =
+        Engine::from_model(model, cfg.batch, cfg.window).map_err(|e| e.to_string())?;
+
+    print_banner(
+        "train",
+        &engine,
+        &topo,
+        &meta0,
+        cfg.window,
+        cfg.batch,
+        cfg.seed,
+        &[format!(
+            "source: {} ({} bytes) save: {}",
+            cfg.source.display(),
+            corpus.len(),
+            cfg.save.display()
+        )],
+    );
+
+    let t = cfg.window as usize;
+    let b = cfg.batch as usize;
+    // Early-stop guard: the highest corpus index touched by a window is
+    // pos0 + T*B + B - 1 (the last byte's target is one batch row beyond
+    // the window), so a full window needs pos0 + (T+1)*B bytes.
+    let win_span = (cfg.window as u64 + 1) * cfg.batch as u64;
+    let corpus_len = corpus.len() as u64;
+
+    let mut pos0: u64 = 0;
+    let mut tot_loss = 0.0f64;
+    let mut tot_slots: u64 = 0;
+    let mut tot_hits: u64 = 0;
+    let mut windows: u64 = 0;
+    let mut trained_added: u64 = 0;
+
+    for i in 0..cfg.steps as u64 {
+        if pos0 + win_span > corpus_len {
+            println!(
+                "train stopping early: window {} would read past the corpus \
+                 (pos0 {pos0} needs {win_span} bytes, corpus has {corpus_len})",
+                i + 1
+            );
+            break;
+        }
+        let mut bytes = vec![0u8; t * b];
+        let mut targets = vec![0u8; t * b];
+        for tt in 0..t {
+            for bb in 0..b {
+                bytes[tt * b + bb] = corpus[pos0 as usize + bb + tt * b];
+                targets[tt * b + bb] = corpus[pos0 as usize + bb + (tt + 1) * b];
+            }
+        }
+        // Fresh per-window readback pair so drift is measured on THIS window.
+        let before = engine.read_model().map_err(|e| e.to_string())?;
+        let out = engine
+            .run_window(&bytes, Some(&targets), true)
+            .map_err(|e| e.to_string())?;
+        let after = engine.read_model().map_err(|e| e.to_string())?;
+
+        let n_slots = out.losses.len();
+        let mut loss_sum = 0.0f64;
+        for &l in &out.losses {
+            loss_sum += l as f64;
+        }
+        let hits = out
+            .pred
+            .iter()
+            .zip(targets.iter())
+            .filter(|(p, tg)| p == tg)
+            .count();
+        let w_loss = (loss_sum / n_slots as f64) as f32;
+        let w_acc = hits as f32 / n_slots as f32;
+        let drift = param_drift_l1(&before, &after);
+
+        tot_loss += loss_sum;
+        tot_slots += n_slots as u64;
+        tot_hits += hits as u64;
+        windows += 1;
+        trained_added += cfg.window as u64; // temporal steps actually run
+
+        if i == 0 || (i + 1) % 25 == 0 {
+            println!(
+                "win {} loss {:.3} acc {:.3} drift L1 {:.4}",
+                i + 1,
+                w_loss,
+                w_acc,
+                drift
+            );
+        }
+        if cfg.autosave_k > 0 && (i + 1) % cfg.autosave_k as u64 == 0 {
+            let total = save_fresh(&engine, base_steps, trained_added, &cfg.save)?;
+            println!("autosave: {} (win {}, steps_trained {})", cfg.save.display(), i + 1, total);
+        }
+        pos0 += (t * b) as u64;
+    }
+
+    let total = save_fresh(&engine, base_steps, trained_added, &cfg.save)?;
+    let fin_loss = if tot_slots > 0 { (tot_loss / tot_slots as f64) as f32 } else { 0.0 };
+    let fin_acc = if tot_slots > 0 { tot_hits as f32 / tot_slots as f32 } else { 0.0 };
+    println!(
+        "train done: windows {} bytes {} final loss {:.3} final acc {:.3}",
+        windows, tot_slots, fin_loss, fin_acc
+    );
+    println!(
+        "repeat-baseline acc {:.3} (always predicting the corpus majority byte)",
+        repeat_baseline(&corpus)
+    );
+    println!(
+        "model saved: {} (steps_trained {total})",
+        cfg.save.display()
+    );
+    Ok(())
+}
+
+/// Read the model fresh from the engine and save it with the cumulative
+/// `steps_trained` (loaded base + temporal steps added in this session).
+fn save_fresh(engine: &Engine, base: u64, added: u64, path: &Path) -> Result<u64, String> {
+    let mut m = engine.read_model().map_err(|e| e.to_string())?;
+    m.meta.steps_trained = base + added;
+    m.save(path)?;
+    Ok(m.meta.steps_trained)
+}
+
+/// Majority-byte frequency of the corpus: the honest baseline of the
+/// trivial "always predict the most common byte" predictor.
+pub fn repeat_baseline(corpus: &[u8]) -> f32 {
+    let mut counts = [0u64; 256];
+    for &byte in corpus {
+        counts[byte as usize] += 1;
+    }
+    let max = counts.iter().max().copied().unwrap_or(0);
+    if corpus.is_empty() {
+        0.0
+    } else {
+        max as f32 / corpus.len() as f32
+    }
+}
+
+/// Mean |after − before| over every learnable float (packed W, WOUT, bias;
+/// the FB matrix is fixed random and changes never).
+pub fn param_drift_l1(before: &Model, after: &Model) -> f32 {
+    let mut sum = 0.0f64;
+    let mut n = 0u64;
+    let pairs = before
+        .weights
+        .iter()
+        .zip(after.weights.iter())
+        .chain(before.wout.iter().zip(after.wout.iter()))
+        .chain(before.bias.iter().zip(after.bias.iter()));
+    for (a, b) in pairs {
+        sum += (a - b).abs() as f64;
+        n += 1;
+    }
+    if n == 0 {
+        0.0
+    } else {
+        (sum / n as f64) as f32
+    }
+}
+
+/// CLI model wiring shared by train/run/generate: `--load PATH` →
+/// `Model::load`, else fresh `Model::new_random(topology, seed, meta)` with
+/// the schedule meta stamped from the flags. A loaded model whose meta has
+/// NO learning rates (eta == eta_out == 0.0) gets the CLI rates so learn
+/// windows pass the engine guard (frozen/save-only models stay frozen).
+#[allow(clippy::too_many_arguments)]
+pub fn load_or_build_model(
+    load: Option<&Path>,
+    hidden: Option<&[usize]>,
+    allow_big: bool,
+    neuron: NeuronParams,
+    seed: u64,
+    eta: f32,
+    eta_out: f32,
+    lambda_reg: f32,
+    batch: u32,
+    window: u32,
+) -> Result<Model, String> {
+    match (load, hidden) {
+        (Some(_), Some(_)) => Err("--hidden cannot be combined with --load".to_string()),
+        (Some(path), _) => {
+            let mut m = Model::load(path)?;
+            if m.meta.eta == 0.0 && m.meta.eta_out == 0.0 {
+                m.meta.eta = eta;
+                m.meta.eta_out = eta_out;
+                m.meta.lambda_reg = lambda_reg;
+            }
+            Ok(m)
+        }
+        (None, Some(layers)) => {
+            let topo = if allow_big {
+                Topology::from_hidden_unchecked(layers, neuron)?
+            } else {
+                Topology::from_hidden(layers, neuron)?
+            };
+            let meta = Meta {
+                steps_trained: 0,
+                eta,
+                eta_out,
+                lambda_reg,
+                batch,
+                window,
+                ..Meta::now()
+            };
+            Ok(Model::new_random(topo, seed, meta))
+        }
+        (None, None) => {
+            Err("no model source: pass --hidden \"n1,n2\" or --load model.lsnn".to_string())
+        }
+    }
+}
+
+/// Banner printed by every mode after engine construction (the adapter name
+/// is only known once the GPU context exists):
+/// `lsnn {mode}` / `adapter: …` / topology line / hyper line / extra lines.
+pub fn print_banner(
+    mode: &str,
+    engine: &Engine,
+    topo: &Topology,
+    meta: &Meta,
+    window: u32,
+    batch: u32,
+    seed: u64,
+    extra: &[String],
+) {
+    println!("lsnn {mode}");
+    println!("adapter: {}", engine.adapter_label());
+    println!("{}", topo.summary_line());
+    let n = &topo.neuron;
+    println!(
+        "hyper: eta {} eta_out {} lambda {} tau_a {} beta {} alif {} refrac {} \
+         r_target {} window {} batch {} seed {}",
+        meta.eta,
+        meta.eta_out,
+        meta.lambda_reg,
+        n.tau_a_ms,
+        n.beta,
+        n.alif_fraction,
+        n.refrac_steps,
+        n.r_target,
+        window,
+        batch,
+        seed
+    );
+    for line in extra {
+        println!("{line}");
+    }
+}

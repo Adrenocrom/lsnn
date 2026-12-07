@@ -1,0 +1,5 @@
+# Pinned stable: nightly currently breaks wgpu 30 / naga with `fmt_internals`
+# (E0658 internal_features). Fallback rustflags workaround lives in the plan
+# and is only applied if a stable toolchain is unavailable.
+[toolchain]
+channel = "stable"
