@@ -74,12 +74,19 @@ below. Accepted flag sets (exact, per the governance lists in `src/main.rs`):
 Needs `--source PATH` and exactly one model source: a fresh topology via
 `--hidden "n1,n2,..."` or a saved model via `--load` (both together are an
 error). The corpus must be non-empty valid UTF-8. Batch element `b` of
-window step `t` reads `corpus[pos0 + b + t·B]` and predicts
-`corpus[pos0 + b + (t+1)·B]`; `pos0` advances by `B·T` per window, and when
-the next full window would read past the corpus end, `pos0` wraps to 0
-(the corpus repeats and network state carries over). Only a corpus smaller
-than one full window (`(T+1)·B` bytes) finishes with zero trained windows
-(nothing saved).
+window step `t` reads `corpus[(pos0 + b + t·B) mod L]` and predicts
+`corpus[(pos0 + b + (t+1)·B) mod L]` — the corpus is a RING of length
+`L`. `pos0` advances by `B·T` per window (no modulo on `pos0` itself),
+window `k`'s targets cover `[pos0+B, pos0+(T+1)·B) mod L` and window `k+1`'s
+first target continues exactly at window `k`'s last target offset —
+consecutive windows tile the ring seamlessly and the network state carries
+over. Any non-empty UTF-8 corpus trains regardless of `--window`/`--batch`;
+when the corpus is shorter than one window span (`(T+1)·B` bytes), a
+one-time notice — `train: corpus (N bytes) is shorter than one window span
+... -- training on the repeating corpus (wrap-around)` — says the corpus
+repeats, and the loss/byte-accuracy metrics count each corpus position once
+per window (first presentation; the network still learns from every
+presentation).
 `steps_trained` accumulates `T` per window; loss / byte-accuracy / weight
 drift L1 print on the first and every 25th window.
 
@@ -270,8 +277,8 @@ onto ANY matching engine. Byte-level contract: `validate()` requires exactly
 
 ## Tests
 
-`cargo test` runs four suites (**142** tests after the P5 review wave: 45 unit
-+ 38 CPU contract + 51 GPU contract + 8 CLI e2e):
+`cargo test` runs four suites (**143** tests after the P5 review wave + ring
+streaming: 45 unit + 38 CPU contract + 51 GPU contract + 9 CLI e2e):
 CPU contract (rng streams + salts, topology packing/validate incl. 3-layer
 asymmetric and u32-carry guard, byte-level 256-in/256-out validation pin,
 savefile roundtrip incl. cross-topology loading and corrupt-file rejection,
@@ -283,10 +290,11 @@ snapshot invariants incl. z∈{0,1}, ψ∈[0,γ/vth], partial windows, shader
 drift guard, batch-major LJ rows (T12), per-layer dispatch on [512,2048]
 (T13), reduce-kernel batch-mean on the real GPU rig incl. b1-vs-b4
 identity (T14), engine-level end-to-end batch invariance of the learned
-weights (T15), learned-bias-preserving reset (T8b)) and CLI e2e (8 tests: train →
+weights (T15), learned-bias-preserving reset (T8b)) and CLI e2e (9 tests: train →
 save → run REPL with learning → generate, mode-governance exit codes,
-position-independent --help, no-model-file-without-save, small-corpus wrap
-around + corpus-smaller-than-one-window honesty). Every GPU-touching test **soft-skips when no
+position-independent --help, no-model-file-without-save, ring streaming
+past the corpus end, corpus-smaller-than-one-window-span + 1-byte-corpus
+ring training). Every GPU-touching test **soft-skips when no
 adapter is present**; all tests serialize on a process mutex to keep driver
 crashes attributable. `t11_learning_sanity` is a permanent learning pin
 added in P4: 120 learn windows of an abcabc… rotation on a [64,64] engine

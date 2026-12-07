@@ -346,13 +346,14 @@ fn f_run_without_save_writes_no_model() {
 }
 
 #[test]
-fn g_train_wraps_small_corpus() {
-    // wrap-around streaming pin (review fix): a short corpus used to stop
-    // training after the few windows it could afford (`train stopping
-    // early: window N would read past the corpus`); now pos0 wraps to 0 and
-    // the corpus repeats. Math: win_span = (4+1)*2 = 10, corpus 24 bytes ⇒
-    // pos0 0 fits (10 ≤ 24), pos0 8 fits (18 ≤ 24), pos0 16 needs 26 > 24
-    // ⇒ wraps to 0, so all three requested windows run.
+fn g_train_ring_streams_past_end() {
+    // ring-streaming pin: a short corpus used to be refused once no whole
+    // next window fit (the old abort line, "nothing trained"); with ring
+    // addressing pos0 keeps advancing and indices wrap mod corpus length.
+    // Math: win_span = (4+1)*2 = 10 ≤ corpus 24 ⇒ NOT dedup mode. pos0 0
+    // covers target indices 0..9, pos0 8 covers 8..17, pos0 16 covers
+    // 16..25 mod 24 (ring: indices 24,25 wrap to 0,1) — all three
+    // requested windows run and the corpus repeats seamlessly.
     let dir = temp_dir("wrap");
     let corpus = dir.join("corpus.txt");
     std::fs::write(&corpus, "abcabc".repeat(4)).unwrap(); // 24 bytes
@@ -383,11 +384,11 @@ fn g_train_wraps_small_corpus() {
         return;
     }
     assert_eq!(code, 0, "train failed:\n{out}");
-    assert!(out.contains("train done: windows 3"), "steps truncated (no wrap?):\n{out}");
+    assert!(out.contains("train done: windows 3"), "steps truncated (no ring?):\n{out}");
     assert!(!out.contains("windows 2"), "windows must be 3, not 2:\n{out}");
     assert!(
-        out.contains("wrap"),
-        "one-time wrap notice missing:\n{out}"
+        !out.contains("nothing trained"),
+        "a corpus that affords a full window span must train all steps:\n{out}"
     );
     assert!(out.contains("model saved:"), "model must be saved after 3 windows:\n{out}");
     assert!(model.exists(), "model file not created:\n{out}");
@@ -395,10 +396,12 @@ fn g_train_wraps_small_corpus() {
 }
 
 #[test]
-fn h_train_corpus_smaller_than_window() {
-    // degenerate pin (review fix): a corpus smaller than ONE full window
-    // (win_span = (2+1)*2 = 6 > 3 bytes) cannot wrap — no position fits —
-    // so nothing is trained and the model must NOT be saved (exit 0).
+fn h_train_small_corpus_trains_repeat() {
+    // ring pin for the smaller-than-a-window-span corpus (ring smaller than
+    // one window, win_span = (2+1)*2 = 6 > 3 bytes ⇒ dedup mode + the
+    // one-time wrap-around notice): training runs ALL requested windows on
+    // the repeating corpus and the model IS saved (the old behaviour
+    // refused to train and saved nothing).
     let dir = temp_dir("tiny");
     let corpus = dir.join("corpus.txt");
     std::fs::write(&corpus, "abc").unwrap(); // 3 bytes
@@ -428,14 +431,65 @@ fn h_train_corpus_smaller_than_window() {
         eprintln!("SKIP e2e train tiny corpus: no GPU adapter");
         return;
     }
-    assert_eq!(code, 0, "degenerate corpus must still exit 0:\n{out}");
+    assert_eq!(code, 0, "small corpus must still exit 0:\n{out}");
     assert!(
-        out.contains("is smaller than one full window"),
-        "degenerate early-stop message missing:\n{out}"
+        out.contains("wrap-around"),
+        "one-time wrap-around notice missing:\n{out}"
     );
-    assert!(out.contains("nothing trained"), "honesty line missing:\n{out}");
-    assert!(out.contains("train done: windows 0"), "windows must be 0:\n{out}");
-    assert!(!out.contains("model saved:"), "degenerate run must not save:\n{out}");
-    assert!(!model.exists(), "degenerate run must not write the model file");
+    assert!(
+        out.contains("train done: windows 5"),
+        "all requested windows must run on the ring:\n{out}"
+    );
+    assert!(
+        !out.contains("nothing trained"),
+        "small corpus must train now, not refuse:\n{out}"
+    );
+    assert!(out.contains("model saved:"), "model must be saved:\n{out}");
+    assert!(model.exists(), "model file not created:\n{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn i_train_one_byte_corpus() {
+    // extreme ring pin: a 1-byte corpus is a trivially valid ring — every
+    // index is 0 and every target equals the input byte ("a" predicts
+    // "a"). Accuracy is deliberately NOT asserted (numeric flakiness);
+    // the pin is that full training runs and saves on a 1-byte corpus.
+    let dir = temp_dir("onebyte");
+    let corpus = dir.join("corpus.txt");
+    std::fs::write(&corpus, "a").unwrap(); // 1 byte
+    let model = dir.join("m.lsnn");
+    let (code, out) = run(
+        &[
+            "train",
+            "--source",
+            corpus.to_str().unwrap(),
+            "--hidden",
+            "16,16",
+            "--window",
+            "2",
+            "--batch",
+            "1",
+            "--steps",
+            "2",
+            "--save",
+            model.to_str().unwrap(),
+            "--seed",
+            "7",
+        ],
+        None,
+    );
+    if skipped(code, &out) {
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!("SKIP e2e train one-byte corpus: no GPU adapter");
+        return;
+    }
+    assert_eq!(code, 0, "one-byte corpus must train (exit 0):\n{out}");
+    assert!(
+        out.contains("train done: windows 2"),
+        "all requested windows must run on the 1-byte ring:\n{out}"
+    );
+    assert!(out.contains("model saved:"), "model must be saved:\n{out}");
+    assert!(model.exists(), "model file not created:\n{out}");
     let _ = std::fs::remove_dir_all(&dir);
 }

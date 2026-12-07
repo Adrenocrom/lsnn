@@ -1,22 +1,32 @@
 //! P3 train mode + shared mode plumbing (banner, model build/load, drift).
 //!
-//! Corpus training streams the UTF-8 corpus through strided windows: batch
-//! element `b` of window step `t` reads `corpus[pos0 + b + t*B]` and
-//! predicts `corpus[pos0 + b + (t+1)*B]`; `pos0` advances by `window*B` per
-//! window. Every window is ONE learn=true GPU submission; the log line
-//! (first + every 25th window) reports loss, byte-accuracy and weight drift.
+//! Corpus training streams the UTF-8 corpus through strided windows over a
+//! RING: the corpus is treated as circular and every index is taken modulo
+//! the corpus length `L`. Batch element `b` of window step `t` reads
+//! `corpus[(pos0 + b + t*B) % L]` and predicts
+//! `corpus[(pos0 + b + (t+1)*B) % L]`; `pos0` advances by `window*B` per
+//! window. Consecutive windows tile the ring seamlessly: window k's targets
+//! cover the positions `[pos0+B, pos0+(T+1)*B) mod L` and window k+1's
+//! first target continues exactly at window k's last target offset, so the
+//! stream is one continuous walk over the repeating corpus while the
+//! network state carries across windows (no reset). ANY non-empty UTF-8
+//! corpus trains, whatever `--window`/`--batch` (a 1-byte corpus is a valid
+//! ring) — there is no wrap-to-0 special case and no too-small-corpus
+//! refusal. When the ring is smaller than one window span (`(T+1)*B`
+//! bytes), a single window wraps the ring and revisits positions: a
+//! one-time informational notice says the corpus repeats (ring wrap-around)
+//! and the printed loss/byte-accuracy metrics count each corpus position
+//! once per window (first presentation — the network still learns from
+//! every presentation).
 //!
-//! Streaming is wrap-around (review fix: a large `--batch` previously made
-//! the corpus small enough for only 1-2 full windows and silently truncated
-//! `--steps`). When the next full window would read past the corpus end,
-//! `pos0` resets to 0 and training continues in the same iteration — the
-//! corpus effectively repeats and the network state carries over (no
-//! `engine.reset_state()`), i.e. the model sees the legitimate larger
-//! corpus of the file concatenated with itself. The wrap notice prints at
-//! most once per session. Degenerate case: a corpus smaller than ONE full
-//! window ((window+1)*batch bytes — the last byte's target sits one batch
-//! row beyond the window) cannot fit even at pos0 0, so nothing is trained
-//! and `windows` stays 0 (honest no-save path below).
+//! Every window is ONE learn=true GPU submission; the log line (first +
+//! every 25th window) reports loss, byte-accuracy and weight drift.
+//!
+//! The `windows == 0` epilogue ("nothing trained -- model not saved") is
+//! kept as the `--steps 0`-class honesty safety net. Under current ring
+//! addressing every requested window always runs, so it is defensive dead
+//! code — it fires only if a future change reintroduces runs with zero
+//! training windows.
 //!
 //! The helpers `print_banner` / `load_or_build_model` / `param_drift_l1` are
 //! shared with `run.rs` / `gen.rs` so all three modes emit identical header
@@ -105,24 +115,44 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
     let b = cfg.batch as usize;
     // Window footprint: the highest corpus index touched by a window is
     // pos0 + T*B + B - 1 (the last byte's target is one batch row beyond
-    // the window), so a full window needs pos0 + (T+1)*B bytes.
+    // the window), so a window spans (T+1)*B consecutive corpus indices.
+    // On the ring those indices are taken modulo L — a window whose span
+    // exceeds L simply revisits positions after wrapping the ring, which
+    // switches on the dedup metric accounting inside the loop (`dedup`).
     let win_span = (cfg.window as u64 + 1) * cfg.batch as u64;
     let corpus_len = corpus.len() as u64;
-    // Degenerate corpus (review fix): smaller than ONE full window, so no
-    // position — not even pos0 0 — fits and wrap-around could not help.
-    // Skip the training loop entirely (bound `steps` to 0): `windows` stays
-    // 0 and the existing honesty epilogue reports "nothing trained -- model
-    // not saved" with exit 0.
-    if win_span > corpus_len {
+    let corpus_len_usize = corpus.len();
+    // Ring smaller than one window span ⇒ dedup mode (see the metrics
+    // accounting inside the loop).
+    let dedup = win_span > corpus_len;
+    // One-time informational notice (replaces both the old
+    // smaller-than-a-window early-stop error and the old in-loop wrap
+    // notice; there is no other notice): the corpus repeats ring-style and
+    // every requested window still runs. Guarded by a bool, printed before
+    // the loop — exactly once per session.
+    let degenerate_notice = dedup;
+    if degenerate_notice {
         println!(
-            "train stopping early: corpus ({corpus_len} bytes) is smaller than one full window \
-             (needs {win_span} = (window+1)*batch bytes) -- nothing trained"
+            "train: corpus ({corpus_len} bytes) is shorter than one window span \
+             ({win_span} = (window+1)*batch bytes) -- \
+             training on the repeating corpus (wrap-around)"
         );
     }
-    // Loop bound: the degenerate check collapses `steps` to 0 so the loop is
-    // skipped wholesale; otherwise wrap-around makes every requested window
-    // run (windows == cfg.steps).
-    let steps = if win_span > corpus_len { 0 } else { cfg.steps as u64 };
+    // Ring addressing makes every requested window trainable (any non-empty
+    // corpus is a ring), so the loop always runs the full `--steps`.
+    let steps = cfg.steps as u64;
+    // Dedup bookkeeping, allocated ONLY in dedup mode (a corpus whose ring
+    // holds at least one window span allocates nothing and keeps the
+    // flat accounting): `seen[i]` marks corpus index `i` as already
+    // presented in the CURRENT window, `touched` lists exactly the entries
+    // that were set so the per-window reset is O(slots) — `seen.fill(false)`
+    // would make a 10M-step run on a ~130 KB ring cost O(corpus_len) per
+    // window instead of O(slots).
+    let (mut seen, mut touched) = if dedup {
+        (vec![false; corpus_len_usize], Vec::new())
+    } else {
+        (Vec::new(), Vec::new())
+    };
 
     let mut pos0: u64 = 0;
     let mut tot_loss = 0.0f64;
@@ -130,16 +160,18 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
     let mut tot_hits: u64 = 0;
     let mut windows: u64 = 0;
     let mut trained_added: u64 = 0;
-    // Wrap-around corpus streaming (review fix): the next window's span may
-    // reach past the corpus end while the corpus is still larger than one
-    // full window. Instead of stopping early, `pos0` resets to 0 and the
-    // SAME iteration continues from the corpus start: the corpus repeats
-    // (equivalent to concatenating it with itself) and the network state
-    // carries over — no `engine.reset_state()` here on purpose, matching
-    // how `run` REPL lines keep continuous streaming context. The loop
-    // bound above collapses `steps` to 0 in the degenerate one-window
-    // case, so every wrap has a fitting pos0 0 to go to and cannot loop.
-    let mut wrapped_notice = false;
+    // Circular (ring) corpus streaming: `pos0` stays an u64 that advances by
+    // T*B per window exactly as before; the per-window ring base is
+    // `(pos0 % L)` (see the loop body). No modulo is applied to `pos0`
+    // itself and none is needed for overflow: steps·T·B ≤ 1e7 · 4097 · 32
+    // ≈ 1.3e12, far below the u64 range. The ring removes both special
+    // cases of the old streaming (the wrap-to-0 branch and the
+    // too-small-corpus refusal): consecutive windows tile the ring, so
+    // window k's targets `[pos0+B, pos0+(T+1)*B) mod L` are followed
+    // exactly by window k+1's targets starting at the same offset, and the
+    // network state carries over — no `engine.reset_state()` here on
+    // purpose, matching how `run` REPL lines keep continuous streaming
+    // context.
     // Drift readback throttle (review fix): read_model used to run TWICE per
     // window on the hot path even though drift is only PRINTED on logged
     // windows (first + every 25th). Now the before/after readback pair
@@ -154,26 +186,16 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
     let mut drift_before: Option<Model> = None;
 
     for i in 0..steps {
-        if pos0 + win_span > corpus_len {
-            // Wrap (see the comment before the accumulators): the corpus is
-            // larger than one full window, so pos0 0 always affords one.
-            pos0 = 0;
-            // ONE-TIME notice: later wraps reuse the same wrap position and
-            // are silent, whatever the number of wraps in a session.
-            if !wrapped_notice {
-                wrapped_notice = true;
-                println!(
-                    "train: next window would read past the corpus end -- \
-                     wrapping pos0 to 0 (the corpus repeats; network state carries over)"
-                );
-            }
-        }
+        // Ring addressing: every corpus index in this window is taken
+        // modulo L starting from `pos0` — reads that run past the corpus
+        // end continue seamlessly at the ring start (the corpus repeats).
+        let base = (pos0 % corpus_len) as usize;
         let mut bytes = vec![0u8; t * b];
         let mut targets = vec![0u8; t * b];
         for tt in 0..t {
             for bb in 0..b {
-                bytes[tt * b + bb] = corpus[pos0 as usize + bb + tt * b];
-                targets[tt * b + bb] = corpus[pos0 as usize + bb + (tt + 1) * b];
+                bytes[tt * b + bb] = corpus[(base + bb + tt * b) % corpus_len_usize];
+                targets[tt * b + bb] = corpus[(base + bb + (tt + 1) * b) % corpus_len_usize];
             }
         }
         // Readbacks happen ONLY on logged windows (first + every 25th):
@@ -197,17 +219,61 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
 
         let n_slots = out.losses.len();
         let mut loss_sum = 0.0f64;
-        for &l in &out.losses {
-            loss_sum += l as f64;
+        let mut hits: usize = 0;
+        // Slots counted ONCE for this window's per-window loss/acc: all
+        // T*B in the flat path, the unique corpus positions in dedup mode.
+        let slots: usize;
+        // ── Metrics accounting ──────────────────────────────────────────
+        //
+        // Normal corpora (`dedup == false`): the ring holds at least one
+        // full window span, so every (tt, bb) slot maps to a DISTINCT
+        // corpus position and the original flat-zip accounting below is
+        // kept completely untouched (no per-slot index math, no
+        // allocation, no behaviour change).
+        //
+        // Ring smaller than one window span (`dedup == true`): one window
+        // presents some corpus positions MULTIPLE times (different ring
+        // wraps). Metrics count each corpus position ONCE per window
+        // (first presentation) for hits, loss sum and slots; the network
+        // still learns from every presentation — all T*B slots were fed
+        // to the engine above. Only the aggregates avoid double counting.
+        if dedup {
+            let mut unique = 0usize;
+            for tt in 0..t {
+                for bb in 0..b {
+                    // Same ring math as the fill loop above for the target
+                    // byte's corpus index.
+                    let tidx = (base + bb + (tt + 1) * b) % corpus_len_usize;
+                    if seen[tidx] {
+                        continue; // repeat presentation inside this window
+                    }
+                    seen[tidx] = true;
+                    touched.push(tidx);
+                    let slot = tt * b + bb;
+                    loss_sum += out.losses[slot] as f64;
+                    if out.pred[slot] == targets[slot] {
+                        hits += 1;
+                    }
+                    unique += 1;
+                    tot_slots += 1;
+                }
+            }
+            slots = unique;
+        } else {
+            for &l in &out.losses {
+                loss_sum += l as f64;
+            }
+            hits = out
+                .pred
+                .iter()
+                .zip(targets.iter())
+                .filter(|(p, tg)| p == tg)
+                .count();
+            slots = n_slots;
+            tot_slots += n_slots as u64;
         }
-        let hits = out
-            .pred
-            .iter()
-            .zip(targets.iter())
-            .filter(|(p, tg)| p == tg)
-            .count();
-        let w_loss = (loss_sum / n_slots as f64) as f32;
-        let w_acc = hits as f32 / n_slots as f32;
+        let w_loss = (loss_sum / slots as f64) as f32;
+        let w_acc = hits as f32 / slots as f32;
         // Drift meaning (see throttle comment): after − before across the
         // logged windows; 0.0 whenever this window was not logged.
         let drift = match (&before, &drift_before) {
@@ -216,7 +282,6 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
         };
 
         tot_loss += loss_sum;
-        tot_slots += n_slots as u64;
         tot_hits += hits as u64;
         windows += 1;
         trained_added += cfg.window as u64; // temporal steps actually run
@@ -237,13 +302,27 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
             let total = save_fresh(&engine, base_steps, trained_added, &cfg.save)?;
             println!("autosave: {} (win {}, steps_trained {})", cfg.save.display(), i + 1, total);
         }
+        // Reset ONLY the entries `seen` in this window (never
+        // `seen.fill(false)` — see the allocation note): after each window
+        // the ring bookkeeping is cleared in O(slots) so the next window's
+        // dedup starts from an all-false `seen`. First iteration: `touched`
+        // is empty and this is a no-op.
+        if dedup {
+            for &idx in &touched {
+                seen[idx] = false;
+            }
+            touched.clear();
+        }
         pos0 += (t * b) as u64;
     }
 
-    // Review fix: saving a never-trained model behind the user's back made
-    // `--steps 0`-class runs (or a corpus too small for one window) LOOK
+    // Honesty epilogue (`--steps 0`-class safety net): saving a
+    // never-trained model behind the user's back made zero-window runs LOOK
     // like training happened. `windows == 0` ⇒ no learn window ran ⇒ skip
     // the final save and print the honest line instead of "model saved:".
+    // With ring addressing every requested window runs, so this is
+    // defensive dead code under the current logic (kept per the module doc
+    // as the safety net if zero-window runs ever return).
     let fin_loss = if tot_slots > 0 { (tot_loss / tot_slots as f64) as f32 } else { 0.0 };
     let fin_acc = if tot_slots > 0 { tot_hits as f32 / tot_slots as f32 } else { 0.0 };
     println!(
