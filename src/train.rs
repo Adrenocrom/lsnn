@@ -6,6 +6,18 @@
 //! window. Every window is ONE learn=true GPU submission; the log line
 //! (first + every 25th window) reports loss, byte-accuracy and weight drift.
 //!
+//! Streaming is wrap-around (review fix: a large `--batch` previously made
+//! the corpus small enough for only 1-2 full windows and silently truncated
+//! `--steps`). When the next full window would read past the corpus end,
+//! `pos0` resets to 0 and training continues in the same iteration — the
+//! corpus effectively repeats and the network state carries over (no
+//! `engine.reset_state()`), i.e. the model sees the legitimate larger
+//! corpus of the file concatenated with itself. The wrap notice prints at
+//! most once per session. Degenerate case: a corpus smaller than ONE full
+//! window ((window+1)*batch bytes — the last byte's target sits one batch
+//! row beyond the window) cannot fit even at pos0 0, so nothing is trained
+//! and `windows` stays 0 (honest no-save path below).
+//!
 //! The helpers `print_banner` / `load_or_build_model` / `param_drift_l1` are
 //! shared with `run.rs` / `gen.rs` so all three modes emit identical header
 //! lines and identical `--load`/`--hidden` wiring (plan.md main.rs contract:
@@ -91,11 +103,26 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
 
     let t = cfg.window as usize;
     let b = cfg.batch as usize;
-    // Early-stop guard: the highest corpus index touched by a window is
+    // Window footprint: the highest corpus index touched by a window is
     // pos0 + T*B + B - 1 (the last byte's target is one batch row beyond
     // the window), so a full window needs pos0 + (T+1)*B bytes.
     let win_span = (cfg.window as u64 + 1) * cfg.batch as u64;
     let corpus_len = corpus.len() as u64;
+    // Degenerate corpus (review fix): smaller than ONE full window, so no
+    // position — not even pos0 0 — fits and wrap-around could not help.
+    // Skip the training loop entirely (bound `steps` to 0): `windows` stays
+    // 0 and the existing honesty epilogue reports "nothing trained -- model
+    // not saved" with exit 0.
+    if win_span > corpus_len {
+        println!(
+            "train stopping early: corpus ({corpus_len} bytes) is smaller than one full window \
+             (needs {win_span} = (window+1)*batch bytes) -- nothing trained"
+        );
+    }
+    // Loop bound: the degenerate check collapses `steps` to 0 so the loop is
+    // skipped wholesale; otherwise wrap-around makes every requested window
+    // run (windows == cfg.steps).
+    let steps = if win_span > corpus_len { 0 } else { cfg.steps as u64 };
 
     let mut pos0: u64 = 0;
     let mut tot_loss = 0.0f64;
@@ -103,6 +130,16 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
     let mut tot_hits: u64 = 0;
     let mut windows: u64 = 0;
     let mut trained_added: u64 = 0;
+    // Wrap-around corpus streaming (review fix): the next window's span may
+    // reach past the corpus end while the corpus is still larger than one
+    // full window. Instead of stopping early, `pos0` resets to 0 and the
+    // SAME iteration continues from the corpus start: the corpus repeats
+    // (equivalent to concatenating it with itself) and the network state
+    // carries over — no `engine.reset_state()` here on purpose, matching
+    // how `run` REPL lines keep continuous streaming context. The loop
+    // bound above collapses `steps` to 0 in the degenerate one-window
+    // case, so every wrap has a fitting pos0 0 to go to and cannot loop.
+    let mut wrapped_notice = false;
     // Drift readback throttle (review fix): read_model used to run TWICE per
     // window on the hot path even though drift is only PRINTED on logged
     // windows (first + every 25th). Now the before/after readback pair
@@ -116,14 +153,20 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
     // window alone. Unlogged windows are simply never read back.
     let mut drift_before: Option<Model> = None;
 
-    for i in 0..cfg.steps as u64 {
+    for i in 0..steps {
         if pos0 + win_span > corpus_len {
-            println!(
-                "train stopping early: window {} would read past the corpus \
-                 (pos0 {pos0} needs {win_span} bytes, corpus has {corpus_len})",
-                i + 1
-            );
-            break;
+            // Wrap (see the comment before the accumulators): the corpus is
+            // larger than one full window, so pos0 0 always affords one.
+            pos0 = 0;
+            // ONE-TIME notice: later wraps reuse the same wrap position and
+            // are silent, whatever the number of wraps in a session.
+            if !wrapped_notice {
+                wrapped_notice = true;
+                println!(
+                    "train: next window would read past the corpus end -- \
+                     wrapping pos0 to 0 (the corpus repeats; network state carries over)"
+                );
+            }
         }
         let mut bytes = vec![0u8; t * b];
         let mut targets = vec![0u8; t * b];

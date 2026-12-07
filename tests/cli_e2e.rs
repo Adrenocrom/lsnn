@@ -344,3 +344,98 @@ fn f_run_without_save_writes_no_model() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn g_train_wraps_small_corpus() {
+    // wrap-around streaming pin (review fix): a short corpus used to stop
+    // training after the few windows it could afford (`train stopping
+    // early: window N would read past the corpus`); now pos0 wraps to 0 and
+    // the corpus repeats. Math: win_span = (4+1)*2 = 10, corpus 24 bytes ⇒
+    // pos0 0 fits (10 ≤ 24), pos0 8 fits (18 ≤ 24), pos0 16 needs 26 > 24
+    // ⇒ wraps to 0, so all three requested windows run.
+    let dir = temp_dir("wrap");
+    let corpus = dir.join("corpus.txt");
+    std::fs::write(&corpus, "abcabc".repeat(4)).unwrap(); // 24 bytes
+    let model = dir.join("m.lsnn");
+    let (code, out) = run(
+        &[
+            "train",
+            "--source",
+            corpus.to_str().unwrap(),
+            "--hidden",
+            "16,16",
+            "--window",
+            "4",
+            "--batch",
+            "2",
+            "--steps",
+            "3",
+            "--save",
+            model.to_str().unwrap(),
+            "--seed",
+            "7",
+        ],
+        None,
+    );
+    if skipped(code, &out) {
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!("SKIP e2e train wrap: no GPU adapter");
+        return;
+    }
+    assert_eq!(code, 0, "train failed:\n{out}");
+    assert!(out.contains("train done: windows 3"), "steps truncated (no wrap?):\n{out}");
+    assert!(!out.contains("windows 2"), "windows must be 3, not 2:\n{out}");
+    assert!(
+        out.contains("wrap"),
+        "one-time wrap notice missing:\n{out}"
+    );
+    assert!(out.contains("model saved:"), "model must be saved after 3 windows:\n{out}");
+    assert!(model.exists(), "model file not created:\n{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn h_train_corpus_smaller_than_window() {
+    // degenerate pin (review fix): a corpus smaller than ONE full window
+    // (win_span = (2+1)*2 = 6 > 3 bytes) cannot wrap — no position fits —
+    // so nothing is trained and the model must NOT be saved (exit 0).
+    let dir = temp_dir("tiny");
+    let corpus = dir.join("corpus.txt");
+    std::fs::write(&corpus, "abc").unwrap(); // 3 bytes
+    let model = dir.join("m.lsnn");
+    let (code, out) = run(
+        &[
+            "train",
+            "--source",
+            corpus.to_str().unwrap(),
+            "--hidden",
+            "16,16",
+            "--window",
+            "2",
+            "--batch",
+            "2",
+            "--steps",
+            "5",
+            "--save",
+            model.to_str().unwrap(),
+            "--seed",
+            "7",
+        ],
+        None,
+    );
+    if skipped(code, &out) {
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!("SKIP e2e train tiny corpus: no GPU adapter");
+        return;
+    }
+    assert_eq!(code, 0, "degenerate corpus must still exit 0:\n{out}");
+    assert!(
+        out.contains("is smaller than one full window"),
+        "degenerate early-stop message missing:\n{out}"
+    );
+    assert!(out.contains("nothing trained"), "honesty line missing:\n{out}");
+    assert!(out.contains("train done: windows 0"), "windows must be 0:\n{out}");
+    assert!(!out.contains("model saved:"), "degenerate run must not save:\n{out}");
+    assert!(!model.exists(), "degenerate run must not write the model file");
+    let _ = std::fs::remove_dir_all(&dir);
+}
