@@ -3,13 +3,17 @@
 //! GPU soft-skip: this is a binary-only crate, so the e2e tests cannot
 //! import the engine to probe for an adapter. Instead each test inspects the
 //! child's combined output for the adapter error message (`GpuError::
-//! NoAdapter` renders as "no suitable GPU adapter") and treats that as a
-//! skip. Everything runs on absolute paths (cargo runs tests with cwd =
-//! package root) in a per-test temp dir under std::env::temp_dir().
+//! NoAdapter` renders as "no suitable GPU adapter") AND a failure exit code
+//! (conjunction — output merely containing the phrase on a passing run is
+//! not a skip) and treats that as a skip. Everything runs on absolute paths
+//! (cargo runs tests with cwd = package root) in a per-test temp dir under
+//! std::env::temp_dir().
+//!
+//! Run-mode flag governance (review fix): run accepts only --load / --save /
+//! --learn / --autosave-k / --window, so the REPL tests first TRAIN a tiny
+//! fixture model (train mode) and then `run --load` it.
 
-#![allow(dead_code)]
-
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const BIN: &str = env!("CARGO_BIN_EXE_lsnn");
@@ -30,8 +34,14 @@ fn temp_dir(tag: &str) -> PathBuf {
 }
 
 fn run(args: &[&str], stdin: Option<&str>) -> (i32, String) {
+    run_in(Path::new("/"), args, stdin)
+}
+
+/// Like [`run`] but with the child's cwd set to `dir` (default-save files
+/// like ./model.lsnn land there instead of /).
+fn run_in(dir: &Path, args: &[&str], stdin: Option<&str>) -> (i32, String) {
     let mut cmd = Command::new(BIN);
-    cmd.args(args).current_dir("/");
+    cmd.args(args).current_dir(dir);
     if stdin.is_some() {
         cmd.stdin(Stdio::piped());
     } else {
@@ -39,27 +49,82 @@ fn run(args: &[&str], stdin: Option<&str>) -> (i32, String) {
     }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().expect("spawn lsnn binary");
-    if let Some(si) = stdin {
-        use std::io::Write;
-        child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(si.as_bytes())
-            .expect("write stdin");
-    }
+    // The child's stdin is written from a spawned thread while
+    // `wait_with_output()` drains stdout/stderr concurrently — writing
+    // stdin inline before waiting deadlocked once the child filled the
+    // 64-KiB stdout pipe (parent stuck in write_all, child stuck writing
+    // stdout).
+    let writer = stdin.map(|si| {
+        let mut pipe = child.stdin.take().expect("child stdin piped");
+        // 'static for the thread: copy the (test-sized) stdin bytes.
+        let data = si.as_bytes().to_vec();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let _ = pipe.write_all(&data);
+            // dropping `pipe` closes stdin so the child sees EOF
+        })
+    });
     let out = child.wait_with_output().expect("child output");
+    if let Some(w) = writer {
+        w.join().expect("stdin writer thread panicked");
+    }
     let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
     text.push('\n');
     text.push_str(&String::from_utf8_lossy(&out.stderr));
     (out.status.code().unwrap_or(-1), text)
 }
 
-/// Skip gate: no adapter ⇒ child prints "no suitable GPU adapter" and exits 1.
-fn skipped(output: &str) -> bool {
-    output.contains("no suitable GPU adapter")
-        || output.contains("NoAdapter")
-        || output.contains("no suitable")
+/// Skip gate (stricter, review fix): the specific no-adapter message AND a
+/// failure exit code, as a conjunction.
+fn skipped(code: i32, output: &str) -> bool {
+    code != 0 && output.contains("no suitable GPU adapter")
+}
+
+/// The per-line tape format is `{tape} acc h/n …` with the tape a run of
+/// `.` (hit) / `x` (miss) symbols — assert a line's head matches
+/// `^[.x]{2,} ` instead of the old loose `output.contains(".")` (which any
+/// prose dot satisfied).
+fn has_tape_line(out: &str) -> bool {
+    out.lines().any(|l| {
+        let Some(space) = l.find(' ') else {
+            return false;
+        };
+        space >= 2 && l[..space].bytes().all(|b| b == b'.' || b == b'x')
+    })
+}
+
+/// Train a tiny fixture model in `dir` (abcabc… ×40 corpus, [8,8] hidden,
+/// 6 windows) and return its path. `None` = soft skip (no GPU adapter); the
+/// caller must clean up the temp dir on that path.
+fn train_fixture(dir: &Path, tag: &str) -> Option<PathBuf> {
+    let corpus = dir.join(format!("corpus-{tag}.txt"));
+    std::fs::write(&corpus, "abcabcabc".repeat(40)).unwrap();
+    let model = dir.join(format!("m-{tag}.lsnn"));
+    let (code, out) = run(
+        &[
+            "train",
+            "--source",
+            corpus.to_str().unwrap(),
+            "--hidden",
+            "8,8",
+            "--window",
+            "8",
+            "--steps",
+            "6",
+            "--save",
+            model.to_str().unwrap(),
+            "--seed",
+            "7",
+        ],
+        None,
+    );
+    if skipped(code, &out) {
+        eprintln!("SKIP e2e {tag}: no GPU adapter");
+        return None;
+    }
+    assert_eq!(code, 0, "fixture train failed:\n{out}");
+    assert!(model.exists(), "fixture model missing:\n{out}");
+    Some(model)
 }
 
 #[test]
@@ -86,7 +151,9 @@ fn a_train_save_then_generate() {
         ],
         None,
     );
-    if skipped(&out) {
+    if skipped(code, &out) {
+        // clean up the temp dir on the skip path too (review fix)
+        let _ = std::fs::remove_dir_all(&dir);
         eprintln!("SKIP e2e train: no GPU adapter");
         return;
     }
@@ -110,7 +177,8 @@ fn a_train_save_then_generate() {
         ],
         None,
     );
-    if skipped(&out) {
+    if skipped(code, &out) {
+        let _ = std::fs::remove_dir_all(&dir);
         eprintln!("SKIP e2e generate: no GPU adapter");
         return;
     }
@@ -128,29 +196,34 @@ fn a_train_save_then_generate() {
 #[test]
 fn b_run_repl_learn_stats_quit() {
     let dir = temp_dir("run");
-    let model = dir.join("m.lsnn");
+    // run mode takes only --load/--save/--learn/--autosave-k/--window: the
+    // REPL gets a pre-trained fixture model (previously a silently-built
+    // fresh model from the now-rejected --hidden).
+    let Some(model) = train_fixture(&dir, "run") else {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
     let (code, out) = run(
         &[
             "run",
-            "--hidden",
-            "16,16",
+            "--load",
+            model.to_str().unwrap(),
             "--window",
             "8",
             "--save",
-            model.to_str().unwrap(),
-            "--seed",
-            "7",
+            dir.join("unused.lsnn").to_str().unwrap(),
         ],
         // 11 bytes > window 8 ⇒ run_window_steps runs in an 8+3 chunk pair
         Some("hello world\n/stats\n/quit\n"),
     );
-    if skipped(&out) {
+    if skipped(code, &out) {
+        let _ = std::fs::remove_dir_all(&dir);
         eprintln!("SKIP e2e run: no GPU adapter");
         return;
     }
     assert_eq!(code, 0, "run failed:\n{out}");
     assert!(out.contains("acc"), "missing tape acc:\n{out}");
-    assert!(out.contains("."), "missing tape hit char:\n{out}");
+    assert!(has_tape_line(&out), "missing shaped tape line:\n{out}");
     assert!(
         out.contains("steps_trained"),
         "missing /stats steps_trained:\n{out}"
@@ -167,7 +240,7 @@ fn b_run_repl_learn_stats_quit() {
         })
         .unwrap_or(0);
     assert!(trained >= 11, "expected >= 11 trained steps after 'hello world', got {trained}");
-    // run mode does NOT save without autosave-k//save (covered by test c)
+    // run mode does NOT save without autosave-k//save (pinned by test f)
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -175,21 +248,24 @@ fn b_run_repl_learn_stats_quit() {
 fn c_run_learn_off_on_save() {
     let dir = temp_dir("runsave");
     let out_model = dir.join("out.lsnn");
+    let Some(model) = train_fixture(&dir, "runsave") else {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
     let (code, out) = run(
         &[
             "run",
-            "--hidden",
-            "8,8",
+            "--load",
+            model.to_str().unwrap(),
             "--window",
             "8",
-            "--seed",
-            "5",
             "--save",
             out_model.to_str().unwrap(),
         ],
         Some("/learn off\nabc\n/learn on\nabcd\n/save\n/quit\n"),
     );
-    if skipped(&out) {
+    if skipped(code, &out) {
+        let _ = std::fs::remove_dir_all(&dir);
         eprintln!("SKIP e2e run save: no GPU adapter");
         return;
     }
@@ -200,7 +276,8 @@ fn c_run_learn_off_on_save() {
     );
     assert!(out.contains("saved:"), "save confirmation missing:\n{out}");
     assert!(out_model.exists(), "saved model missing");
-    // frozen line must still print a tape
+    // frozen line must still print a TAPE-SHAPED line (3 scored bytes)
+    assert!(has_tape_line(&out), "frozen tape missing:\n{out}");
     assert!(out.contains("acc 0/3") || out.contains("acc 1/3") || out.contains("acc 2/3")
         || out.contains("acc 3/3"), "frozen tape missing:\n{out}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -218,6 +295,13 @@ fn d_bad_flag_exit_code_2() {
     let (code, out) = run(&[], None);
     assert_eq!(code, 2, "missing subcommand must exit 2:\n{out}");
     assert!(out.contains("missing subcommand"));
+    // mode-irrelevant flag: governance error, exit 2 (was a silent no-op)
+    let (code, out) = run(&["generate", "--load", "nope.lsnn", "--save", "x"], None);
+    assert_eq!(code, 2, "generate --save must be a governance error:\n{out}");
+    assert!(
+        out.contains("--save is not valid in generate mode"),
+        "governance message missing:\n{out}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -228,4 +312,35 @@ fn e_help_exit_0() {
     assert!(out.contains("USAGE"));
     assert!(out.contains("--window"));
     // no GPU needed for help
+    // --help is honoured at ANY position too
+    let (code, out) = run(&["train", "--seed", "5", "--help"], None);
+    assert_eq!(code, 0, "train --help must exit 0:\n{out}");
+    assert!(out.contains("USAGE"));
+}
+
+#[test]
+fn f_run_without_save_writes_no_model() {
+    // review-fix pin: `run` without --save and without /save must NOT
+    // create ./model.lsnn (the default save target stays unused).
+    let dir = temp_dir("nosave");
+    let Some(model) = train_fixture(&dir, "nosave") else {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+    let (code, out) = run_in(
+        &dir,
+        &["run", "--load", model.to_str().unwrap(), "--learn", "on"],
+        Some("abc\n/quit\n"),
+    );
+    if skipped(code, &out) {
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!("SKIP e2e run nosave: no GPU adapter");
+        return;
+    }
+    assert_eq!(code, 0, "run failed:\n{out}");
+    assert!(
+        !dir.join("model.lsnn").exists(),
+        "run without /save must not create the default model file:\n{out}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

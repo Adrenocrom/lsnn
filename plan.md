@@ -39,11 +39,11 @@ corpus training. `run` mode trains while running with batch size 1.
   COPY_SRC — wgpu 30 rule). (b) *stream batch* B (--batch, default 1): independent streams share
   weights; per-batch ΔW staged then reduced via sum over b (no f32 atomics in WGSL).
   `run` mode: B=1, T=line bytes (online learning). Weights updated only in the reduce/apply pass.
-- **Savefile** (`*.lsnn`): magic `LSNNMODL`, u32 version=1, u32 hdr_len, JSON header
+- **Savefile** (`*.lsnn`): magic `LSNNMODL`, u32 version=2, u32 hdr_len, JSON header
   `{topology:{input,hidden[],readout,dt_ms,alif_fraction,refrac_steps,tau_m_ms,tau_a_ms,beta,
-  gamma_pd,fb_scale,blocks:[{kind,rows,cols}]}, meta:{steps_trained,eta,eta_out,lambda_reg,batch,
+  gamma_pd,fb_scale,r_target,blocks:[{kind,rows,cols}]}, meta:{steps_trained,eta,eta_out,lambda_reg,batch,
   window,created}}`, then sections `[u32 id][u32 count][f32...]`:
-  0=W(packed in block order) 1=Wout 2=bias 3=FB(packed). Loader rebuilds ANY topology from header.
+  0=W(packed in block order) 1=Wout 2=bias 3=FB([readout][hidden_total] row-major). Loader rebuilds ANY topology from header.
 
 ## Module contracts
 - `src/rng.rs`: `SplitMix64` seedable; `next_f32`, `gauss` (Box–Muller). No external crates.
@@ -90,7 +90,8 @@ corpus training. `run` mode trains while running with batch size 1.
 Bind group 0, all COMPUTE; uniform `ParamsStatic` (binding 0, non-dynamic) holding:
 n_in, n_out, batch, n_blocks, n_hidden_total, layer_count, plus nothing step-dependent.
 Storage read-only: 14 BLOCKTBL (vec4u×2 per block), 15 LAYPAR (vec4f per hidden layer:
-alpha, rho, v_th, gamma_pd), 4 BETA (f32 per hidden neuron), 17 FB (f32).
+alpha, rho, v_th, gamma_pd), 4 BETA (f32 per hidden neuron), 17 FB (f32, [readout][hidden_total]
+feedback row-major).
 Storage read_write: 3 STEPDATA (u32, **dynamic offset**, stride 256 B/step: [B u32 cur_byte][B u32
 target][pad]); 2 LOSS (f32, **dynamic offset**, stride 256 B: loss per batch element at slot t);
 16 CUR (per hidden neuron/batch input current); 5 W; 6 DELW (per batch × synapse, W-packed); 7 EPSA
@@ -330,3 +331,35 @@ FB gauss(0,1)*fb_scale. Init on host, uploaded once.
 - eta scale (user-facing): CLI eta/eta_out are WINDOW-MEAN rates — the engine applies
   ΔW = −eta/T·Σ_t L·e (e-prop Alg. 1 episode form). The mandated eta 0.01 / eta-out 0.004 at
   T=32 correspond to per-step 3.1e-4/1.25e-4.
+- P5 review-fix wave (verified code-review findings, all with tests): (1) `learn_signal` wrote
+  LJ j-major (`LJ[g]`, g = j·B + b) while `update_input`/`update_eprop` read it batch-major —
+  only correct for batch = 1; now `LJ[state(j,b)] = b*n_hidden_total + j` (GPU test T12 proves
+  the batch rows swap bit-exactly between two engines with swapped streams). (2) `encode_step`
+  dispatched `deliver`/`integrate`/`traces` with the LAYER-0 x-extent, so any layer larger
+  than hidden[0] advanced only a layer0-sized PREFIX of itself and the rest of its neurons
+  stayed at their zero initial state forever on asymmetric topologies ([512,2048]:
+  layer-1 neurons 512..2048 dead); now the x-extent covers the largest hidden layer (GPU test
+  T13 pins nonzero deep-layer state and a layer-1 spike on [512,2048]). (3) `reset_state` zeroed the WHOLE BIASBUF incl. the learned
+  bias prefix that read_model reads back (save-after-reset persisted zeros); now only the
+  delbias region [n_out, n_out·(batch+1)) is cleared (GPU test T8b pins the bias across
+  reset). (4) ParamsStatic.pad0 → `kappa_m` (membrane leak): the readout eligibility
+  `e_out = κ·x1^{t-1} + z^t` was exact only when τ_m = τ_out = 20 ms; with κ_m ≡ α it is the
+  post-update presyn trace for ANY τ_m (τ_m = 20 keeps bit-identical behaviour; readout
+  integrator keeps its own κ). (5) FB matrix shape fixed from square hidden_total² to
+  [readout × hidden_total] — the square shape read out of bounds (naga-clamped, silently
+  wrong feedback) whenever readout > hidden_total; savefile bumped to VERSION 2 (header
+  gains required `r_target`; v1 square-FB files rejected with a retrain/regenerate hint).
+  (6) r_target is now persisted (live CLI training param, was hardcoded 10.0 on load) and
+  converted Hz → per-step as r·dt_ms/1000 (the /1000 assumed dt = 1 ms). Savefile strictness:
+  RFC 8259 leading-zero rejection, f32bits markers must be exactly 8 lowercase hex digits,
+  save() rejects non-finite floats and writes atomically (.tmp + rename). Engine robustness:
+  upload_model/Buffers::new validate all four section lengths, run_window_steps validates
+  input-byte range and rejects learn=true without targets (stale-DELTA guard), staging sizes
+  are checked with a 1 GiB guard. Map/poll hardening: map_async errors are captured into a
+  typed GpuError (no more swallowed `|_| {}`) and UnmapGuard drop guards unmap stagings on
+  every exit path (a failed map no longer poisons later map_async calls). Dispatch tightening:
+  loss_delta gets exactly batch lanes and reduce_bias exactly n_out lanes (new
+  dispatch_flat_1d; both kernels decode only lane0). Dead code removed (struct Neur,
+  SlotStaging/WholeStaging/NeurStaging) and the module-wide dead_code allow replaced by
+  item-scoped ones. Topology::validate now pins the byte-level contract
+  (input == 256 && readout == 256).

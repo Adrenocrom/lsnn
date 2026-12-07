@@ -75,3 +75,38 @@ fn roundtrip_across_different_topology_and_markers() {
     assert!(back.summary_line().contains("307"));
     let _ = std::fs::remove_file(&path);
 }
+
+// ---- v2 review additions -----------------------------------------------
+
+/// Byte-level contract (v2 review fix): Topology::validate pins input AND
+/// readout to 256; tampered sizes must be rejected with the canonical
+/// message.
+#[test]
+fn validate_pins_byte_level_256_sizes() {
+    let t = Topology::from_hidden(&[307, 512], NeuronParams::default()).unwrap();
+    assert_eq!(t.input, 256);
+    assert_eq!(t.readout, 256);
+    let mut bad = t.clone();
+    bad.input = 128;
+    let e = bad.validate().unwrap_err();
+    assert!(e.contains("requires input == 256"), "{e}");
+    assert!(e.contains("got 128"), "{e}");
+    let mut bad = t.clone();
+    bad.readout = 1000;
+    let e = bad.validate().unwrap_err();
+    assert!(e.contains("requires readout == 256"), "{e}");
+    assert!(e.contains("got 1000"), "{e}");
+    // r_target persistence header roundtrip on this (different) topology.
+    let topo = Topology::from_hidden(&[97, 65], NeuronParams {
+        r_target: 3.7,
+        ..NeuronParams::default()
+    })
+    .unwrap();
+    let model = Model::new_random(topo, 9, Meta::default());
+    let p = tmp_path("rtarget");
+    model.save(&p).expect("save");
+    let back = Model::load(&p).expect("load");
+    let _ = std::fs::remove_file(&p);
+    assert_eq!(back.topology.neuron.r_target, 3.7);
+    assert_eq!(back.topology, model.topology);
+}

@@ -8,6 +8,11 @@
 //! Bytes, not tokens: all I/O is UTF-8 bytes (256 in/out channels).
 //!
 //! Exit codes: 2 = usage/validation error, 1 = runtime error, 0 = ok.
+//! Every process exit is owned by `real_main` (`split_mode` reports a result
+//! instead of exiting internally), and flags are governed per mode: a flag
+//! outside the chosen mode's accepted set is a usage error, never a
+//! silently-ignored no-op (e.g. `generate --save out.lsnn` did nothing and
+//! would now exit 2).
 
 mod gpu;
 mod rng;
@@ -21,8 +26,8 @@ mod train;
 mod textgen;
 
 use run::RunCfg;
-use textgen::GenCfg;
 use std::path::PathBuf;
+use textgen::GenCfg;
 use train::TrainCfg;
 
 const USAGE: &str = "\
@@ -38,40 +43,49 @@ MODES:
 
 Global note: everything is byte-level UTF-8; generated output may split
 multibyte characters at the --len boundary (printed lossy via U+FFFD).
+Flags are enforced per mode: a flag outside the chosen mode's accepted
+set is a usage error (exit 2).
 
-FLAGS (--key value):
+FLAGS (--key value; enforced PER MODE — a flag outside the mode's
+accepted set is a usage error, exit 2):
   --source PATH          corpus file (train); prompt head source (generate)
   --hidden LIST          hidden layers, comma-separated, min 2 layers,
                          each >= 1 neuron, e.g. \"1024,2048\" (default: none —
-                         required when building without --load)
+                         needed to TRAIN without --load) (train only)
   --allow-big            permit any hidden layer > 2048 neurons
-                         (without it, layer > 2048 errors)
+                         (without it, layer > 2048 errors) (train only)
   --batch N              stream batch B, 1..=32 (default 1; train only)
-  --window N             temporal window T >= 1 (default 32)
-  --steps N              training windows (train; default 200)
-  --eta F                hidden learning rate (default 0.005)
-  --eta-out F            readout learning rate (default 0.001)
-  --lambda-reg F         rate-regularizer strength (default 0.001)
-  --tau-a F              ALIF adaptation tau in ms (default 2000)
-  --beta F               adaptation strength (default 0.07)
-  --alif-fraction F      fraction of ALIF neurons per layer, 0..=1 (default 0.25)
-  --refrac N             refractory steps (default 2)
-  --r-target F           target firing rate Hz (default 10.0)
-  --fb-scale F           feedback-matrix init scale (default 1.0)
+  --window N             temporal window T, 1..=4096 (default 32)
+  --steps N              training windows 1..=10000000 (train; default 200)
+  --eta F                hidden learning rate (default 0.005; train, run)
+  --eta-out F            readout learning rate (default 0.001; train, run)
+  --lambda-reg F         rate-regularizer strength (default 0.001; train, run)
+  --tau-a F              ALIF adaptation tau in ms, > 0 (default 2000; train)
+  --beta F               adaptation strength (default 0.07; train)
+  --alif-fraction F      fraction of ALIF neurons per layer, 0..=1
+                         (default 0.25; train)
+  --refrac N             refractory steps (default 2; train)
+  --r-target F           target firing rate Hz (default 10.0; train)
+  --fb-scale F           feedback-matrix init scale (default 1.0; train)
   --seed N               init/sampling seed u64 (default 42)
   --load PATH            load a previously saved .lsnn model
-  --save PATH            save target (default \"model.lsnn\")
-  --autosave-k N         autosave every N windows/learned lines (default 0 = off)
-  --len N                bytes to generate (generate; default 64)
-  --temperature F        0 = argmax, > 0 = softmax sampling (default 0.0)
+  --save PATH            save target (default \"model.lsnn\"; train, run)
+  --learn on|off         start the REPL learning on/off (default on; run only)
+  --autosave-k N         autosave every N learned lines (default 0 = off;
+                         run only)
+  --len N                bytes to generate 1..=1000000 (generate; default 64)
+  --temperature F        0 = argmax, > 0 = softmax sampling (default 0.0;
+                         generate only)
   --prompt STRING        generation prompt (else --source head, else a
-                         deterministic 1-byte default context)
-  --help                 this text
+                         deterministic 1-byte default context) (generate only)
+  --help                 this text (honoured at any argument position)
 
 RUN REPL COMMANDS (stdin, one per line):
   /save [path]           save the model (default: --save path)
-  /stats                 lines/bytes/hits/accuracy/steps_trained/drift
+  /stats                 lines/bytes/hits/accuracy/steps_trained +
+                         weight drift since the last /reset (or start)
   /reset                 clear network state + running counters
+                         (also re-baselines the /stats drift)
   /learn on|off          toggle online learning for subsequent lines
   /quit                  leave the REPL (EOF also ends it)
 
@@ -81,12 +95,79 @@ EXAMPLES:
   lsnn generate --load model.lsnn --prompt \"Once \" --len 400 --temperature 0.8
 ";
 
+/// Short usage line printed by usage errors (the full table is one
+/// `lsnn --help` away — kept out of error noise).
+const USAGE_SHORT: &str = "\
+usage: lsnn <MODE> [FLAGS]        modes: train, run, generate
+try `lsnn --help` for the full flag table";
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Mode {
     Train,
     Run,
     Generate,
     Help,
+}
+
+impl Mode {
+    fn name(self) -> &'static str {
+        match self {
+            Mode::Train => "train",
+            Mode::Run => "run",
+            Mode::Generate => "generate",
+            Mode::Help => "help",
+        }
+    }
+}
+
+/// Per-mode flag governance (review fix): flags outside the mode's accepted
+/// set are rejected (exit 2) instead of being silently ignored per mode cfg.
+const TRAIN_FLAGS: &[&str] = &[
+    "--source", "--hidden", "--batch", "--window", "--steps", "--eta",
+    "--eta-out", "--lambda-reg", "--tau-a", "--beta", "--alif-fraction",
+    "--refrac", "--r-target", "--fb-scale", "--seed", "--load", "--save",
+    "--allow-big",
+];
+const RUN_FLAGS: &[&str] = &["--load", "--save", "--learn", "--autosave-k", "--window"];
+const GEN_FLAGS: &[&str] = &[
+    "--load", "--prompt", "--source", "--len", "--temperature", "--seed",
+];
+/// Every flag this parser knows (anything else is "unknown flag").
+const KNOWN_FLAGS: &[&str] = &[
+    "--allow-big", "--source", "--hidden", "--batch", "--window", "--steps",
+    "--eta", "--eta-out", "--lambda-reg", "--tau-a", "--beta",
+    "--alif-fraction", "--refrac", "--r-target", "--fb-scale", "--seed",
+    "--load", "--save", "--autosave-k", "--len", "--temperature", "--prompt",
+    "--learn",
+];
+
+/// Upper bounds enforced by the single validation pass (clear ranges in the
+/// error messages; the engine would fail later and less clearly).
+const MAX_WINDOW: u32 = 4096;
+const MAX_STEPS: u32 = 10_000_000;
+const MAX_LEN: u32 = 1_000_000;
+
+fn mode_flagset(mode: Mode) -> &'static [&'static str] {
+    match mode {
+        Mode::Train => TRAIN_FLAGS,
+        Mode::Run => RUN_FLAGS,
+        Mode::Generate => GEN_FLAGS,
+        // Help never reaches parse_flags (real_main handles it before).
+        Mode::Help => &[],
+    }
+}
+
+fn flag_allowed(mode: Mode, key: &str) -> bool {
+    mode_flagset(mode).contains(&key)
+}
+
+/// Comma-joined accepted-flag list for the governance error message.
+fn accepted_list(mode: Mode) -> String {
+    mode_flagset(mode)
+        .iter()
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 const DEFAULT_SAVE: &str = "model.lsnn";
@@ -98,50 +179,95 @@ fn main() {
 }
 
 fn real_main(argv: &[String]) -> i32 {
-    let Some((mode, rest)) = split_mode(argv) else {
-        eprintln!("error: missing subcommand (expected train, run or generate)\n\n{USAGE}");
-        return 2;
-    };
-    if mode == Mode::Help {
-        print!("{USAGE}");
-        return 0;
-    }
-    match parse_flags(rest) {
-        Err(msg) => {
-            eprintln!("error: {msg}\n\n{USAGE}");
+    match split_mode(argv) {
+        Err(e @ SplitError::MissingSubcommand) => {
+            eprintln!("error: {e}\n\n{USAGE}");
             2
         }
-        Ok(f) => {
-            let cfg = match mode {
-                Mode::Train => Cfg::Train(f),
-                Mode::Run => Cfg::Run(f),
-                Mode::Generate => Cfg::Generate(f),
-                Mode::Help => unreachable!(),
-            };
-            match dispatch(cfg) {
-                Ok(()) => 0,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    1
+        Err(e @ SplitError::Unknown(_)) => {
+            // Unknown SUBCOMMAND prints the short usage line too (the old
+            // parser printed only the error line and exited 2 internally).
+            eprintln!("error: {e}\n\n{USAGE_SHORT}");
+            2
+        }
+        Ok((Mode::Help, _)) => {
+            print!("{USAGE}");
+            0
+        }
+        Ok((mode, rest)) => match parse_flags(rest, mode) {
+            Err(FlagError::Help) => {
+                // --help / -h is honoured at ANY position.
+                print!("{USAGE}");
+                0
+            }
+            Err(FlagError::Bad(msg)) => {
+                eprintln!("error: {msg}\n\n{USAGE_SHORT}");
+                2
+            }
+            Ok(f) => {
+                let cfg = match mode {
+                    Mode::Train => Cfg::Train(f),
+                    Mode::Run => Cfg::Run(f),
+                    Mode::Generate => Cfg::Generate(f),
+                    Mode::Help => unreachable!("help handled above"),
+                };
+                match dispatch(cfg) {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        1
+                    }
                 }
             }
+        },
+    }
+}
+
+/// parse_flags outcome: `--help` seen at any position (exit 0) vs a usage
+/// error (exit 2). Real errors are handed around as `String` and converted
+/// via `From`.
+enum FlagError {
+    Help,
+    Bad(String),
+}
+
+impl From<String> for FlagError {
+    fn from(msg: String) -> FlagError {
+        FlagError::Bad(msg)
+    }
+}
+
+/// Failure of the first-argument mode split; `real_main` owns the exit.
+enum SplitError {
+    MissingSubcommand,
+    Unknown(String),
+}
+
+impl std::fmt::Display for SplitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SplitError::MissingSubcommand => {
+                write!(f, "missing subcommand (expected train, run or generate)")
+            }
+            SplitError::Unknown(s) => write!(
+                f,
+                "unknown subcommand '{s}' (expected train, run or generate — \
+                 try `lsnn --help`)"
+            ),
         }
     }
 }
 
-fn split_mode(argv: &[String]) -> Option<(Mode, &[String])> {
-    let first = argv.first()?;
+fn split_mode(argv: &[String]) -> Result<(Mode, &[String]), SplitError> {
+    let first = argv.first().ok_or(SplitError::MissingSubcommand)?;
     let mode = match first.as_str() {
         "train" => Mode::Train,
         "run" => Mode::Run,
         "generate" => Mode::Generate,
         "--help" | "-h" | "help" => Mode::Help,
-        other => {
-            eprintln!("error: unknown subcommand '{other}' (expected train, run or generate)");
-            std::process::exit(2);
-        }
+        other => return Err(SplitError::Unknown(other.to_string())),
     };
-    Some((mode, &argv[1..]))
+    Ok((mode, &argv[1..]))
 }
 
 enum Cfg {
@@ -154,8 +280,7 @@ fn dispatch(cfg: Cfg) -> Result<(), String> {
     match cfg {
         Cfg::Train(f) => {
             let source = f.source.clone().ok_or("train requires --source PATH")?;
-            let hidden = f.hidden()?;
-            if hidden.is_none() && f.load.is_none() {
+            if f.hidden.is_none() && f.load.is_none() {
                 return Err("train requires --hidden \"n1,n2\" (or --load model.lsnn)".to_string());
             }
             let neuron = f.neuron()?;
@@ -163,7 +288,7 @@ fn dispatch(cfg: Cfg) -> Result<(), String> {
                 source,
                 load: f.load.clone(),
                 save: f.save.clone().unwrap_or_else(|| DEFAULT_SAVE.into()),
-                hidden,
+                hidden: f.hidden,
                 allow_big: f.allow_big,
                 neuron,
                 batch: f.batch,
@@ -178,15 +303,18 @@ fn dispatch(cfg: Cfg) -> Result<(), String> {
             train::run_train(&cfg)
         }
         Cfg::Run(f) => {
-            let hidden = f.hidden()?;
-            if hidden.is_none() && f.load.is_none() {
-                return Err("run requires --hidden \"n1,n2\" (or --load model.lsnn)".to_string());
+            // Flag governance makes --hidden unreachable in run mode (it is
+            // train-only), so a model can only come from --load.
+            if f.hidden.is_none() && f.load.is_none() {
+                return Err("run requires --load model.lsnn (run mode builds no \
+                            fresh model; --hidden is train-only)"
+                    .to_string());
             }
             let neuron = f.neuron()?;
             let cfg = RunCfg {
                 load: f.load.clone(),
                 save: f.save.clone().unwrap_or_else(|| DEFAULT_SAVE.into()),
-                hidden,
+                hidden: f.hidden,
                 allow_big: f.allow_big,
                 neuron,
                 window: f.window,
@@ -200,10 +328,13 @@ fn dispatch(cfg: Cfg) -> Result<(), String> {
             run::run_repl(&cfg)
         }
         Cfg::Generate(f) => {
-            let hidden = f.hidden()?;
-            if hidden.is_none() && f.load.is_none() {
+            // Flag governance makes --hidden unreachable in generate mode
+            // (train-only), so a model can only come from --load.
+            if f.hidden.is_none() && f.load.is_none() {
                 return Err(
-                    "generate requires --hidden \"n1,n2\" (or --load model.lsnn)".to_string(),
+                    "generate requires --load model.lsnn (generate mode builds \
+                     no fresh model; --hidden is train-only)"
+                        .to_string(),
                 );
             }
             // Prompt: --prompt > --source head > default context (gen.rs).
@@ -212,7 +343,8 @@ fn dispatch(cfg: Cfg) -> Result<(), String> {
                 load: f.load.clone(),
                 source: f.source.clone(),
                 prompt: f.prompt.clone(),
-                hidden,
+                prompt_explicitly_empty: f.prompt_explicitly_empty(),
+                hidden: f.hidden,
                 allow_big: f.allow_big,
                 neuron,
                 window: f.window,
@@ -228,10 +360,12 @@ fn dispatch(cfg: Cfg) -> Result<(), String> {
     }
 }
 
-/// Raw flag bag (defaults per task contract).
+/// Raw flag bag (defaults per task contract). `hidden` carries the parsed
+/// layer sizes (the single validation pass fills it from `hidden_raw`).
 struct Flags {
     source: Option<PathBuf>,
     hidden_raw: Option<String>,
+    hidden: Option<Vec<usize>>,
     allow_big: bool,
     batch: u32,
     window: u32,
@@ -260,6 +394,7 @@ impl Default for Flags {
         Flags {
             source: None,
             hidden_raw: None,
+            hidden: None,
             allow_big: false,
             batch: 1,
             window: 32,
@@ -287,39 +422,10 @@ impl Default for Flags {
 }
 
 impl Flags {
-    /// Parse the hidden-layer list: >= 2 layers, each >= 1 element.
-    fn hidden(&self) -> Result<Option<Vec<usize>>, String> {
-        match &self.hidden_raw {
-            None => Ok(None),
-            Some(raw) => {
-                let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
-                if parts.len() < 2 {
-                    return Err(format!(
-                        "--hidden needs at least 2 comma-separated layers, got '{raw}'"
-                    ));
-                }
-                let mut sizes = Vec::with_capacity(parts.len());
-                for (i, p) in parts.iter().enumerate() {
-                    let n: usize = p.parse().map_err(|_| {
-                        format!("--hidden: layer {i} '{p}' is not a positive integer")
-                    })?;
-                    if n == 0 {
-                        return Err(format!("--hidden: layer {i} must be >= 1 neuron"));
-                    }
-                    sizes.push(n);
-                }
-                Ok(Some(sizes))
-            }
-        }
-    }
-
+    /// Build the topology NeuronParams. The values are already validated by
+    /// the single validation pass in `parse_flags` (tau-a > 0,
+    /// alif-fraction in [0,1], …).
     fn neuron(&self) -> Result<topology::NeuronParams, String> {
-        if !self.tau_a.is_finite() || self.tau_a <= 0.0 {
-            return Err(format!("--tau-a must be finite > 0, got {}", self.tau_a));
-        }
-        if !(0.0..=1.0).contains(&self.alif_fraction) {
-            return Err(format!("--alif-fraction must be in [0,1], got {}", self.alif_fraction));
-        }
         Ok(topology::NeuronParams {
             tau_m_ms: 20.0,
             tau_a_ms: self.tau_a,
@@ -332,95 +438,147 @@ impl Flags {
             fb_scale: self.fb_scale,
         })
     }
+
+    /// True iff `--prompt` was passed with an empty value (generate usage
+    /// error; the value is kept so gen.rs can double-guard).
+    fn prompt_explicitly_empty(&self) -> bool {
+        self.prompt.as_deref() == Some("")
+    }
 }
 
 /// Hand-rolled `--key value` parser; boolean flags (`--allow-big`) take no
-/// value. Unknown flags and non-numeric values exit 2 via the caller.
-fn parse_flags(argv: &[String]) -> Result<Flags, String> {
+/// value. `mode` governs the accepted flag set; unknown flags, foreign
+/// flags and non-numeric values exit 2 via the caller.
+fn parse_flags(argv: &[String], mode: Mode) -> Result<Flags, FlagError> {
     let mut f = Flags::default();
+    // Flag VALUES must not swallow the following flag: `--eta --beta 1` is
+    // a usage error, not eta="--beta". Free text (--prompt) may legitimately
+    // start with '--', so the guard is waived for exactly that flag.
+    let take_val = |i: &mut usize, key: &str| -> Result<String, FlagError> {
+        *i += 1;
+        match argv.get(*i) {
+            None => Err(FlagError::Bad(format!("flag {key} needs a value"))),
+            Some(v) if key != "--prompt" && v.starts_with("--") && v.len() > 2 => Err(
+                FlagError::Bad(format!("flag {key} needs a value (got another flag, '{v}')")),
+            ),
+            Some(v) => Ok(v.clone()),
+        }
+    };
     let mut i = 0;
     while i < argv.len() {
         let key = argv[i].as_str();
-        let take_val = |i: &mut usize, key: &str| -> Result<String, String> {
-            *i += 1;
-            argv.get(*i)
-                .cloned()
-                .ok_or_else(|| format!("flag {key} needs a value"))
-        };
+        if key == "--help" || key == "-h" {
+            return Err(FlagError::Help);
+        }
+        if !KNOWN_FLAGS.contains(&key) {
+            return Err(FlagError::Bad(format!("unknown flag '{key}'")));
+        }
+        if !flag_allowed(mode, key) {
+            return Err(FlagError::Bad(format!(
+                "{key} is not valid in {} mode (accepted: {})",
+                mode.name(),
+                accepted_list(mode)
+            )));
+        }
         match key {
             "--allow-big" => f.allow_big = true,
             "--source" => f.source = Some(PathBuf::from(take_val(&mut i, key)?)),
             "--hidden" => f.hidden_raw = Some(take_val(&mut i, key)?),
-            "--batch" => f.batch = num(key, take_val(&mut i, key)?)?,
-            "--window" => f.window = num(key, take_val(&mut i, key)?)?,
-            "--steps" => f.steps = num(key, take_val(&mut i, key)?)?,
-            "--eta" => f.eta = num(key, take_val(&mut i, key)?)?,
-            "--eta-out" => f.eta_out = num(key, take_val(&mut i, key)?)?,
-            "--lambda-reg" => f.lambda_reg = num(key, take_val(&mut i, key)?)?,
-            "--tau-a" => f.tau_a = num(key, take_val(&mut i, key)?)?,
-            "--beta" => f.beta = num(key, take_val(&mut i, key)?)?,
-            "--alif-fraction" => f.alif_fraction = num(key, take_val(&mut i, key)?)?,
-            "--refrac" => f.refrac = num(key, take_val(&mut i, key)?)?,
-            "--r-target" => f.r_target = num(key, take_val(&mut i, key)?)?,
-            "--fb-scale" => f.fb_scale = num(key, take_val(&mut i, key)?)?,
-            "--seed" => f.seed = num(key, take_val(&mut i, key)?)?,
+            "--batch" => f.batch = num_u32(key, &take_val(&mut i, key)?)?,
+            "--window" => f.window = num_u32(key, &take_val(&mut i, key)?)?,
+            "--steps" => f.steps = num_u32(key, &take_val(&mut i, key)?)?,
+            "--eta" => f.eta = num_f32(key, &take_val(&mut i, key)?)?,
+            "--eta-out" => f.eta_out = num_f32(key, &take_val(&mut i, key)?)?,
+            "--lambda-reg" => f.lambda_reg = num_f32(key, &take_val(&mut i, key)?)?,
+            "--tau-a" => f.tau_a = num_f32(key, &take_val(&mut i, key)?)?,
+            "--beta" => f.beta = num_f32(key, &take_val(&mut i, key)?)?,
+            "--alif-fraction" => f.alif_fraction = num_f32(key, &take_val(&mut i, key)?)?,
+            "--refrac" => f.refrac = num_u32(key, &take_val(&mut i, key)?)?,
+            "--r-target" => f.r_target = num_f32(key, &take_val(&mut i, key)?)?,
+            "--fb-scale" => f.fb_scale = num_f32(key, &take_val(&mut i, key)?)?,
+            "--seed" => f.seed = num_u64(key, &take_val(&mut i, key)?)?,
             "--load" => f.load = Some(PathBuf::from(take_val(&mut i, key)?)),
             "--save" => f.save = Some(PathBuf::from(take_val(&mut i, key)?)),
-            "--autosave-k" => f.autosave_k = num(key, take_val(&mut i, key)?)?,
-            "--len" => f.len = num(key, take_val(&mut i, key)?)?,
-            "--temperature" => f.temperature = num(key, take_val(&mut i, key)?)?,
+            "--autosave-k" => f.autosave_k = num_u32(key, &take_val(&mut i, key)?)?,
+            "--len" => f.len = num_u32(key, &take_val(&mut i, key)?)?,
+            "--temperature" => f.temperature = num_f32(key, &take_val(&mut i, key)?)?,
             "--prompt" => f.prompt = Some(take_val(&mut i, key)?),
             "--learn" => {
                 let v = take_val(&mut i, key)?;
                 match v.as_str() {
                     "on" => f.learn_runtime = true,
                     "off" => f.learn_runtime = false,
-                    other => return Err(format!("--learn expects on|off, got '{other}'")),
+                    other => return Err(format!("--learn expects on|off, got '{other}'").into()),
                 }
             }
-            other => return Err(format!("unknown flag '{other}'")),
+            // Governance + KNOWN_FLAGS make every other key unreachable.
+            other => return Err(format!("unknown flag '{other}'").into()),
         }
         i += 1;
     }
-    // Range validation (usage-level, exit 2).
-    if f.batch == 0 || f.batch > 32 {
-        return Err(format!("--batch must be in 1..=32, got {}", f.batch));
+    validate_flags(&mut f)?;
+    Ok(f)
+}
+
+/// THE single validation pass (review fix): one hidden-list parse (the old
+/// duplicate loop in `Flags::hidden()` is gone), all range checks here, and
+/// the caps/message wording reuse the shared constants so a constant change
+/// cannot desync the message.
+fn validate_flags(f: &mut Flags) -> Result<(), String> {
+    // --batch reuses the engine cap in check AND message.
+    if f.batch == 0 || f.batch > gpu::MAX_BATCH {
+        return Err(format!(
+            "--batch must be in 1..={}, got {}",
+            gpu::MAX_BATCH, f.batch
+        ));
     }
     // --hidden syntax checks: over-cap layers first (the more specific
-    // error), then >= 2 layers, each >= 1 neuron.
+    // error), then >= 2 layers, each >= 1 neuron. Parsed exactly once.
     if let Some(raw) = &f.hidden_raw {
         let mut over: Vec<String> = Vec::new();
-        let mut sizes: Vec<usize> = Vec::new();
-        for part in raw.split(',') {
+        let mut sizes: Vec<usize> = Vec::with_capacity(8);
+        for (i, part) in raw.split(',').enumerate() {
             let p = part.trim();
-            match p.parse::<usize>() {
-                Ok(n) => {
-                    if n > topology::DEFAULT_MAX_LAYER as usize {
-                        over.push(n.to_string());
-                    }
-                    sizes.push(n);
-                }
-                Err(_) => return Err(format!("--hidden: layer '{p}' is not a positive integer")),
+            let n: usize = p
+                .parse()
+                .map_err(|_| format!("--hidden: layer {i} '{p}' is not a positive integer"))?;
+            if n == 0 {
+                return Err(format!("--hidden: layer {i} must be >= 1 neuron"));
             }
+            if n > topology::DEFAULT_MAX_LAYER as usize {
+                over.push(n.to_string());
+            }
+            sizes.push(n);
         }
         if !over.is_empty() && !f.allow_big {
             return Err(format!(
-                "--hidden layer(s) {} exceed the 2048-neuron-per-layer cap; \
+                "--hidden layer(s) {} exceed the {}-neuron-per-layer cap; \
                  pass --allow-big to permit them",
-                over.join(",")
+                over.join(","), topology::DEFAULT_MAX_LAYER
             ));
         }
+        // Precedence kept from the old parser: the over-cap error (the more
+        // specific one) fires BEFORE this "at least 2 layers" check.
         if sizes.len() < 2 {
             return Err(format!(
                 "--hidden needs at least 2 comma-separated layers, got '{raw}'"
             ));
         }
-        if let Some(i) = sizes.iter().position(|&n| n == 0) {
-            return Err(format!("--hidden: layer {i} must be >= 1 neuron"));
-        }
+        f.hidden = Some(sizes);
     }
-    if f.window == 0 {
-        return Err(format!("--window must be >= 1, got {}", f.window));
+    if f.window == 0 || f.window > MAX_WINDOW {
+        return Err(format!("--window must be in 1..={MAX_WINDOW}, got {}", f.window));
+    }
+    if f.steps == 0 || f.steps > MAX_STEPS {
+        return Err(format!("--steps must be in 1..={MAX_STEPS}, got {}", f.steps));
+    }
+    if f.len == 0 || f.len > MAX_LEN {
+        return Err(format!("--len must be in 1..={MAX_LEN}, got {}", f.len));
+    }
+    // tau-a is strictly positive (the old >= 0 check here conflicted with
+    // the > 0 check in Flags::neuron(); this is the one canonical check).
+    if !f.tau_a.is_finite() || f.tau_a <= 0.0 {
+        return Err(format!("--tau-a must be finite > 0, got {}", f.tau_a));
     }
     if !(f.eta.is_finite() && f.eta >= 0.0) {
         return Err(format!("--eta must be finite >= 0, got {}", f.eta));
@@ -431,26 +589,56 @@ fn parse_flags(argv: &[String]) -> Result<Flags, String> {
     if !(f.lambda_reg.is_finite() && f.lambda_reg >= 0.0) {
         return Err(format!("--lambda-reg must be finite >= 0, got {}", f.lambda_reg));
     }
-    if !(f.temperature.is_finite() && f.temperature >= 0.0) {
-        return Err(format!("--temperature must be finite >= 0, got {}", f.temperature));
-    }
     if !(f.alif_fraction.is_finite() && (0.0..=1.0).contains(&f.alif_fraction)) {
         return Err(format!("--alif-fraction must be in [0,1], got {}", f.alif_fraction));
     }
-    for (name, v) in [("--tau-a", f.tau_a), ("--beta", f.beta), ("--r-target", f.r_target), ("--fb-scale", f.fb_scale)] {
+    if !(f.temperature.is_finite() && f.temperature >= 0.0) {
+        return Err(format!("--temperature must be finite >= 0, got {}", f.temperature));
+    }
+    for (name, v) in [
+        ("--beta", f.beta),
+        ("--r-target", f.r_target),
+        ("--fb-scale", f.fb_scale),
+    ] {
         if !v.is_finite() || v < 0.0 {
             return Err(format!("{name} must be finite >= 0, got {v}"));
         }
     }
-    Ok(f)
+    // An explicitly empty --prompt is a usage error in generate mode (its
+    // only valid mode): fail here (exit 2) instead of reaching the
+    // frozen-argmax dead end inside generation. --prompt "" never reaches
+    // validation in train/run — governance rejects the flag first.
+    if f.prompt_explicitly_empty() {
+        return Err("--prompt must be non-empty (or omit it)".to_string());
+    }
+    Ok(())
 }
 
-/// Generic numeric parse with a per-flag error message (covers u32/f32/u64
-/// `FromStr` in one helper).
-fn num<T: std::str::FromStr>(key: &str, raw: String) -> Result<T, String> {
-    raw.trim()
-        .parse()
-        .map_err(|_| format!("flag {key}: '{raw}' is not a valid number"))
+/// Generic numeric parse with a per-flag error message that distinguishes a
+/// malformed value from the type's range ("'4294967296' is not a valid u32
+/// (range 0..=4294967295)"-style rather than a blanket "not a valid number").
+fn num<T: std::str::FromStr>(
+    key: &str,
+    raw: &str,
+    ty: &str,
+    range: Option<String>,
+) -> Result<T, String> {
+    raw.trim().parse().map_err(|_| match range {
+        Some(r) => format!("flag {key}: '{raw}' is not a valid {ty} (range {r})"),
+        None => format!("flag {key}: '{raw}' is not a valid {ty}"),
+    })
+}
+
+fn num_u32(key: &str, raw: &str) -> Result<u32, String> {
+    num(key, raw, "u32", Some(format!("{}..={}", u32::MIN, u32::MAX)))
+}
+
+fn num_u64(key: &str, raw: &str) -> Result<u64, String> {
+    num(key, raw, "u64", Some(format!("{}..={}", u64::MIN, u64::MAX)))
+}
+
+fn num_f32(key: &str, raw: &str) -> Result<f32, String> {
+    num(key, raw, "f32", None)
 }
 
 #[cfg(test)]

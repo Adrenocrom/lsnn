@@ -20,16 +20,16 @@
 //! (`idx = b * syn + s`). DELW packs the Input block's eligibilities in slot
 //! 0 (from X1IN) followed by blocks 1..3 (e-prop, indexed by packed W
 //! offset), so reduce_apply is a single contiguous pass.
-
-// Engine contract API (plan.md "Module contracts"): several methods/types are
-// exercised only by the test targets, which the binary crate's dead_code lint
-// cannot see — the allow stays scoped here (main.rs dropped its crate-wide
-// P1 allow when the P3 modes went in).
-#![allow(dead_code)]
+//!
+//! dead_code: the v2 review deleted the stale staging types, so the
+//! module-wide allow is GONE; contract-API items that only the test targets
+//! exercise carry item-scoped `#[allow(dead_code)]` (binary crate: the lint
+//! cannot see other targets).
 
 use crate::savefile::{Meta, Model};
 use crate::topology::Topology;
 use std::fmt;
+use std::sync::{Arc, Mutex};
 use wgpu::util::DeviceExt;
 
 const SHADER_WGSL: &str = include_str!("shaders.wgsl");
@@ -49,6 +49,14 @@ const NO_TARGET: u32 = 0xFFFF_FFFF;
 /// wgsl flat-dispatch chunk stride: each `gid.y` row carries CHUNK g-values
 /// (= 65535 workgroups × 64 lanes); must equal the shader-side `CHUNK`.
 const SHADER_CHUNK: u64 = 4_194_240;
+/// Per-staging memory guard for the window-scaled readback stagings
+/// (STAGE_Y/STAGE_LOSS): a request beyond this is a CPU-side
+/// [`GpuError::Memory`], mirroring the DELW/EPSA 4 GiB guard (v2 review fix:
+/// stage sizes were window·batch scaled with UNCHECKED multiplication, so a
+/// huge batch×window would overflow/error only inside the driver). 1 GiB
+/// covers any sane batch×window×256 Y readback (the batch cap alone bounds
+/// it at 32 slots × window × 1 KiB).
+const STAGING_GUARD_BYTES: u64 = 1024 * 1024 * 1024;
 
 // ------------------------------------------------------------------ errors
 
@@ -93,7 +101,8 @@ pub fn check_batch(batch: u32) -> Result<(), GpuError> {
 
 // ------------------------------------------------------------ uniform PODs
 
-/// 64 B uniform; note the two `pad` fields (vec4-style alignment throughout).
+/// 64 B uniform (the membrane leak fills the old vec4-style pad slot; field
+/// list mirrors `struct ParamsStatic` in shaders.wgsl field-for-field).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct ParamsStatic {
@@ -104,32 +113,26 @@ struct ParamsStatic {
     n_hidden_total: u32,
     layer_count: u32,
     refrac_steps: u32,
-    pad0: u32,
+    /// Membrane leak `exp(-dt/tau_m)` feeding ONLY the readout eligibilities
+    /// (shader `update_out`): κ_m ≡ α makes `e_out = κ_m·x1^{t-1} + z^t` the
+    /// post-update presyn trace exactly for ANY τ_m. The readout INTEGRATOR
+    /// keeps its own leak `kappa` below (τ_out = 20 ms). (v2 review fix: the
+    /// old `pad0: u32` slot forced both onto `kappa`, which was exact only
+    /// when τ_m == τ_out.)
+    kappa_m: f32,
     eta: f32,
     eta_out: f32,
     lambda_reg: f32,
+    /// rate target in PER-STEP spike-fraction units (Hz · dt_ms / 1000;
+    /// gpu.rs converts the Hz-valued header field).
     r_target: f32,
     /// rate-EMA leak `exp(-dt/tau_r)`, tau_r = 100 ms
     alpha_r: f32,
     /// `1 - alpha_r`
     c_r: f32,
     dt_ms: f32,
-    /// readout integrator leak `exp(-dt/20 ms)`, host-computed
+    /// readout INTEGRATOR leak `exp(-dt/20 ms)`, host-computed
     kappa: f32,
-}
-
-/// 32 B NEUR element mirroring `struct Neur` in shaders.wgsl.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
-struct Neur {
-    v: f32,
-    a: f32,
-    x1: f32,
-    z: f32,
-    psi: f32,
-    rate: f32,
-    refr: u32,
-    pad: u32,
 }
 
 // ------------------------------------------------------------------ window
@@ -466,6 +469,27 @@ impl Buffers {
         if topo_bias.len() as u64 != n_out {
             return Err(GpuError::Memory("model bias length must equal readout"));
         }
+        // v2 review fix: model weight-buffer lengths MUST match the topology
+        // exactly — an undersized W/WOUT would let the kernels read past the
+        // uploaded content (uninitialized GPU memory ⇒ silently wrong
+        // outputs) and an oversized one would silently ignore the tail.
+        // FB is a [readout × hidden_total] row-major [k][j] matrix (the v1
+        // square hidden_total² shape read OOB whenever readout > hidden_total).
+        if topo_weights.len() as u64 != syn {
+            return Err(GpuError::Memory(
+                "model weights length must equal topology.synapse_count()",
+            ));
+        }
+        if topo_wout.len() as u64 != osyn {
+            return Err(GpuError::Memory(
+                "model wout length must equal topology.out_syn_count()",
+            ));
+        }
+        if topo_fb.len() as u64 != n_out * ht {
+            return Err(GpuError::Memory(
+                "model fb length must equal readout * hidden_total",
+            ));
+        }
         let mut bias_data = topo_bias.to_vec();
         bias_data.resize((n_out * (b + 1)) as usize, 0.0);
         let bias = upload_u32(
@@ -489,7 +513,7 @@ impl Buffers {
                     .ok_or(GpuError::Memory("loss size overflow"))?,
             )?,
             // Every scalar buffer below is sized in BYTES (f32 = 4 B, one
-            // `Neur` = 32 B): CUR/LJ hold hidden_total × batch floats,
+            // NEUR struct = 32 B): CUR/LJ hold hidden_total × batch floats,
             // DELW/EPSA batch × synapse floats, NEUR batch × hidden × 32 B.
             cur: mk(
                 "cur",
@@ -620,6 +644,10 @@ pub struct Engine {
 
     params_buf: wgpu::Buffer,
     bufs: Buffers,
+    // Kept alive for symmetry with `bg` (wgpu keeps no layout ref; future
+    // introspection/debug hooks may need it) — but nothing reads it yet:
+    // item-scoped dead_code allow keeps the module-wide allow removed.
+    #[allow(dead_code)]
     bgl: wgpu::BindGroupLayout,
     bg: wgpu::BindGroup,
     pipelines: Pipelines,
@@ -654,6 +682,7 @@ impl Engine {
     }
 
     /// Deterministic random-init convenience constructor.
+    #[allow(dead_code)] // contract API: exercised only by the test targets
     pub fn build(
         topology: Topology,
         seed: u64,
@@ -696,16 +725,32 @@ impl Engine {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
-        // stagings — sized exactly once at construction
+        // stagings — sized exactly once at construction (MAP_READ cannot
+        // regrow). Window-scaled sizes use checked math with a 1 GiB guard
+        // (mirroring the DELW/EPSA 4 GiB guard): a silly batch×window×readout
+        // request must be a CPU-side GpuError, not a driver OOM.
+        let stage_y_bytes = slots
+            .checked_mul(n_out)
+            .and_then(|s| s.checked_mul(4))
+            .ok_or(GpuError::Memory("stage_y size overflow"))?;
+        let stage_loss_bytes = slots
+            .checked_mul(4)
+            .ok_or(GpuError::Memory("stage_loss size overflow"))?;
+        if stage_y_bytes > STAGING_GUARD_BYTES || stage_loss_bytes > STAGING_GUARD_BYTES {
+            return Err(GpuError::Memory(
+                "window × batch × readout staging exceeds the 1 GiB guard \
+                 (reduce batch or window)",
+            ));
+        }
         let stage_y = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("stage_y"),
-            size: slots * n_out * 4,
+            size: stage_y_bytes,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let stage_loss = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("stage_loss"),
-            size: slots * 4,
+            size: stage_loss_bytes,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -856,6 +901,13 @@ impl Engine {
         // mandated CLI size acted like window-scaled η·T (η·32) with per-step
         // ±0.05 clamps churning the weights — the measured collapse driver.
         // Alg. 1's mean-over-window form (−η/T·Σ_t L·e) needs η/T here.
+        // v2 review fix: the READOUT ELIGIBILITY leak is the MEMBRANE leak
+        // κ_m ≡ α (so `e_out = κ_m·x1^{t-1} + z^t` equals the post-update
+        // presyn trace x1^t for ANY τ_m, not just τ_m == τ_out = 20 ms — the
+        // old shared-kappa params were exact only in that coincidence, which
+        // held for the default topology). For τ_m = 20 ms this is
+        // bit-identical to the old behaviour (same exp formula).
+        let kappa_m = crate::topology::alpha_of(topo.neuron.tau_m_ms, topo.dt_ms);
         ParamsStatic {
             n_in: topo.input,
             n_out: topo.readout,
@@ -864,14 +916,20 @@ impl Engine {
             n_hidden_total: topo.hidden_total(),
             layer_count: topo.hidden.len() as u32,
             refrac_steps: topo.neuron.refrac_steps,
-            pad0: 0,
+            kappa_m,
             eta: meta.eta / window as f32,
             eta_out: meta.eta_out / window as f32,
             lambda_reg: meta.lambda_reg,
-            r_target: topo.neuron.r_target / 1000.0,
+            // v2 review fix (units): NEUR.rate is a per-step EMA of spike
+            // fractions and learn_signal compares it against P.r_target, so
+            // the Hz-valued header field needs the Hz → per-step conversion
+            // (per-step spike fraction = Hz · dt_ms / 1000); the old /1000.0
+            // silently assumed dt_ms == 1.0.
+            r_target: topo.neuron.r_target * topo.dt_ms / 1000.0,
             alpha_r,
             c_r: 1.0 - alpha_r,
             dt_ms: topo.dt_ms,
+            // readout INTEGRATOR leak stays τ_out = 20 ms (shader `readout`).
             kappa: crate::topology::kappa_of(20.0, topo.dt_ms),
         }
     }
@@ -882,6 +940,7 @@ impl Engine {
     }
 
     /// Temporal window T of this engine.
+    #[allow(dead_code)] // contract API: window() has no mode caller yet
     pub fn window(&self) -> u32 {
         self.window
     }
@@ -906,9 +965,23 @@ impl Engine {
         let topo = &self.topology;
         let layer_count = topo.hidden.len() as u32;
         let layer0 = topo.hidden[0];
+        // v2 review fix (per-layer dispatch): the x-extent of `deliver`,
+        // `integrate` and `traces` must cover the LARGEST hidden layer, not
+        // layer0 — the kernels guard `gid.x >= HTBL[layer].y`, so a
+        // layer0-sized dispatch advanced only a layer0-sized PREFIX of any
+        // larger layer; everything beyond (e.g. rows 512..2048 on [512,2048])
+        // stayed at its zero initial state forever (silent partial-layer
+        // state loss). Smaller layers only idle their excess lanes under the
+        // guard, so the cost is the max, not the sum.
+        let max_layer = topo
+            .hidden
+            .iter()
+            .copied()
+            .max()
+            .expect("topology.validate() guarantees >= 1 hidden layer of size >= 1");
         let layers = |pass: &mut wgpu::ComputePass<'_>, pipe: &wgpu::ComputePipeline| {
             pass.set_pipeline(pipe);
-            pass.dispatch_workgroups(Self::wg(layer0), b, layer_count);
+            pass.dispatch_workgroups(Self::wg(max_layer), b, layer_count);
         };
         let flat = |pass: &mut wgpu::ComputePass<'_>,
                     pipe: &wgpu::ComputePipeline,
@@ -930,15 +1003,21 @@ impl Engine {
         flat(pass, &self.pipelines.zero_current, ht);
         flat(pass, &self.pipelines.deliver_input, layer0);
         {
+            // `deliver` is a per-layer kernel too (gid.z = layer) — same
+            // max_layer x-extent as the layers() closures.
             pass.set_pipeline(&self.pipelines.deliver);
-            pass.dispatch_workgroups(Self::wg(layer0), b, layer_count);
+            pass.dispatch_workgroups(Self::wg(max_layer), b, layer_count);
         }
         // P1
         layers(pass, &self.pipelines.integrate);
         // P2
         flat(pass, &self.pipelines.readout, n_out_of(topo));
-        // P3
-        flat(pass, &self.pipelines.loss_delta, topo.readout);
+        // P3 — loss_delta decodes ONLY b = lane0(gid) (the softmax's k loop
+        // is its fixed inner loop), so it needs exactly `batch` lanes: the
+        // old flat(readout) dispatch over-invoked by ×n_out (v2 review fix;
+        // the guard trimmed it, so results were right — the tightening makes
+        // the lane contract explicit and the dispatch cheap).
+        dispatch_flat_1d(pass, &self.pipelines.loss_delta, b);
         if learn {
             // P4 learn signal
             flat(pass, &self.pipelines.learn_signal, ht);
@@ -957,7 +1036,10 @@ impl Engine {
             // P8 reduce/apply (full packed W incl. input block slot 0)
             flat(pass, &self.pipelines.reduce_apply, syn_all);
             flat(pass, &self.pipelines.reduce_out, n_out_of(topo) * ht);
-            flat(pass, &self.pipelines.reduce_bias, topo.readout);
+            // reduce_bias decodes ONLY k = lane0(gid) (batch is its fixed
+            // inner loop) ⇒ exactly n_out lanes; the old
+            // flat(readout × batch) dispatch over-invoked by ×batch.
+            dispatch_flat_1d(pass, &self.pipelines.reduce_bias, topo.readout);
         }
     }
 
@@ -1002,6 +1084,26 @@ impl Engine {
         let b = self.batch as usize;
         if bytes.len() != t_len * b {
             return Err(GpuError::Memory("bytes length must be steps*batch"));
+        }
+        // v2 review fix: input bytes must be inside the 256-channel one-hot
+        // range too — deliver_input/trace_input decode cur < cols with that
+        // same bound, so an out-of-range byte is silent garbage-in, not an
+        // error; targets were already validated, bytes were not.
+        if bytes.iter().any(|&x| x as u32 >= self.topology.input) {
+            return Err(GpuError::Validation(
+                "input byte out of input-channel range".to_string(),
+            ));
+        }
+        // v2 review fix (stale-DELTA foot-gun): learn = true with
+        // targets = None would drive every reduce_* with the STALE DELTA of
+        // the last target-carrying step (loss_delta leaves DELTA untouched on
+        // the no-target path), silently corrupting weights/bias. All real
+        // frozen callers pass learn=false, so this only fires on wiring bugs.
+        if learn && targets.is_none() {
+            return Err(GpuError::Validation(
+                "learn=true requires targets (stale-DELTA guard); none given"
+                    .to_string(),
+            ));
         }
         if let Some(tg) = targets {
             if tg.len() != t_len * b {
@@ -1083,19 +1185,26 @@ impl Engine {
 
         // ONE map_async + ONE poll for BOTH stagings — sliced to exactly the
         // steps*batch slots this call produced (partial windows must not
-        // read stale slots from earlier longer windows).
+        // read stale slots from earlier longer windows). Map errors are
+        // captured into the guard cell (never swallowed), and an early exit
+        // (e.g. the poll's `?`) unmaps both stagings via the Drop guards so a
+        // still-mapped buffer cannot poison later map_async calls.
         let y_bytes = t_len as u64 * b64 * y_row;
         let l_bytes = t_len as u64 * loss_row;
         let ys = self.stage_y.slice(..y_bytes);
-        ys.map_async(wgpu::MapMode::Read, |_| {});
         let ls = self.stage_loss.slice(..l_bytes);
-        ls.map_async(wgpu::MapMode::Read, |_| {});
+        let map_errs: MapErrCell = Default::default();
+        let cell = some_map_cell(&map_errs);
+        map_async_read(&ys, cell.clone());
+        let guard_y = UnmapGuard::new(&self.stage_y, cell.clone());
+        map_async_read(&ls, cell.clone());
+        let guard_l = UnmapGuard::new(&self.stage_loss, cell.clone());
         dev.poll(wgpu::PollType::wait_indefinitely())
             .map_err(|e| GpuError::Request(e.to_string()))?;
-        let y_f32 = read_slice_f32(&ys);
-        let l_f32 = read_slice_f32(&ls);
-        self.stage_y.unmap();
-        self.stage_loss.unmap();
+        let y_f32 = read_slice_f32(&ys, cell.clone())?;
+        let l_f32 = read_slice_f32(&ls, cell)?;
+        drop(guard_l);
+        drop(guard_y);
 
         self.host_outputs(y_f32, l_f32, targets, t_len, b)
     }
@@ -1161,15 +1270,45 @@ impl Engine {
         Ok(WindowOut { losses, pred })
     }
 
-    // ----------------------------------------------------------------- model I/O
+    // ------------------------------------------------------------- model I/O
 
     /// Rewrite W/WOUT/BIASBUF/FB from `model` (topology must match; meta is
     /// replaced and ParamsStatic re-synced so eta/eta_out apply to subsequent
     /// windows).
+    #[allow(dead_code)] // contract API: no mode caller yet (plan.md engine contract)
     pub fn upload_model(&mut self, model: &Model) -> Result<(), GpuError> {
         if model.topology != self.topology {
             return Err(GpuError::Validation(
                 "upload_model: topology mismatch with engine".to_string(),
+            ));
+        }
+        // v2 review fix: size-validate every section the same way
+        // Buffers::new does at construction — upload_model is the streaming
+        // entry for external models, and an undersized/oversized section
+        // would otherwise queue-write an OOB view (panicking or silently
+        // ignoring the tail) instead of failing here.
+        let syn = self.topology.synapse_count();
+        let osyn = self.topology.out_syn_count();
+        let n_out = u64::from(self.topology.readout);
+        let ht = u64::from(self.topology.hidden_total());
+        if model.weights.len() as u64 != syn {
+            return Err(GpuError::Memory(
+                "upload_model: weights length must equal topology.synapse_count()",
+            ));
+        }
+        if model.wout.len() as u64 != osyn {
+            return Err(GpuError::Memory(
+                "upload_model: wout length must equal topology.out_syn_count()",
+            ));
+        }
+        if model.bias.len() as u64 != n_out {
+            return Err(GpuError::Memory(
+                "upload_model: bias length must equal readout",
+            ));
+        }
+        if model.fb.len() as u64 != n_out * ht {
+            return Err(GpuError::Memory(
+                "upload_model: fb length must equal readout * hidden_total",
             ));
         }
         self.meta = model.meta.clone();
@@ -1203,7 +1342,10 @@ impl Engine {
         let wout = self.read_buf_f32(&self.bufs.wout, osyn)?;
         let bias_len = self.topology.readout as usize;
         let bias = self.read_buf_f32(&self.bufs.bias, bias_len)?;
-        let fb_len = ht * ht;
+        // v2 review fix: FB is [readout × hidden_total] row-major [k][j] —
+        // the v1 square hidden_total² shape read out of bounds whenever
+        // readout > hidden_total (naga clamped the OOB access silently).
+        let fb_len = self.topology.readout as usize * ht;
         let fb = self.read_buf_f32(&self.bufs.fb, fb_len)?;
         Ok(Model {
             topology: self.topology.clone(),
@@ -1215,9 +1357,13 @@ impl Engine {
         })
     }
 
-    /// Zero all persistent state (NEUR/Y/X1IN/EPSA — and the delbias scratch
+    /// Zero all persistent state (NEUR/Y/X1IN/EPSA + the delbias scratch
     /// region) with queue-side zero fill in ascending address order;
-    /// RESET_CHUNK keeps each `write_buffer` at a safe copy size.
+    /// RESET_CHUNK keeps each `write_buffer` at a safe copy size. The LEARNED
+    /// bias prefix of BIASBUF ([0, n_out)) is NOT cleared (v2 review fix: the
+    /// old `n_out * (b + 1)` chunk zeroed that prefix too, silently wiping
+    /// the bias reduce_bias just learned — read_model reads it back from that
+    /// prefix, so save-after-reset persisted zeros).
     pub fn reset_state(&mut self) {
         let b = self.batch as u64;
         let ht = self.topology.hidden_total() as u64;
@@ -1226,28 +1372,35 @@ impl Engine {
         let n_in = self.topology.input as u64;
         let n_out = self.topology.readout as u64;
         let zeros = vec![0u8; RESET_CHUNK as usize];
-        let chunk = |buf: &wgpu::Buffer, n: u64| {
-            // All buffers count f32 (4 B) elements: NEUR's 8 f32 lanes per
-            // struct Neur included (b * ht * 8 f32 = 32 B per unit·batch).
+        let chunk = |buf: &wgpu::Buffer, start_elem: u64, n: u64| {
+            // Element offsets/counts are in f32 (4 B) units: NEUR's 8 f32
+            // lanes per unit·batch included (b * ht * 8 f32 = 32 B each).
             let bytes = n * 4;
             if bytes == 0 {
                 return;
             }
-            let mut off = 0u64;
-            while off < bytes {
-                let take = RESET_CHUNK.min(bytes - off);
-                self.ctx.queue.write_buffer(buf, off, &zeros[..take as usize]);
-                off += take;
+            let off = start_elem * 4;
+            let mut written = 0u64;
+            while written < bytes {
+                let take = RESET_CHUNK.min(bytes - written);
+                self.ctx
+                    .queue
+                    .write_buffer(buf, off + written, &zeros[..take as usize]);
+                written += take;
             }
         };
-        // NEUR/Y/X1IN/EPSA/delbias: the engine's persistent state + scratch.
-        chunk(&self.bufs.neur, b * ht * 8);
-        chunk(&self.bufs.y, b * n_out);
-        chunk(&self.bufs.x1in, b * n_in);
-        chunk(&self.bufs.epsa, b * syn);
-        chunk(&self.bufs.delw, b * syn);
-        chunk(&self.bufs.delwout, b * osyn);
-        chunk(&self.bufs.bias, n_out * (b + 1));
+        // NEUR/Y/X1IN/EPSA/DELW/DELWOUT: engine persistent state + scratch.
+        // BIASBUF: only the delbias region [n_out, n_out*(b+1)); the learned
+        // bias prefix survives resets (b == 0 ⇒ nothing to clear).
+        chunk(&self.bufs.neur, 0, b * ht * 8);
+        chunk(&self.bufs.y, 0, b * n_out);
+        chunk(&self.bufs.x1in, 0, b * n_in);
+        chunk(&self.bufs.epsa, 0, b * syn);
+        chunk(&self.bufs.delw, 0, b * syn);
+        chunk(&self.bufs.delwout, 0, b * osyn);
+        if b > 0 {
+            chunk(&self.bufs.bias, n_out, n_out * b);
+        }
     }
 
     /// One readback each of NEUR/DELTA/Y/X1IN through lazily created and
@@ -1268,6 +1421,8 @@ impl Engine {
     // ---------------------------------------------------------------- helpers
 
     /// Whole-buffer readback through a one-shot staging (snapshot path).
+    /// The staging is created per call, so the [`UnmapGuard`]'s Drop —
+    /// reached on BOTH the success path and any `?` — leaves nothing mapped.
     fn read_buf_f32(&self, buf: &wgpu::Buffer, n: usize) -> Result<Vec<f32>, GpuError> {
         if n == 0 {
             return Ok(Vec::new());
@@ -1286,11 +1441,14 @@ impl Engine {
         encoder.copy_buffer_to_buffer(buf, 0, &stage, 0, bytes);
         self.ctx.queue.submit(Some(encoder.finish()));
         let slice = stage.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
+        let map_errs: MapErrCell = Default::default();
+        let cell = some_map_cell(&map_errs);
+        map_async_read(&slice, cell.clone());
+        let guard = UnmapGuard::new(&stage, cell.clone());
         dev.poll(wgpu::PollType::wait_indefinitely())
             .map_err(|e| GpuError::Request(e.to_string()))?;
-        let out = read_slice_f32(&slice);
-        stage.unmap();
+        let out = read_slice_f32(&slice, cell)?;
+        drop(guard);
         Ok(out)
     }
 }
@@ -1299,14 +1457,87 @@ fn n_out_of(topo: &Topology) -> u32 {
     topo.readout
 }
 
+// ------------------------------------------------- map/poll error plumbing
+//
+// v2 review fix (robustness): the map sites previously discarded the
+// map_async callback result (`|_| {}`), so a failed map (or an early `?` on
+// the poll) left a buffer whose map request was still pending — the NEXT
+// map_async on that buffer fails with "buffer is already mapped" poison.
+// Every map site now (1) captures the callback error into a shared
+// [`MapErrCell`], (2) owns an [`UnmapGuard`] drop guard that unmaps its
+// buffer on ANY exit path (wgpu 30's Buffer::unmap terminates pending
+// map_async effects by contract), and (3) converts the captured error (and
+// get_mapped_range errors — which return Result since wgpu 30) into a typed
+// GpuError::Validation instead of `.expect` panics.
+
+/// Shared captured-map-error cell (one per read-back; the map_async callback
+/// writes it on the polling thread, the host reads it after the poll).
+/// wgpu 30 has no `MapError` type — the callback carries
+/// `Result<(), BufferAsyncError>` — so the message is stored as a String.
+type MapErrCell = Arc<Mutex<Option<String>>>;
+
+fn some_map_cell(cell: &MapErrCell) -> MapErrCell {
+    cell.clone()
+}
+
+/// map_async(Read) with the callback error captured into `err_cell`.
+fn map_async_read(slice: &wgpu::BufferSlice<'_>, err_cell: MapErrCell) {
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        if let Err(e) = res {
+            if let Ok(mut slot) = err_cell.lock() {
+                *slot = Some(e.to_string());
+            }
+        }
+    });
+}
+
+/// Drop guard un-mapping its buffer no matter how the enclosing function
+/// exits (return, `?`, panic unwind): an unmapped-later-by-owner buffer is
+/// fine, a STILL-PENDING map is what poisons later map_async calls.
+struct UnmapGuard<'a> {
+    buf: &'a wgpu::Buffer,
+    /// Keeps the error cell alive with the guard for diagnostics symmetry.
+    _err_cell: MapErrCell,
+}
+
+impl<'a> UnmapGuard<'a> {
+    fn new(buf: &'a wgpu::Buffer, err_cell: MapErrCell) -> UnmapGuard<'a> {
+        UnmapGuard {
+            buf,
+            _err_cell: err_cell,
+        }
+    }
+}
+
+impl Drop for UnmapGuard<'_> {
+    fn drop(&mut self) {
+        // All BufferViews are dropped before the guards run (read_slice_f32
+        // drops its view), so unmap cannot trip the view-count panic; a
+        // pending map request is terminated (wgpu unmap contract).
+        self.buf.unmap();
+    }
+}
+
 /// Map a mapped slice into f32s (bytemuck; lengths are validated upstream).
-fn read_slice_f32(slice: &wgpu::BufferSlice<'_>) -> Vec<f32> {
+/// Captured map-callback errors and `get_mapped_range` failures become typed
+/// GpuErrors (the old path `.expect`-panicked on both).
+fn read_slice_f32(
+    slice: &wgpu::BufferSlice<'_>,
+    err_cell: MapErrCell,
+) -> Result<Vec<f32>, GpuError> {
+    if let Ok(slot) = err_cell.lock() {
+        if let Some(msg) = slot.as_ref() {
+            return Err(GpuError::Validation(format!(
+                "buffer map_async failed: {msg}"
+            )));
+        }
+    }
     let view = slice
         .get_mapped_range()
-        .expect("map_async completed in wait_indefinitely poll");
+        .map_err(|e| GpuError::Validation(format!("buffer view failed: {e}")))?;
     let v: Vec<f32> = bytemuck::cast_slice(&view).to_vec();
     drop(view);
-    v
+    Ok(v)
 }
 
 // ------------------------------------------------------- dispatch utilities
@@ -1331,94 +1562,16 @@ fn dispatch_flat(pass: &mut wgpu::ComputePass<'_>, n: u32, batch: u32) {
     pass.dispatch_workgroups(SHADER_CHUNK as u32 / 64, rows, 1);
 }
 
-/// Per-slot (MAP_READ|COPY_DST) staging for one u32/f32 row per step:
-/// `write_slot` fills the next row, `read()` maps ONCE at the end and drains
-/// all rows.
-struct SlotStaging {
-    buf: wgpu::Buffer,
-    stride: u64,
-    slots: u64,
-}
-
-impl SlotStaging {
-    fn new(device: &wgpu::Device, slots: u64, stride_bytes: u64) -> SlotStaging {
-        SlotStaging {
-            buf: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("slot-staging"),
-                size: slots * stride_bytes.max(1),
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-            stride: stride_bytes.max(4),
-            slots,
-        }
+/// Minimal linear dispatch for kernels that decode ONLY `lane0(gid)` (no
+/// `.batch` factor — the per-batch work is a fixed inner loop): exactly
+/// `ceil(n / 64)` workgroups in x. Determinism is unaffected (fixed inner
+/// loops, one lane owner per address), matching dispatch_flat's contract;
+/// used by loss_delta (needs `batch` lanes) and reduce_bias (needs `n_out`
+/// lanes) which the old flat() dispatches over-invoked.
+fn dispatch_flat_1d(pass: &mut wgpu::ComputePass<'_>, pipe: &wgpu::ComputePipeline, n: u32) {
+    if n == 0 {
+        return;
     }
-
-    fn write_slot(&self, queue: &wgpu::Queue, slot: u64, data: &[u8]) {
-        queue.write_buffer(&self.buf, slot * self.stride, data);
-    }
-
-    fn read_u32(&self, device: &wgpu::Device) -> Vec<u32> {
-        let slice = self.buf.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .expect("slot staging poll");
-        let view = slice.get_mapped_range().expect("slot staging map");
-        let out = bytemuck::cast_slice(&view).to_vec();
-        drop(view);
-        self.buf.unmap();
-        out
-    }
-
-    fn read_f32(&self, device: &wgpu::Device) -> Vec<f32> {
-        self.read_u32(device).iter().map(|&w| f32::from_bits(w)).collect()
-    }
-}
-
-/// Whole-buffer (MAP_READ|COPY_DST) staging sized once at construction and
-/// reused across windows/snapshots (no regrow — predlm lesson).
-struct WholeStaging {
-    buf: wgpu::Buffer,
-    bytes: u64,
-}
-
-impl WholeStaging {
-    fn new(device: &wgpu::Device, label: &'static str, bytes: u64) -> WholeStaging {
-        WholeStaging {
-            buf: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: bytes,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-            bytes,
-        }
-    }
-
-    fn copy_from(&self, encoder: &mut wgpu::CommandEncoder, src: &wgpu::Buffer, bytes: u64) {
-        encoder.copy_buffer_to_buffer(src, 0, &self.buf, 0, bytes);
-    }
-
-    fn read_f32(&self, device: &wgpu::Device) -> Vec<f32> {
-        let slice = self.buf.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .expect("staging poll");
-        let view = slice.get_mapped_range().expect("staging map");
-        let out = bytemuck::cast_slice(&view).to_vec();
-        drop(view);
-        self.buf.unmap();
-        out
-    }
-
-    fn len_f32(&self) -> u64 {
-        self.bytes / 4
-    }
-}
-
-/// 32-byte NEUR staging bundle.
-struct NeurStaging {
-    s: WholeStaging,
+    pass.set_pipeline(pipe);
+    pass.dispatch_workgroups(n.div_ceil(64), 1, 1);
 }

@@ -103,6 +103,18 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
     let mut tot_hits: u64 = 0;
     let mut windows: u64 = 0;
     let mut trained_added: u64 = 0;
+    // Drift readback throttle (review fix): read_model used to run TWICE per
+    // window on the hot path even though drift is only PRINTED on logged
+    // windows (first + every 25th). Now the before/after readback pair
+    // exists only around logged windows, and the previous logged window's
+    // after-model is REUSED as the next logged window's before-model (so a
+    // logged window still compares two full model snapshots, at 1 fresh
+    // readback each beyond the first).
+    // MEANING of the printed drift: for logged window i it is the mean
+    // |Δ| over the windows since the previous logged line (for the FIRST
+    // logged window, its own single-window drift) — not the drift of that
+    // window alone. Unlogged windows are simply never read back.
+    let mut drift_before: Option<Model> = None;
 
     for i in 0..cfg.steps as u64 {
         if pos0 + win_span > corpus_len {
@@ -121,12 +133,24 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
                 targets[tt * b + bb] = corpus[pos0 as usize + bb + (tt + 1) * b];
             }
         }
-        // Fresh per-window readback pair so drift is measured on THIS window.
-        let before = engine.read_model().map_err(|e| e.to_string())?;
+        // Readbacks happen ONLY on logged windows (first + every 25th):
+        // `drift_before` carries the previous logged window's after-model.
+        let logged = i == 0 || (i + 1) % 25 == 0;
+        let before = if logged {
+            Some(match drift_before.take() {
+                Some(prev_after) => prev_after,
+                None => engine.read_model().map_err(|e| e.to_string())?,
+            })
+        } else {
+            None
+        };
         let out = engine
             .run_window(&bytes, Some(&targets), true)
             .map_err(|e| e.to_string())?;
-        let after = engine.read_model().map_err(|e| e.to_string())?;
+        if logged {
+            let after = engine.read_model().map_err(|e| e.to_string())?;
+            drift_before = Some(after);
+        }
 
         let n_slots = out.losses.len();
         let mut loss_sum = 0.0f64;
@@ -141,7 +165,12 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
             .count();
         let w_loss = (loss_sum / n_slots as f64) as f32;
         let w_acc = hits as f32 / n_slots as f32;
-        let drift = param_drift_l1(&before, &after);
+        // Drift meaning (see throttle comment): after − before across the
+        // logged windows; 0.0 whenever this window was not logged.
+        let drift = match (&before, &drift_before) {
+            (Some(b), Some(a)) => param_drift_l1(b, a),
+            _ => 0.0,
+        };
 
         tot_loss += loss_sum;
         tot_slots += n_slots as u64;
@@ -150,6 +179,9 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
         trained_added += cfg.window as u64; // temporal steps actually run
 
         if i == 0 || (i + 1) % 25 == 0 {
+            // `logged` recomputed here stays in lockstep with the readback
+            // gate above (same predicate, same window index).
+            debug_assert!(logged);
             println!(
                 "win {} loss {:.3} acc {:.3} drift L1 {:.4}",
                 i + 1,
@@ -165,7 +197,10 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
         pos0 += (t * b) as u64;
     }
 
-    let total = save_fresh(&engine, base_steps, trained_added, &cfg.save)?;
+    // Review fix: saving a never-trained model behind the user's back made
+    // `--steps 0`-class runs (or a corpus too small for one window) LOOK
+    // like training happened. `windows == 0` ⇒ no learn window ran ⇒ skip
+    // the final save and print the honest line instead of "model saved:".
     let fin_loss = if tot_slots > 0 { (tot_loss / tot_slots as f64) as f32 } else { 0.0 };
     let fin_acc = if tot_slots > 0 { tot_hits as f32 / tot_slots as f32 } else { 0.0 };
     println!(
@@ -176,6 +211,11 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
         "repeat-baseline acc {:.3} (always predicting the corpus majority byte)",
         repeat_baseline(&corpus)
     );
+    if windows == 0 {
+        println!("nothing trained -- model not saved");
+        return Ok(());
+    }
+    let total = save_fresh(&engine, base_steps, trained_added, &cfg.save)?;
     println!(
         "model saved: {} (steps_trained {total})",
         cfg.save.display()

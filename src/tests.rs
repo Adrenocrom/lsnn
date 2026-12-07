@@ -1,17 +1,48 @@
 //! CPU-side CLI unit tests (binary-crate style): flag parsing/defaults,
-//! hidden-list parsing, --allow-big gating, repeat-baseline maths and the
-//! shared drift helper. GPU/e2e behaviour lives in tests/cli_e2e.rs.
+//! per-mode flag governance, hidden-list parsing, --allow-big gating,
+//! range caps, repeat-baseline maths and the shared drift helper. GPU/e2e
+//! behaviour lives in tests/cli_e2e.rs.
 
 use crate::train::repeat_baseline;
+use crate::{parse_flags, Flags, Mode};
 
-fn parse_ok(args: &[&str]) -> crate::Flags {
-    crate::parse_flags(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
-        .unwrap_or_else(|e| panic!("parse_flags({args:?}) failed: {e}"))
+/// Debug string for a FlagError (tests format failed expectations with it).
+fn flag_err_str(e: crate::FlagError) -> String {
+    match e {
+        crate::FlagError::Help => "help".to_string(),
+        crate::FlagError::Bad(msg) => msg,
+    }
 }
 
+fn parse_ok(args: &[&str]) -> Flags {
+    parse_flags(
+        &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        Mode::Train,
+    )
+    .unwrap_or_else(|e| panic!("parse_flags({args:?}) failed: {}", flag_err_str(e)))
+}
+
+/// Train-mode parse helper returning the error string (FlagError::Bad).
 fn parse_err(args: &[&str]) -> String {
-    match crate::parse_flags(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>()) {
-        Err(e) => e,
+    match parse_flags(
+        &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        Mode::Train,
+    ) {
+        Err(crate::FlagError::Bad(e)) => e,
+        Err(other) => panic!("expected a usage error for {args:?}, got {}", flag_err_str(other)),
+        Ok(_) => panic!("expected parse error for {args:?}"),
+    }
+}
+
+/// Per-mode governance helper: parse as `mode` and expect the
+/// "not valid in {mode} mode (accepted: …)" usage error.
+fn mode_err(mode: Mode, args: &[&str]) -> String {
+    match parse_flags(
+        &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        mode,
+    ) {
+        Err(crate::FlagError::Bad(e)) => e,
+        Err(other) => panic!("expected a usage error for {args:?}, got {}", flag_err_str(other)),
         Ok(_) => panic!("expected parse error for {args:?}"),
     }
 }
@@ -41,6 +72,7 @@ fn defaults_match_contract() {
 
 #[test]
 fn flags_parse_values_and_bools() {
+    // Per-mode: --learn is run-only; --temperature/--prompt generate-only.
     let f = parse_ok(&[
         "--batch", "4",
         "--window", "8",
@@ -48,11 +80,7 @@ fn flags_parse_values_and_bools() {
         "--eta", "0.01",
         "--seed", "7",
         "--allow-big",
-        "--learn", "off",
-        "--temperature", "0.8",
-        "--prompt", "hello world",
         "--steps", "12",
-        "--autosave-k", "5",
     ]);
     assert_eq!(f.batch, 4);
     assert_eq!(f.window, 8);
@@ -60,41 +88,185 @@ fn flags_parse_values_and_bools() {
     assert_eq!(f.eta, 0.01);
     assert_eq!(f.seed, 7);
     assert!(f.allow_big);
+    assert_eq!(f.steps, 12);
+    let f = parse_flags(
+        &[
+            "--learn", "off", "--autosave-k", "5", "--load", "m.lsnn",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect::<Vec<_>>(),
+        Mode::Run,
+    )
+    .unwrap_or_else(|e| panic!("run flags failed: {}", flag_err_str(e)));
     assert!(!f.learn_runtime);
+    assert_eq!(f.autosave_k, 5);
+    let f = parse_flags(
+        &[
+            "--temperature", "0.8",
+            "--prompt", "hello world",
+            "--source", "corpus.txt",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect::<Vec<_>>(),
+        Mode::Generate,
+    )
+    .unwrap_or_else(|e| panic!("generate flags failed: {}", flag_err_str(e)));
     assert_eq!(f.temperature, 0.8);
     assert_eq!(f.prompt.as_deref(), Some("hello world"));
-    assert_eq!(f.steps, 12);
-    assert_eq!(f.autosave_k, 5);
 }
 
 #[test]
 fn bad_flags_and_ranges() {
-    assert_eq!(parse_err(&["--batch", "64"]), "--batch must be in 1..=32, got 64");
-    assert_eq!(parse_err(&["--batch", "0"]), "--batch must be in 1..=32, got 0");
-    assert_eq!(parse_err(&["--window", "0"]), "--window must be >= 1, got 0");
+    assert_eq!(
+        parse_err(&["--batch", "64"]),
+        "--batch must be in 1..=32, got 64"
+    );
+    assert_eq!(
+        parse_err(&["--batch", "0"]),
+        "--batch must be in 1..=32, got 0"
+    );
+    // brief pin: 33 (just over the cap) mentions the cap 32
+    assert_eq!(
+        parse_err(&["--batch", "33"]),
+        "--batch must be in 1..=32, got 33"
+    );
+    assert_eq!(parse_err(&["--window", "0"]), "--window must be in 1..=4096, got 0");
     assert_eq!(parse_err(&["--nope"]), "unknown flag '--nope'");
     assert!(parse_err(&["--eta"]).contains("needs a value"));
-    assert!(parse_err(&["--batch", "x"]).contains("not a valid number"));
-    assert!(parse_err(&["--temperature", "-1"]).contains(">= 0"));
+    assert!(parse_err(&["--batch", "x"]).contains("not a valid u32"));
+    // num::<T> distinguishes range overflows from malformed numbers.
+    assert_eq!(
+        parse_err(&["--refrac", "4294967296"]),
+        "flag --refrac: '4294967296' is not a valid u32 (range 0..=4294967295)"
+    );
+    // --temperature (generate-only) still validates >= 0.
+    assert!(mode_err(Mode::Generate, &["--temperature", "-1"]).contains(">= 0"));
     assert!(parse_err(&["--alif-fraction", "1.5"]).contains("[0,1]"));
+    // tau-a is strictly > 0 (the single canonical check; 0 is an error too).
+    assert_eq!(
+        parse_err(&["--tau-a", "0"]),
+        "--tau-a must be finite > 0, got 0"
+    );
     assert!(parse_err(&["--hidden", "64"]).contains("at least 2"));
     assert!(parse_err(&["--hidden", "16,0"]).contains(">= 1"));
-    assert!(parse_err(&["--hidden", "4096"]).contains("--allow-big"));
+    // The cap message names the actual cap constant (2048).
     assert_eq!(
-        parse_err(&["--learn", "maybe"]),
+        parse_err(&["--hidden", "4096"]),
+        "--hidden layer(s) 4096 exceed the 2048-neuron-per-layer cap; \
+         pass --allow-big to permit them"
+    );
+    // Window/steps/len caps (clear range messages).
+    assert_eq!(
+        parse_err(&["--window", "4097"]),
+        "--window must be in 1..=4096, got 4097"
+    );
+    assert_eq!(
+        parse_err(&["--steps", "0"]),
+        "--steps must be in 1..=10000000, got 0"
+    );
+    assert_eq!(
+        parse_err(&["--steps", "10000001"]),
+        "--steps must be in 1..=10000000, got 10000001"
+    );
+    // --len caps (generate-only flag; clear range messages).
+    assert_eq!(
+        mode_err(Mode::Generate, &["--len", "0"]),
+        "--len must be in 1..=1000000, got 0"
+    );
+    assert_eq!(
+        mode_err(Mode::Generate, &["--len", "1000001"]),
+        "--len must be in 1..=1000000, got 1000001"
+    );
+    // An explicit --prompt "" is a usage error (--prompt parses ONLY in
+    // generate mode; the validation pass rejects it before any engine work).
+    assert_eq!(
+        mode_err(Mode::Generate, &["--prompt", ""]),
+        "--prompt must be non-empty (or omit it)"
+    );
+    assert_eq!(
+        mode_err(Mode::Run, &["--learn", "maybe"]),
         "--learn expects on|off, got 'maybe'"
     );
+    // take_val must not swallow a following flag (except free-text --prompt).
+    assert!(
+        mode_err(Mode::Generate, &["--len", "--seed", "1"])
+            .contains("flag --len needs a value (got another flag, '--seed')"),
+        "swallowed-flag guard failed"
+    );
+    // ... but --prompt may legitimately start with '-'/-- (free text).
+    let f = parse_flags(
+        &["--prompt", "--weird prompt"].iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        Mode::Generate,
+    )
+    .unwrap_or_else(|e| panic!("generate --prompt failed: {}", flag_err_str(e)));
+    assert_eq!(f.prompt.as_deref(), Some("--weird prompt"));
     // allowed with the flag
     let f = parse_ok(&["--hidden", "4096,8", "--allow-big"]);
     assert_eq!(f.hidden_raw.as_deref(), Some("4096,8"));
 }
 
 #[test]
+fn mode_governance_rejects_foreign_flags() {
+    // --save is meaningless in generate mode (produce text, no save file).
+    assert_eq!(
+        mode_err(Mode::Generate, &["--save", "out.lsnn"]),
+        "--save is not valid in generate mode (accepted: --load, --prompt, \
+         --source, --len, --temperature, --seed)"
+    );
+    // --learn is run-only.
+    assert!(
+        mode_err(Mode::Train, &["--learn", "on"])
+            .starts_with("--learn is not valid in train mode"),
+        "train --learn must be a governance error"
+    );
+    // --batch/--steps are train-only; --prompt/--temperature generate-only.
+    assert!(mode_err(Mode::Run, &["--steps", "2"]).starts_with("--steps is not valid in run mode"));
+    assert!(
+        mode_err(Mode::Run, &["--prompt", "x"]).starts_with("--prompt is not valid in run mode")
+    );
+    assert!(
+        mode_err(Mode::Generate, &["--batch", "2"])
+            .starts_with("--batch is not valid in generate mode")
+    );
+    // The mode's own flags still parse.
+    assert!(parse_flags(
+        &["--load", "m.lsnn", "--learn", "off", "--autosave-k", "3"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>(),
+        Mode::Run
+    )
+    .is_ok());
+}
+
+#[test]
+fn mode_flagsets_match_contract() {
+    // Every documented mode set is a subset of the known flags.
+    for mode in [Mode::Train, Mode::Run, Mode::Generate] {
+        for key in crate::mode_flagset(mode) {
+            assert!(
+                crate::KNOWN_FLAGS.contains(key),
+                "{key} in {mode:?} set but not known"
+            );
+        }
+    }
+}
+
+#[test]
 fn hidden_list_parses() {
+    // The list is parsed once in the validation pass; `Flags::hidden` now
+    // carries the parsed sizes.
     let f = parse_ok(&["--hidden", " 1024 , 2048, 768 "]);
-    assert_eq!(f.hidden().unwrap(), Some(vec![1024, 2048, 768]));
+    assert_eq!(f.hidden.as_deref(), Some(&[1024usize, 2048, 768][..]));
+    assert_eq!(f.hidden_raw.as_deref(), Some(" 1024 , 2048, 768 "));
     let f = parse_ok(&[]);
-    assert_eq!(f.hidden().unwrap(), None);
+    assert!(f.hidden.is_none());
+    // trim + duplicates are kept as written (no dedup contract), errors
+    // name the offending layer index.
+    assert!(parse_err(&["--hidden", "16,abc"]).contains("layer 1 'abc'"));
+    assert!(parse_err(&["--hidden", "16, ,8"]).contains("layer 1"));
 }
 
 #[test]

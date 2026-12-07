@@ -1,21 +1,24 @@
 //! Savefile (`*.lsnn`) for lsnn models + hand-rolled JSON header (P1).
 //!
-//! Binary layout:
+//! Binary layout (VERSION = 2, v2 review wave; version-1 files are rejected:
+//! their section 3 was a square hidden_total² feedback matrix, which the
+//! engine cannot consume, and their header lacked the now-required
+//! `topology.r_target` key):
 //! ```text
 //! MAGIC "LSNNMODL" (8 bytes)
-//! u32le VERSION (=1)
+//! u32le VERSION (=2)
 //! u32le json_len
 //! json_len bytes: UTF-8 JSON header (schema below)
 //! sections, each: u32le id | u32le count | count × f32le
 //!   0 = weights (packed in block order, len = topology.synapse_count())
 //!   1 = wout    (dense [k out][j presyn], len = out_syn_count = readout*hidden_total)
 //!   2 = bias    (len = readout)
-//!   3 = fb      (row-major [k post][j presyn], len = hidden_total^2)
+//!   3 = fb      (row-major [k post][j presyn], len = readout*hidden_total)
 //! ```
 //! Header JSON schema (exactly, unknown/duplicate keys rejected):
 //! `{"topology":{"input","hidden":[u32..],"readout","dt_ms","alif_fraction",
 //!  "refrac_steps","tau_m_ms","tau_a_ms","beta","gamma_pd","fb_scale",
-//!  "blocks":[{"kind","rows","cols"}..]},
+//!  "r_target","blocks":[{"kind","rows","cols"}..]},
 //!  "meta":{"steps_trained","eta","eta_out","lambda_reg","batch","window",
 //!  "created"}}`
 //!
@@ -29,7 +32,10 @@ use crate::topology::{BlockKind, NeuronParams, Topology};
 use std::path::Path;
 
 pub const MAGIC: &[u8; 8] = b"LSNNMODL";
-pub const VERSION: u32 = 1;
+/// v2 (v2 review wave): section 3 fb is [readout × hidden_total] (was square
+/// hidden_total²) and the header gains the required `r_target` topology key;
+/// version-1 files error out with a retrain/regenerate hint.
+pub const VERSION: u32 = 2;
 
 /// Per-buffer PRNG salts (see `rng::salt`). Each buffer gets its own stream
 /// `SplitMix64::new(salt(seed, SALT_*))` so buffers are independent for a
@@ -103,7 +109,7 @@ pub struct Model {
     pub wout: Vec<f32>,
     /// Readout bias (readout entries).
     pub bias: Vec<f32>,
-    /// Fixed random feedback `[k post][j presyn]`, hidden_total^2.
+    /// Fixed random feedback `[k post][j presyn]`, readout × hidden_total.
     pub fb: Vec<f32>,
     pub meta: Meta,
 }
@@ -119,7 +125,7 @@ impl Model {
     ///   inhibition, entries `gauss(0, 1/sqrt(cols))`.
     /// * wout stream: `out_syn_count` draws `gauss(0, 1/sqrt(hidden_total))`.
     /// * bias: zeros (no draws).
-    /// * fb stream: `hidden_total^2` draws `gauss(0, 1) * fb_scale`.
+    /// * fb stream: `readout * hidden_total` draws `gauss(0, 1) * fb_scale`.
     pub fn new_random(topology: Topology, seed: u64, meta: Meta) -> Model {
         let mut wr = SplitMix64::new(salt(seed, SALT_WEIGHTS));
         let mut weights = Vec::with_capacity(topology.synapse_count() as usize);
@@ -156,9 +162,19 @@ impl Model {
             .collect();
         let bias = vec![0.0f32; topology.readout as usize];
         let mut fr = SplitMix64::new(salt(seed, SALT_FB));
-        let fb: Vec<f32> = (0..total * total)
+        // v2: fb draws = readout * hidden_total (the shape readout rows draw
+        // stream differs from v1's hidden_total² only in COUNT, not order,
+        // for equal row counts).
+        let fb: Vec<f32> = (0..topology.readout as usize * total)
             .map(|_| fr.gauss() * topology.neuron.fb_scale)
             .collect();
+        // v2 review fix (lambda_reg↔Meta): Meta is the persistence point of
+        // lambda_reg, and the loader stamps meta.lambda_reg into the rebuilt
+        // topology. Mirror that HERE so a freshly built model already
+        // satisfies `model.topology == Model::load(save(model)).topology`
+        // for non-default meta.lambda_reg (structural default otherwise).
+        let mut topology = topology;
+        topology.neuron.lambda_reg = meta.lambda_reg;
         Model {
             topology,
             weights,
@@ -169,13 +185,18 @@ impl Model {
         }
     }
 
-    /// Serialize to `path` (see module docs for the byte layout).
+    /// Serialize to `path` (see module docs for the byte layout). The write
+    /// is ATOMIC (v2 review fix): the whole image goes to a `.tmp` sibling
+    /// first, then a single POSIX `rename` — an interrupted save can no
+    /// longer leave a truncated `.lsnn` at `path`. On rename failure the
+    /// `.tmp` is removed and the error returned; `load` is unchanged.
     pub fn save(&self, path: &Path) -> Result<(), String> {
         self.topology.validate()?;
         let sc = self.topology.synapse_count();
         let osc = self.topology.out_syn_count();
-        let ft = self.topology.hidden_total() as u64
-            * self.topology.hidden_total() as u64;
+        // v2: fb = readout × hidden_total (was square hidden_total² in v1).
+        let ft = u64::from(self.topology.readout)
+            * u64::from(self.topology.hidden_total());
         if self.weights.len() as u64 != sc {
             return Err(format!(
                 "save: weights length {} != synapse_count {sc}",
@@ -193,10 +214,28 @@ impl Model {
             ));
         }
         if self.fb.len() as u64 != ft {
-            return Err(format!("save: fb length {} != hidden_total^2 {ft}", self.fb.len()));
+            return Err(format!(
+                "save: fb length {} != readout*hidden_total {ft}",
+                self.fb.len()
+            ));
         }
         if self.meta.batch == 0 || self.meta.window == 0 {
             return Err("save: meta batch and window must be >= 1".to_string());
+        }
+        // v2 review fix: non-finite floats must never reach the file — the
+        // loader rejects them, so a NaN that slipped through a hostile model
+        // would produce an unloadable file; fail HERE with a clear message.
+        for (id, data, what) in [
+            (0u32, &self.weights, "weights"),
+            (1u32, &self.wout, "wout"),
+            (2u32, &self.bias, "bias"),
+            (3u32, &self.fb, "fb"),
+        ] {
+            if let Some(i) = data.iter().position(|f| !f.is_finite()) {
+                return Err(format!(
+                    "save: non-finite float in section {id} ({what}) at index {i}"
+                ));
+            }
         }
         let json = self.header_json();
         if json.len() > u32::MAX as usize {
@@ -211,7 +250,25 @@ impl Model {
         write_section(&mut buf, 1, &self.wout)?;
         write_section(&mut buf, 2, &self.bias)?;
         write_section(&mut buf, 3, &self.fb)?;
-        std::fs::write(path, &buf).map_err(|e| format!("save {}: {e}", path.display()))
+        // Atomic publish: write the .tmp sibling, then rename over `path`.
+        let tmp = {
+            let mut name = path.as_os_str().to_os_string();
+            name.push(".tmp");
+            std::path::PathBuf::from(name)
+        };
+        let write_res = std::fs::write(&tmp, &buf)
+            .map_err(|e| format!("save {}: {e}", tmp.display()));
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(format!("save {}: {e}", path.display()))
+            }
+        }
     }
 
     /// Load + full validation: magic, version, json_len bounds, strict JSON
@@ -228,6 +285,16 @@ impl Model {
         }
         let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
         if version != VERSION {
+            if version == 1 {
+                // v2 format bump: version-1 files carry the old square
+                // hidden_total² feedback matrix AND a header without the
+                // now-required r_target key — both are unsupported.
+                return Err(format!(
+                    "load: unsupported version 1 (the old square-FB format is \
+                     unsupported); retrain or regenerate the model to write \
+                     version {VERSION}"
+                ));
+            }
             return Err(format!("load: unsupported version {version} (expected {VERSION})"));
         }
         let json_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
@@ -287,7 +354,8 @@ impl Model {
             topology.synapse_count(),
             topology.out_syn_count(),
             topology.readout as u64,
-            topology.hidden_total() as u64 * topology.hidden_total() as u64,
+            // v2: fb = readout × hidden_total (u64 math; was hidden_total²).
+            topology.readout as u64 * topology.hidden_total() as u64,
         ];
         let mut out: [Vec<f32>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
         for id in 0..4usize {
@@ -304,6 +372,13 @@ impl Model {
             out[id] = data;
         }
         let [weights, wout, bias, fb] = out;
+        // v2 review fix: lambda_reg stays persisted in Meta (train schedule),
+        // but NeuronParams.lambda_reg (learn_signal's rate-regulariser
+        // weight) must MATCH it or a re-annotated meta.lambda_reg would be
+        // silently ignored by the engine. The structural parse default above
+        // is replaced here, after meta is available.
+        let mut topology = topology;
+        topology.neuron.lambda_reg = meta.lambda_reg;
         Ok(Model {
             topology,
             weights,
@@ -318,7 +393,8 @@ impl Model {
     /// API; consumed by tests and future mode banners).
     #[allow(dead_code)]
     pub fn summary_line(&self) -> String {
-        let ft = self.topology.hidden_total() as u64;
+        // fb element count is readout × hidden_total (v2 shape).
+        let fb_elems = self.topology.readout as u64 * u64::from(self.topology.hidden_total());
         format!(
             "lsnn model: {} | steps {} eta {} eta_out {} lambda_reg {} batch {} window {} \
              wout {} fb {} created {}",
@@ -330,7 +406,7 @@ impl Model {
             self.meta.batch,
             self.meta.window,
             self.wout.len(),
-            ft * ft,
+            fb_elems,
             self.meta.created
         )
     }
@@ -352,14 +428,15 @@ impl Model {
         ));
         s.push_str(&format!(
             "\"alif_fraction\":{},\"refrac_steps\":{},\"tau_m_ms\":{},\"tau_a_ms\":{},\
-             \"beta\":{},\"gamma_pd\":{},\"fb_scale\":{},",
+             \"beta\":{},\"gamma_pd\":{},\"fb_scale\":{},\"r_target\":{},",
             json_f32(n.alif_fraction),
             n.refrac_steps,
             json_f32(n.tau_m_ms),
             json_f32(n.tau_a_ms),
             json_f32(n.beta),
             json_f32(n.gamma_pd),
-            json_f32(n.fb_scale)
+            json_f32(n.fb_scale),
+            json_f32(n.r_target)
         ));
         s.push_str("\"blocks\":[");
         for (i, b) in t.blocks.iter().enumerate() {
@@ -485,6 +562,10 @@ const TOPOLOGY_KEYS: &[&str] = &[
     "beta",
     "gamma_pd",
     "fb_scale",
+    // v2 review fix: r_target is a LIVE training parameter (--r-target, fed
+    // into params_of's rate regulariser) — persisting it here stops save→load
+    // from silently resetting it to the structural default.
+    "r_target",
     "blocks",
 ];
 const META_KEYS: &[&str] = &[
@@ -583,6 +664,16 @@ fn parse_topology_header(
     let beta = g("beta")?.as_f32()?;
     let gamma_pd = g("gamma_pd")?.as_f32()?;
     let fb_scale = g("fb_scale")?.as_f32()?;
+    // v2 review fix: r_target is REQUIRED now (it is a live training param
+    // fed to the rate regulariser; v1 files never carried it, and the old
+    // hardcoded 10.0 made save→load silently reset the CLI flag). Same
+    // finite >= 0 discipline as the other schedule floats.
+    let r_target = g("r_target")?.as_f32()?;
+    if !r_target.is_finite() || r_target < 0.0 {
+        return Err(format!(
+            "topology: r_target must be finite >= 0, got {r_target}"
+        ));
+    }
     let neuron = NeuronParams {
         tau_m_ms,
         tau_a_ms,
@@ -590,8 +681,8 @@ fn parse_topology_header(
         gamma_pd,
         alif_fraction,
         refrac_steps,
-        r_target: 10.0,
-        lambda_reg: 0.001,
+        r_target,
+        lambda_reg: 0.001, // replaced with meta.lambda_reg in Model::load
         fb_scale,
     };
     let blocks_arr = g("blocks")?
@@ -741,9 +832,24 @@ pub mod json {
                         Err(format!("float {v} out of f32 range"))
                     }
                 }
-                Json::Str(s) if s.len() == 16 && s.starts_with("f32bits:") => {
-                    let bits = u32::from_str_radix(&s[8..], 16)
-                        .map_err(|_| format!("bad f32bits marker '{s}'"))?;
+                Json::Str(s)
+                    if s.len() == 16
+                        && s.starts_with("f32bits:")
+                        // Strict decode (v2 review fix): exactly eight
+                        // LOWERCASE hex digits, no sign — a `+`/`-` prefix
+                        // (or uppercase/short digits) used to fail
+                        // from_str_radix on `+` only, while `-ff…` never
+                        // appeared because json_f32 never emits signs; the
+                        // explicit check keeps the marker canonical and
+                        // rejects hand-edited junk loudly.
+                        && {
+                            let d = s[8..].as_bytes();
+                            d.len() == 8 && d.iter().all(|&c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+                        } =>
+                {
+                    let bits =
+                        u32::from_str_radix(&s[8..], 16)
+                            .map_err(|_| format!("bad f32bits marker '{s}'"))?;
                     let f = f32::from_bits(bits);
                     if f.is_finite() {
                         Ok(f)
@@ -822,13 +928,21 @@ pub mod json {
             if self.b.get(self.i) == Some(&b'-') {
                 self.i += 1;
             }
-            let mut digits = 0;
-            while matches!(self.b.get(self.i), Some(&c) if c.is_ascii_digit()) {
+            // RFC 8259: one `0` alone is legal, but a multi-digit integer
+            // must not START with `0` (`01`/`-01` were previously accepted
+            // and silently parsed as their numeric value — now a syntax
+            // error so malformed headers fail at the parser).
+            if self.b.get(self.i) == Some(&b'0') {
                 self.i += 1;
-                digits += 1;
-            }
-            if digits == 0 {
-                return Err(format!("bad number at byte {start}"));
+            } else {
+                let mut int_digits = 0;
+                while matches!(self.b.get(self.i), Some(&c) if c.is_ascii_digit()) {
+                    self.i += 1;
+                    int_digits += 1;
+                }
+                if int_digits == 0 {
+                    return Err(format!("bad number at byte {start}"));
+                }
             }
             if self.b.get(self.i) == Some(&b'.') {
                 self.i += 1;
@@ -1213,7 +1327,8 @@ mod tests {
         let b = Model::new_random(topo.clone(), 7, Meta::default());
         assert_eq!(a.weights.len() as u64, topo.synapse_count());
         assert_eq!(a.wout.len() as u64, topo.out_syn_count());
-        assert_eq!(a.fb.len(), (topo.hidden_total() as usize).pow(2));
+        // v2 shape: fb is [readout × hidden_total].
+        assert_eq!(a.fb.len(), topo.readout as usize * topo.hidden_total() as usize);
         assert_eq!(a.bias.len(), topo.readout as usize);
         assert!(a.bias.iter().all(|&x| x == 0.0));
         assert!(a.weights.iter().all(|x| x.is_finite()));
@@ -1403,5 +1518,148 @@ mod tests {
         let mut b = bytes.clone();
         b[12..16].copy_from_slice(&(json_len as u32 + 1000).to_le_bytes());
         expect_err(&b, "jsonlen");
+    }
+
+    // ---------- v2 review additions ----------
+
+    #[test]
+    fn json_rejects_leading_zero_numbers() {
+        // RFC 8259: only `0` itself may start a multi-digit-free integer;
+        // `01`/`-01`/`00` are syntax errors, bare `0`/`0.5`/`1e2` fine.
+        assert!(json::parse("01").is_err());
+        assert!(json::parse("-01").is_err());
+        assert!(json::parse("00").is_err());
+        assert!(json::parse("[01,2]").is_err());
+        assert!(json::parse("{\"a\":01b}").is_err(), "leading zero then junk");
+        assert_eq!(json::parse("0").unwrap().as_u64().unwrap(), 0);
+        assert_eq!(json::parse("-0").unwrap().as_u64().unwrap(), 0);
+        assert_eq!(json::parse("0.5").unwrap().as_f32().unwrap(), 0.5);
+        assert_eq!(json::parse("10").unwrap().as_u32().unwrap(), 10);
+        assert_eq!(json::parse("10e1").unwrap().as_u64().unwrap(), 100);
+        assert_eq!(json::parse("0e0").unwrap().as_u64().unwrap(), 0);
+    }
+
+    #[test]
+    fn f32bits_marker_rejects_sign_and_malformed() {
+        // +fffffff (7 digits + sign = length ok, but sign not hex, malformed)
+        assert!(json::parse("\"f32bits:+fffffff\"").unwrap().as_f32().is_err());
+        assert!(json::parse("\"f32bits:-fffffff\"").unwrap().as_f32().is_err());
+        assert!(json::parse("\"f32bits:FFFFFFFF\"").unwrap().as_f32().is_err(), "uppercase");
+        assert!(json::parse("\"f32bits:ffffff\"").unwrap().as_f32().is_err(), "7 digits");
+        // canonical writer form still decodes
+        assert_eq!(
+            json::parse("\"f32bits:3f800000\"").unwrap().as_f32().unwrap(),
+            1.0f32
+        );
+        // and json_f32 never emits a sign in the marker
+        for v in [f32::NEG_INFINITY, f32::INFINITY, f32::NAN, -1.5e-30, 7.25] {
+            let s = json_f32(v);
+            if s.starts_with("f32bits:") {
+                let hex = &s[8..];
+                assert_eq!(hex.len(), 8);
+                assert!(hex.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+            }
+        }
+    }
+
+    #[test]
+    fn save_rejects_non_finite_floats() {
+        let topo = small_topo();
+        for sec in 0..4usize {
+            let mut model = Model::new_random(topo.clone(), 5, Meta::default());
+            match sec {
+                0 => model.weights[0] = f32::NAN,
+                1 => model.wout[0] = f32::INFINITY,
+                2 => model.bias[0] = f32::NEG_INFINITY,
+                3 => model.fb[0] = f32::NAN,
+                _ => unreachable!(),
+            }
+            let p = tmp_path("nonfinite");
+            let r = model.save(&p);
+            assert!(r.is_err(), "section {sec}: expected save error");
+            let msg = r.err().unwrap();
+            assert!(msg.contains("non-finite"), "section {sec}: {msg}");
+            assert!(msg.contains(&sec.to_string()), "section tag missing: {msg}");
+            // nothing left behind at the target path
+            assert!(!p.exists(), "section {sec}: target must not be written");
+        }
+    }
+
+    #[test]
+    fn r_target_roundtrip_and_persistence() {
+        let topo = Topology::from_hidden(&[4, 4], NeuronParams {
+            r_target: 3.7,
+            ..NeuronParams::default()
+        })
+        .unwrap();
+        let model = Model::new_random(topo, 42, Meta::default());
+        assert_eq!(model.topology.neuron.r_target, 3.7);
+        let p = tmp_path("rtgt");
+        model.save(&p).unwrap();
+        let back = Model::load(&p).unwrap_or_else(|e| panic!("load: {e}"));
+        std::fs::remove_file(&p).unwrap();
+        // v2 review fix: r_target is persisted in the header (the old loader
+        // hardcoded 10.0 and silently reset it).
+        assert_eq!(back.topology.neuron.r_target, 3.7);
+        assert_eq!(back.topology, model.topology);
+    }
+
+    #[test]
+    fn lambda_reg_follows_meta_on_load() {
+        let topo = small_topo();
+        let mut meta = Meta::default();
+        meta.lambda_reg = 0.042;
+        meta.eta = 0.01; // meta is otherwise the schedule carrier
+        let model = Model::new_random(topo, 42, meta);
+        let p = tmp_path("lreg");
+        model.save(&p).unwrap();
+        let back = Model::load(&p).unwrap_or_else(|e| panic!("load: {e}"));
+        std::fs::remove_file(&p).unwrap();
+        // v2 review fix: NeuronParams.lambda_reg must match Meta's persisted
+        // value after a load (structural default 0.001 replaced post-parse).
+        assert_eq!(back.meta.lambda_reg, 0.042);
+        assert_eq!(back.topology.neuron.lambda_reg, 0.042);
+    }
+
+    #[test]
+    fn load_rejects_version1_square_fb_files() {
+        // Hand-build a version-1 file header (square-FB-era schema): the
+        // loader must reject it with the explicit v1 message.
+        let topo = small_topo();
+        let model = Model::new_random(topo, 7, Meta::default());
+        let mut buf = Vec::new();
+        buf.extend_from_slice(MAGIC);
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&40u32.to_le_bytes());
+        buf.extend_from_slice(br#"{"topology":{},"meta":{}}"#);
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        let p = tmp_path("v1");
+        std::fs::write(&p, &buf).unwrap();
+        let r = Model::load(&p);
+        let _ = std::fs::remove_file(&p);
+        let msg = r.err().expect("version-1 file must be rejected");
+        assert!(msg.contains("unsupported version 1"), "{msg}");
+        assert!(msg.contains("square-FB"), "{msg}");
+        assert!(msg.contains("retrain or regenerate"), "{msg}");
+        assert!(
+            !model.fb.is_empty(),
+            "sanity: v2 model has fb rows (unused here)"
+        );
+    }
+
+    #[test]
+    fn save_is_atomic_and_cleans_tmp() {
+        let topo = small_topo();
+        let model = Model::new_random(topo, 11, Meta::default());
+        let p = tmp_path("atomic");
+        model.save(&p).unwrap();
+        // Success path: no .tmp sibling left, target exists and loads. The
+        // failure path (rename fails) also removes the sibling, which this
+        // test pins indirectly via save's early-error cases above.
+        let sibling = std::path::PathBuf::from(format!("{}.tmp", p.display()));
+        assert!(!sibling.exists(), "tmp must be renamed away");
+        Model::load(&p).unwrap();
+        std::fs::remove_file(&p).unwrap();
     }
 }

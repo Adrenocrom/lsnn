@@ -53,34 +53,42 @@ rates; the defaults (0.005/0.001) as well as 0.01/0.004 train stably at
 
 ## Savefile format
 
-`*.lsnn` (little endian): magic `"LSNNMODL"`, u32 version = 1, u32 JSON
+`*.lsnn` (little endian): magic `"LSNNMODL"`, u32 version = **2**, u32 JSON
 header length, then the header JSON — topology (`input/hidden[]/readout`,
-`dt_ms`, ALIF/tau/beta/gamma hyperparams, per-block `{kind,rows,cols}` list)
-and meta (`steps_trained`, `eta`, `eta_out`, `lambda_reg`, `batch`, `window`,
-`created`) — followed by four sections, each `[u32 id][u32 count][f32…]`:
-`0` = packed weights in canonical block order (input, per-layer
-recurrent/FF/FB, readout main + skip), `1` = dense readout `Wout[k][j]` over
-all hidden neurons, `2` = readout bias, `3` = the fixed random feedback
-matrix (square in hidden neurons, `[k][j]` row-major). Strict loader
+`dt_ms`, ALIF/tau/beta/gamma hyperparams, `r_target` and per-block
+`{kind,rows,cols}` list) and meta (`steps_trained`, `eta`, `eta_out`,
+`lambda_reg`, `batch`, `window`, `created`) — followed by four sections, each
+`[u32 id][u32 count][f32…]`: `0` = packed weights in canonical block order
+(input, per-layer recurrent/FF/FB, readout main + skip), `1` = dense readout
+`Wout[k][j]` over all hidden neurons, `2` = readout bias, `3` = the fixed
+random feedback matrix, row-major `[k][j]` with **`[readout][hidden_total]`**
+shape (v2; version 1 stored it square in the hidden neurons and files of that
+old format are rejected — retrain or regenerate the model). Strict loader
 (schema, counts, duplicates, trailing bytes, non-finite floats); models load
-onto ANY matching engine.
+onto ANY matching engine. Byte-level contract: `validate()` requires exactly
+256 input channels and a 256-way readout.
 
 ## Tests
 
-`cargo test` runs four suites (109 tests before P4, **110** after):
+`cargo test` runs four suites (**138** tests after the P5 review wave: 45 unit
++ 38 CPU contract + 49 GPU contract + 6 CLI e2e):
 CPU contract (rng streams + salts, topology packing/validate incl. 3-layer
-asymmetric and u32-carry guard, savefile roundtrip incl. cross-topology
-loading and corrupt-file rejection, JSON f32 bit-exactness, flag/baseline
-unit tests), GPU contract T3–T11 (determinism, frozen bit-identity, learning
-moves weights + reproduces bit-exactly, save/load identity, batch
-equivalence, state snapshot invariants incl. z∈{0,1}, ψ∈[0,γ/vth], partial
-windows, shader drift guard) and CLI e2e (train → save → run REPL with
-learning → generate). Every GPU-touching test **soft-skips when no adapter
-is present**; all tests serialize on a process mutex to keep driver crashes
-attributable. `t11_learning_sanity` is a permanent learning pin added in P4:
-120 learn windows of an abcabc… rotation on a [64,64] engine must reach a
-last-30 mean accuracy > 0.5 (majority baseline 0.333, repeat-prior ceiling
-1.0).
+asymmetric and u32-carry guard, byte-level 256-in/256-out validation pin,
+savefile roundtrip incl. cross-topology loading and corrupt-file rejection,
+`r_target` persistence, RFC 8259 leading-zero + `f32bits:` marker strictness,
+atomic save, JSON f32 bit-exactness, flag/baseline unit tests), GPU contract
+T3–T13 (determinism, frozen bit-identity, learning moves weights +
+reproduces bit-exactly, save/load identity, batch equivalence, state
+snapshot invariants incl. z∈{0,1}, ψ∈[0,γ/vth], partial windows, shader
+drift guard, batch-major LJ rows (T12), per-layer dispatch on [512,2048]
+(T13), learned-bias-preserving reset (T8b)) and CLI e2e (6 tests: train →
+save → run REPL with learning → generate, mode-governance exit codes,
+position-independent --help, no-model-file-without-save). Every GPU-touching test **soft-skips when no
+adapter is present**; all tests serialize on a process mutex to keep driver
+crashes attributable. `t11_learning_sanity` is a permanent learning pin
+added in P4: 120 learn windows of an abcabc… rotation on a [64,64] engine
+must reach a last-30 mean accuracy > 0.5 (majority baseline 0.333,
+repeat-prior ceiling 1.0).
 
 ## Status (honest)
 
@@ -100,6 +108,16 @@ last-30 mean accuracy > 0.5 (majority baseline 0.333, repeat-prior ceiling
   reused one pass for all steps, rate-regulariser sign + Hz-vs-fraction
   units, per-step-vs-per-window η scale, host loss clamp mismatch, and
   input-block init that was input-blind (now ×8).
+- **P5 review wave fixed batch/dispatch/robustness bugs** (details in
+  `plan.md`): batch-major LJ writer (learn windows were only correct at
+  batch = 1), per-layer dispatch sized to the LARGEST hidden layer
+  (asymmetric topologies silently skipped their deeper layers),
+  `reset_state` no longer wipes the learned readout bias, readout
+  eligibility leak decoupled from the readout integrator (κ_m ≡ α, exact
+  for any τ_m), FB matrix de-squared → `[readout][hidden_total]` with the
+  savefile bumped to version 2, `r_target` persisted + dt-correct
+  conversion, stricter JSON/float parsing with atomic saves, and
+  map/poll error capture with staging-unmap guards.
 - **Caveats**: byte-level only (no tokenisation/BPE); learning is
   demonstrated on small synthetic fixtures, not on large natural corpora;
   generated text may split multibyte characters at `--len` boundaries

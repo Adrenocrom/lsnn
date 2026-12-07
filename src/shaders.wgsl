@@ -18,7 +18,7 @@
 //   14 BLOCKTBL ro vec4u ×2 per block ([kind, src, dst, cols],[rows, w_off, 0,0])
 //   15 LAYPAR   ro vec4f per hidden layer [alpha, rho, v_th(=1), gamma_pd]
 //   16 CUR      rw f32 per hidden neuron × batch (per-step accumulator)
-//   17 FB       ro f32 hidden_total² ([k][j] feedback matrix)
+//   17 FB       ro f32 [n_out × hidden_total] ([k][j] feedback, row-major)
 //   18 X1IN     rw f32 n_in × batch (persistent input traces)
 //   19 NEUR     rw array<Neur> (32 B: v,a,x1,z,psi,rate,refr,pad) per unit × batch
 //   20 HTBL     ro vec4u per hidden layer [neuron_off, size, 0, 0]
@@ -35,7 +35,12 @@
 //
 // Layer dispatches: `deliver`, `integrate` and `traces` run as ONE pass each
 // with gid.z = hidden layer index, gid.x = neuron within that layer and
-// gid.y = batch. Timing conventions (delay-1 internal / delay-0 input):
+// gid.y = batch. The x-extent must cover the LARGEST layer (gpu.rs dispatches
+// wg(max_layer)); kernels guard gid.x >= HTBL[layer].y so smaller layers only
+// idle their excess lanes — a layer0-sized x-extent would advance only a
+// layer0-sized PREFIX of any larger layer and leave the rest of its neurons
+// permanently at their zero initial state (silent partial-layer state loss).
+// Timing conventions (delay-1 internal / delay-0 input):
 //   * delivery reads presyn NEUR.z = z^{t-1} (z still holds the previous step)
 //   * update_eprop / update_out read NEUR.x1 BEFORE `traces` (= x1^{t-1})
 //   * update_input reads X1IN AFTER `trace_input` (current byte's trace)
@@ -55,7 +60,10 @@ struct ParamsStatic {
     n_hidden_total: u32,
     layer_count: u32,
     refrac_steps: u32,
-    pad0: u32,
+    // Membrane leak kappa_m = alpha (exp(-dt/tau_m)); the readout eligibilities
+    // must decay with the presyn membrane trace, not the (separate) readout
+    // integrator leak `kappa` (v2 review fix; see update_out docs).
+    kappa_m: f32,
     eta: f32,
     eta_out: f32,
     lambda_reg: f32,
@@ -281,7 +289,9 @@ fn readout(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 /// Softmax readout loss: DELTA = p - onehot(target); LOSS = -log(p_target).
 /// Without a target (t >= n_out) the kernel writes LOSS = 0 and leaves DELTA
-/// stale-but-unused (frozen generation path).
+/// stale-but-unused (frozen generation path). NOTE for dispatch: this kernel
+/// decodes ONLY `b = lane0(gid)` — it needs `batch` lanes, not n_out*batch
+/// (gpu.rs dispatches exactly that to avoid the old n_out× over-dispatch).
 @compute @workgroup_size(64)
 fn loss_delta(@builtin(global_invocation_id) gid: vec3<u32>) {
     let b = lane0(gid);
@@ -323,10 +333,13 @@ fn loss_delta(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // -------------------------------------------------- P4: learning signal C_j
 
-/// LJ[j,b] = Σ_k FB[k][j] * δ_k,b + lambda_reg * (rate_j − r_target).
-/// Update kernels apply ΔW = −eta * LJ * e; the rate term must be a DESCENT
-/// term on the firing penalty (too-fast firing ⇒ positive LJ ⇒ W decreases),
-/// i.e. plan.md Hard decisions `L_j + lambda_reg*(rate_j − r_target)`.
+/// LJ[state(j,b)] = Σ_k FB[k][j] * δ_k,b + lambda_reg * (rate_j − r_target).
+/// Layout: BATCH-MAJOR via the shared `state()` index (= b*n_hidden_total+j,
+/// exactly what update_input/update_eprop read); a j-major writer would feed
+/// row b's readers row 0's values on every batch > 1 engine. Update kernels
+/// apply ΔW = −eta * LJ * e; the rate term must be a DESCENT term on the
+/// firing penalty (too-fast firing ⇒ positive LJ ⇒ W decreases), i.e.
+/// plan.md Hard decisions `L_j + lambda_reg*(rate_j − r_target)`.
 /// Units match: P.r_target arrives in per-step spike-fraction units (gpu.rs)
 /// and NEUR.rate is a unit-DC-gain EMA of per-step spikes.
 @compute @workgroup_size(64)
@@ -343,7 +356,7 @@ fn learn_signal(@builtin(global_invocation_id) gid: vec3<u32>) {
         acc = acc + FB[k * P.n_hidden_total + j] * DELTA[b * P.n_out + k];
     }
     let rate = NEUR[state(j, b)].rate;
-    LJ[g] = acc + P.lambda_reg * (rate - P.r_target);
+    LJ[state(j, b)] = acc + P.lambda_reg * (rate - P.r_target);
 }
 
 // ------------------------------------------------- P5: input traces (delay 0)
@@ -458,13 +471,16 @@ fn update_eprop(@builtin(global_invocation_id) gid: vec3<u32>) {
 // --------------------------------------------------- P6: readout eligibilities
 
 /// DELWOUT[b][k*ht+j] = δ_k * e_out_j and delbias[k,b] = δ_k. The readout
-/// eligibility is the κ-leaky presyn trace INCLUDING the current spike:
-///   e_out^t = κ·e_out^{t-1} + z^t   (exact e-prop readout form z̄ = exp-leaky EMA of z)
-/// Since this codebase pins τ_m = τ_out = 20 ms (α ≡ κ) and NEUR.x1 is the
-/// α-trace, κ·x1^{t-1} + z^t equals e_out^t exactly. (The earlier
-/// x1^{t-1}-only form omitted z^t and taught a one-step-shifted mapping —
-/// the measured cause of the predict-previous-byte collapse.) Runs BEFORE
-/// `traces` (x1 still x1^{t-1}, z already z^t from integrate).
+/// eligibility is the κ_M-leaky presyn trace INCLUDING the current spike:
+///   e_out^t = κ_m·e_out^{t-1} + z^t   (exact e-prop readout form z̄ = exp-leaky EMA of z)
+/// Since gpu.rs feeds κ_m ≡ α = exp(-dt/τ_m) (membrane leak, ParamsStatic
+/// kappa_m — NOT the readout integrator's κ; v2 review fix) and this kernel
+/// runs BEFORE `traces` (x1 still x1^{t-1}), κ_m·x1^{t-1} + z^t equals the
+/// post-update presyn trace x1^t EXACTLY for ANY τ_m — not just the τ_m =
+/// τ_out = 20 ms coincidence the previous shared-P.kappa version relied on.
+/// (That version's κ·x1^{t-1} + z^t omitted the correct leak and taught a
+/// shifted mapping whenever τ_m ≠ τ_out.) Runs BEFORE `traces` (x1 still
+/// x1^{t-1}, z already z^t from integrate).
 @compute @workgroup_size(64)
 fn update_out(@builtin(global_invocation_id) gid: vec3<u32>) {
     let g = lane0(gid);
@@ -479,7 +495,7 @@ fn update_out(@builtin(global_invocation_id) gid: vec3<u32>) {
     let j = s % P.n_hidden_total;
     let d = DELTA[b * P.n_out + k];
     let pre = NEUR[state(j, b)];
-    let e = P.kappa * pre.x1 + pre.z;
+    let e = P.kappa_m * pre.x1 + pre.z;
     DELWOUT[b * osyn + s] = d * e;
     BIASBUF[P.n_out + k * P.batch + b] = d;
 }
@@ -547,6 +563,10 @@ fn reduce_out(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(64)
 fn reduce_bias(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // NOTE for dispatch: decodes only `k = lane0(gid)` — needs n_out lanes,
+    // NOT n_out*batch (the batch dimension is folded into the fixed inner
+    // loop, so gpu.rs dispatches exactly n_out lanes; a readout*batch-sized
+    // dispatch only over-invokes the guard).
     let k = lane0(gid);
     if (k >= P.n_out) {
         return;

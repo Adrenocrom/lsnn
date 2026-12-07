@@ -621,3 +621,206 @@ fn t9_batch_max() {
     assert!(matches!(gpu::check_batch(33), Err(GpuError::BatchTooLarge(33))));
     assert!(gpu::check_batch(32).is_ok());
 }
+
+// ---- T12: LJ batch-major layout (v2 review) ------------------------------
+//
+// learn_signal once wrote LJ[g] with a j-major g while every reader
+// (update_input / update_eprop) indexes LJ batch-major — only correct when
+// batch == 1. This test isolates the LJ rows per batch lane by running the
+// SAME model on two engines with SWAPPED stream contents: with the batch-
+// major writer, engine A's row for stream 0 must be bit-identical to engine
+// B's row for stream 1 (the streams trade places, nothing else changes).
+// With the old j-major writer the rows would pair up per-j across engines
+// and both swap assertions fail.
+#[test]
+fn t12_lj_batch_major_swap() {
+    let _g = gpu_lock("t12");
+    let topo = Topology::from_hidden(&[4, 4], NeuronParams::default()).unwrap();
+    let ht = topo.hidden_total() as usize;
+    let build = || {
+        // eta > 0 so learn=true passes from_model's guard; lambda_reg > 0 so
+        // the rate term contributes (same values class as T5/T8's 0.005).
+        let mut model = Model::new_random(topo.clone(), 0xA12B, Meta::default());
+        model.meta.eta = 0.005;
+        model.meta.eta_out = 0.005;
+        model.meta.lambda_reg = 0.001;
+        gpu::Engine::from_model(model, 2, 1)
+    };
+    let Some(mut ea) = from_result(build()) else { return };
+    let Some(mut eb) = from_result(build()) else { return };
+    // window=1, batch=2: stream 0 gets byte A, stream 1 byte B — then swapped.
+    let bytes_a = [65u8, 66u8];
+    let targ_a = [66u8, 67u8];
+    let bytes_b = [66u8, 65u8];
+    let targ_b = [67u8, 66u8];
+    let ra = ea
+        .run_window(&bytes_a, Some(&targ_a), true)
+        .unwrap_or_else(|err| panic!("T12 run A: {err:?}"));
+    let rb = eb
+        .run_window(&bytes_b, Some(&targ_b), true)
+        .unwrap_or_else(|err| panic!("T12 run B: {err:?}"));
+    // losses swap identically: A's stream 0 loss == B's stream 1 loss.
+    assert_eq!(
+        ra.losses[0], rb.losses[1],
+        "T12: loss of stream 0 (A) must equal loss of stream 1 (B)"
+    );
+    assert_eq!(
+        ra.losses[1], rb.losses[0],
+        "T12: loss of stream 1 (A) must equal loss of stream 0 (B)"
+    );
+    let sa = ea
+        .snapshot_state()
+        .unwrap_or_else(|err| panic!("T12 snap A: {err:?}"));
+    let sb = eb
+        .snapshot_state()
+        .unwrap_or_else(|err| panic!("T12 snap B: {err:?}"));
+    // LJ is [hidden_total × batch], batch-major rows of ht floats.
+    assert_eq!(sa.lj.len(), ht * 2, "T12: LJ snapshot length");
+    let row = |s: &gpu::Snapshot, b: usize| s.lj[b * ht..(b + 1) * ht].to_vec();
+    let a0 = row(&sa, 0);
+    let a1 = row(&sa, 1);
+    let b0 = row(&sb, 0);
+    let b1 = row(&sb, 1);
+    for (i, (x, y)) in a0.iter().zip(b1.iter()).enumerate() {
+        assert_eq!(
+            x.to_bits(), y.to_bits(),
+            "T12: A LJ[row b=0][{i}] != B LJ[row b=1][{i}] (old j-major writer)"
+        );
+    }
+    for (i, (x, y)) in a1.iter().zip(b0.iter()).enumerate() {
+        assert_eq!(
+            x.to_bits(), y.to_bits(),
+            "T12: A LJ[row b=1][{i}] != B LJ[row b=0][{i}] (old j-major writer)"
+        );
+    }
+    for (i, &v) in sa.lj.iter().chain(sb.lj.iter()).enumerate() {
+        assert!(v.is_finite(), "T12: LJ[{i}] non-finite");
+    }
+    eprintln!("T12 ok (LJ rows swap bit-exactly between engines)");
+}
+
+// ---- T13: asymmetric per-layer dispatch (v2 review) ----------------------
+//
+// encode_step once dispatched deliver/integrate/traces with the LAYER-0
+// x-extent: on [512, 2048] only layer-1 neurons 0..512 were ever updated (a
+// prefix) and units at absolute index >= 1024 stayed at their zero initial
+// state forever. Scale the input block ×16 (T8's hot-start trick) so layer-0
+// neurons spike and drive layer 1; then pin BOTH that a layer-1 neuron
+// spikes AND that the deep region left its zero state (the discriminator
+// that provably fails under the old prefix-only dispatch).
+#[test]
+fn t13_asymmetric_layers_all_process() {
+    let _g = gpu_lock("t13");
+    let topo = Topology::from_hidden(&[512, 2048], NeuronParams::default()).unwrap();
+    assert_eq!(topo.hidden, vec![512, 2048]);
+    let in_syn = topo.hidden[0] as usize * topo.input as usize;
+    let mut model = Model::new_random(topo, 0xD1CE, Meta::default());
+    for w in model.weights[..in_syn].iter_mut() {
+        *w *= 16.0;
+    }
+    let Some(mut e) = from_result(gpu::Engine::from_model(model, 1, 4)) else {
+        return;
+    };
+    let bytes = window_bytes(4, 1);
+    let out = e
+        .run_window(&bytes, None, false)
+        .unwrap_or_else(|err| panic!("T13 frozen run: {err:?}"));
+    assert!(out.losses.iter().all(|&l| l.is_finite()));
+    let s = e
+        .snapshot_state()
+        .unwrap_or_else(|err| panic!("T13 snapshot: {err:?}"));
+    let n_units = s.neur.len() / 8;
+    assert_eq!(n_units, 512 + 2048, "T13: NEUR snapshot length");
+    // NEUR lane layout: [v, a, x1, z, psi, rate, refr-as-f32, pad].
+    let lane = |u: usize, k: usize| s.neur[u * 8 + k];
+    for u in 0..n_units {
+        assert!(
+            s.neur[u * 8..u * 8 + 8].iter().all(|v| v.is_finite()),
+            "T13: NEUR[{u}] non-finite"
+        );
+    }
+    // The hard discriminator: with the OLD layer0-sized x-dispatch, `integrate`
+    // processed only layer-1 neurons 0..512 (a prefix) — units at absolute
+    // index >= 1024 (layer-1 neurons 512..2048) NEVER left their zero init
+    // (v == a == x1 == z == psi == rate == 0.0 exactly). Any nonzero lane
+    // there is direct proof the full layer ran.
+    let mut deep_v_max = 0.0f32;
+    for u in (1024..n_units).step_by(17) {
+        // sample the deep region deterministically (every 17th unit)
+        let v = lane(u, 0);
+        let x1 = lane(u, 2);
+        let z = lane(u, 3);
+        deep_v_max = deep_v_max.max(v.abs()).max(x1.abs()).max(z.abs());
+    }
+    assert!(
+        deep_v_max > 0.0,
+        "T13: deep layer region (absolute unit >= 1024) untouched — \
+         per-layer dispatch reverted to the layer0-sized prefix (all-zero state)"
+    );
+    let layer1_spikes = (512..n_units).filter(|&u| lane(u, 3) == 1.0).count();
+    let layer0_spikes = (0..512).filter(|&u| lane(u, 3) == 1.0).count();
+    assert!(
+        layer1_spikes > 0,
+        "T13: no layer-1 (unit >= 512) neuron spiked in 4 steps \
+         (layer0 spikes: {layer0_spikes})"
+    );
+    // The hot start must actually drive layer 0 too, else the test could
+    // pass vacuously through a silent deep layer.
+    assert!(layer0_spikes > 0, "T13: precondition failed — no layer-0 spikes");
+    assert!(s.y.iter().all(|v| v.is_finite()), "T13: Y non-finite");
+    eprintln!(
+        "T13 ok (layer0 spikes {layer0_spikes}, layer1 spikes {layer1_spikes}, \
+         deep-region max |v,x1,z| {deep_v_max})"
+    );
+}
+
+// ---- T8b: reset_state preserves the learned bias prefix (v2 review) ------
+//
+// reset_state once zeroed the WHOLE BIASBUF (n_out * (batch+1) f32), i.e.
+// also the learned [bias] prefix that read_model reads back — a
+// save-after-reset persisted zeros. Run learn windows, read_model, reset,
+// read_model again: the bias section must survive bit-identically.
+#[test]
+fn t8b_reset_state_preserves_learned_bias() {
+    let _g = gpu_lock("t8b");
+    let mut model = model_with(0.005);
+    let in_syn = topo().hidden[0] as usize * 256;
+    for w in model.weights[..in_syn].iter_mut() {
+        *w *= 16.0;
+    }
+    let Some(mut e) = from_result(gpu::Engine::from_model(model, 2, 8)) else {
+        return;
+    };
+    let bytes = window_bytes(8, 2);
+    let targets = window_targets(8, 2, 3);
+    e.run_window(&bytes, Some(&targets), true)
+        .unwrap_or_else(|err| panic!("T8b learn run: {err:?}"));
+    e.run_window(&bytes, Some(&targets), true)
+        .unwrap_or_else(|err| panic!("T8b learn run 2: {err:?}"));
+    let before = e
+        .read_model()
+        .unwrap_or_else(|err| panic!("T8b read before: {err:?}"));
+    e.reset_state();
+    let after = e
+        .read_model()
+        .unwrap_or_else(|err| panic!("T8b read after: {err:?}"));
+    for (i, (x, y)) in before.bias.iter().zip(after.bias.iter()).enumerate() {
+        assert_eq!(
+            x.to_bits(), y.to_bits(),
+            "T8b: learned bias[{i}] changed across reset_state \
+             (old whole-BIASBUF zeroing wiped the learned prefix)"
+        );
+    }
+    // And the persistent state lanes are still zeroed exactly as in T8.
+    let z = e
+        .snapshot_state()
+        .unwrap_or_else(|err| panic!("T8b snapshot: {err:?}"));
+    for (i, &v) in z.y.iter().chain(z.x1in.iter()).enumerate() {
+        assert_eq!(v, 0.0, "T8b: reset_state leaves Y/X1IN[{i}] = {v}");
+    }
+    for (i, &v) in z.neur.iter().enumerate() {
+        assert_eq!(v, 0.0, "T8b: reset_state leaves NEUR[{i}] = {v}");
+    }
+    eprintln!("T8b ok (learned bias preserved across reset_state)");
+}
+

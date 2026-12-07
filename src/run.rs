@@ -1,19 +1,41 @@
 //! P3 run mode: online-learning line REPL (batch B=1).
 //!
-//! stdin is read line by line; every line's UTF-8 bytes are fed as one
-//! learned stream window (targets = next byte in the line, the last byte's
-//! target being the `\n` terminator), split into ≤ window-sized chunks via
-//! [`Engine::run_window_steps`] so the network state advances continuously.
-//! Per line a compact tape (`.` hit / `x` miss), accuracy and mean window
-//! loss are printed; `/save /stats /reset /learn on|off /quit` control the
-//! session. Model state persists across lines (streaming context), and the
-//! running counters serve the `/stats` drift/accuracy report.
+//! stdin is read line-by-line with [`BufRead::read_until`] (byte-level: a
+//! non-UTF-8 line never kills the session). Every line's bytes are fed as
+//! one stream window (targets = next byte in the line, the last byte's
+//! target being the byte that actually follows it in the stream — the `\n`
+//! terminator for newline-terminated lines), split into ≤ window-sized
+//! chunks via [`Engine::run_window_steps`] so the network state advances
+//! continuously. Per scored line a compact tape (`.` hit / `x` miss),
+//! accuracy and mean window loss are printed.
+//!
+//! Line semantics (review contract):
+//! * single empty-line policy: an empty line is a legitimate 1-byte feed of
+//!   b'\n' — a FROZEN step (targets=None, nothing scored/printed) when
+//!   learning is off, and a scored learn window with target b'\n' when
+//!   learning is on;
+//! * EOF without a trailing newline: the final byte has no successor in
+//!   the stream — its body is fed as a normal scored window (targets =
+//!   bytes[1..], so the final byte scores as the last target), and the
+//!   final byte itself is then fed as a separate 1-byte FROZEN call
+//!   (targets=None, learn off): predicted so the state advances past it,
+//!   but neither a hit nor a miss and no tape symbol;
+//! * commands are detected only on VALID-UTF-8 lines starting with '/';
+//!   command I/O errors (`/save`, `/stats`, autosave) are caught at the
+//!   command boundary: printed with a `save failed:` / `stats
+//!   unavailable:` prefix and the session CONTINUES.
+//!
+//! `/reset` clears network state and counters AND re-snapshots the drift
+//! baseline, so `/stats` drift is measured relative to the last reset
+//! ("drift since reset"). Model state persists across lines (streaming
+//! context); the running counters serve the `/stats` drift/accuracy report.
 
 use crate::gpu::Engine;
+use crate::savefile::Model;
 use crate::topology::Topology;
 use crate::train::{load_or_build_model, param_drift_l1, print_banner};
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// CLI wiring for `lsnn run` (see main.rs flag defaults). Note the REPL
 /// always runs with stream batch B=1 (plan.md: run mode trains online).
@@ -66,6 +88,165 @@ impl Totals {
     }
 }
 
+/// REPL command surface (case as today: lowercase literal matching; the
+/// historical `/q` alias for `/quit` stays).
+enum Command {
+    Save(Option<String>),
+    Stats,
+    Reset,
+    Learn(bool),
+    Quit,
+}
+
+/// Parse one input line as a command. `Ok(None)` = not command-shaped (no
+/// leading `/`); `Ok(Some(cmd))` = a runnable command; `Err(msg)` =
+/// command-shaped but unknown/malformed, where `msg` is the exact
+/// historical output line ("unknown command …", "/learn on|off" usage) —
+/// the caller prints it and the session CONTINUES (command errors are
+/// never fatal). `learn_on` reproduces the bare-`/learn` usage line.
+fn parse_command(line: &str, learn_on: bool) -> Result<Option<Command>, String> {
+    let Some(cmd) = line.strip_prefix('/') else {
+        return Ok(None);
+    };
+    let mut parts = cmd.trim().split_whitespace();
+    match parts.next() {
+        Some("quit") | Some("q") => Ok(Some(Command::Quit)),
+        Some("save") => Ok(Some(Command::Save(parts.next().map(str::to_string)))),
+        Some("stats") => Ok(Some(Command::Stats)),
+        Some("reset") => Ok(Some(Command::Reset)),
+        Some("learn") => match parts.next() {
+            Some("on") => Ok(Some(Command::Learn(true))),
+            Some("off") => Ok(Some(Command::Learn(false))),
+            other => Err(format!(
+                "usage: /learn on|off (currently {})",
+                match other {
+                    Some(s) => s.to_string(),
+                    None => on_off(learn_on).to_string(),
+                }
+            )),
+        },
+        other => Err(format!(
+            "unknown command: /{} — commands: /save [path] /stats /reset \
+             /learn on|off /quit",
+            other.unwrap_or("")
+        )),
+    }
+}
+
+/// Execute one parsed command. IO errors (`/save`, `/stats` model
+/// readbacks) are caught at this boundary — printed, and the session
+/// continues. Returns true only for `/quit` (the caller ends the loop and
+/// prints the summary).
+fn handle_command(
+    cmd: Command,
+    engine: &mut Engine,
+    totals: &mut Totals,
+    start_model: &mut Model,
+    trained: u64,
+    default_save: &Path,
+    learn_on: &mut bool,
+) -> bool {
+    match cmd {
+        Command::Quit => true,
+        Command::Save(path) => {
+            let path: PathBuf = path
+                .map(PathBuf::from)
+                .unwrap_or_else(|| default_save.to_path_buf());
+            match save_repl(engine, trained, &path) {
+                Ok(()) => println!("saved: {}", path.display()),
+                Err(e) => println!("save failed: {e}"),
+            }
+            false
+        }
+        Command::Stats => match engine.read_model() {
+            Ok(m) => {
+                println!(
+                    "stats: lines {} learned {} bytes {} hits {} acc {:.3} \
+                     steps_trained {} drift since reset L1 {:.4}",
+                    totals.lines,
+                    totals.learned_lines,
+                    totals.bytes,
+                    totals.hits,
+                    totals.acc(),
+                    trained,
+                    param_drift_l1(start_model, &m),
+                );
+                false
+            }
+            Err(e) => {
+                println!("stats unavailable: {e}");
+                false
+            }
+        },
+        Command::Reset => {
+            engine.reset_state();
+            *totals = Totals::new();
+            println!("reset: network state + counters cleared");
+            // Re-snapshot the drift baseline so /stats measures weight
+            // drift SINCE THIS RESET (the old baseline predated the whole
+            // session and /reset never refreshed it).
+            match engine.read_model() {
+                Ok(m) => *start_model = m,
+                Err(e) => println!("drift baseline unavailable: {e}"),
+            }
+            false
+        }
+        Command::Learn(on) => {
+            *learn_on = on;
+            println!("learn: {}", on_off(on));
+            false
+        }
+    }
+}
+
+/// Session bookkeeping for a counted line: the line counter, and while
+/// learning the learned-line/steps counters plus the interval autosave.
+/// Autosave I/O failures print `save failed:` but never abort the session.
+fn record_line(
+    totals: &mut Totals,
+    learn_on: bool,
+    trained: u64,
+    base_trained: u64,
+    trained_steps: &mut u64,
+    autosave_k: u32,
+    engine: &Engine,
+    save_default: &Path,
+) {
+    totals.lines += 1;
+    if learn_on {
+        totals.learned_lines += 1;
+        *trained_steps += trained;
+        maybe_autosave(
+            engine,
+            base_trained + *trained_steps,
+            totals.learned_lines,
+            autosave_k,
+            save_default,
+        );
+    }
+}
+
+/// Autosave helper: every `autosave_k`-th LEARNED line saves the model to
+/// the default `--save` path.
+fn maybe_autosave(
+    engine: &Engine,
+    trained: u64,
+    learned_lines: u64,
+    autosave_k: u32,
+    save_default: &Path,
+) {
+    if autosave_k > 0 && learned_lines % autosave_k as u64 == 0 {
+        match save_repl(engine, trained, save_default) {
+            Ok(()) => println!(
+                "autosave: {} (learned lines {})",
+                save_default.display(),
+                learned_lines
+            ),
+            Err(e) => println!("save failed: {e}"),
+        }
+    }
+}
+
 /// Run the online REPL until EOF or /quit.
 pub fn run_repl(cfg: &RunCfg) -> Result<(), String> {
     let model = load_or_build_model(
@@ -83,7 +264,8 @@ pub fn run_repl(cfg: &RunCfg) -> Result<(), String> {
     let topo: Topology = model.topology.clone();
     let meta = model.meta.clone();
     let mut engine = Engine::from_model(model, 1, cfg.window).map_err(|e| e.to_string())?;
-    let start_model = engine.read_model().map_err(|e| e.to_string())?;
+    // Drift baseline for /stats: re-snapshotted by /reset.
+    let mut start_model = engine.read_model().map_err(|e| e.to_string())?;
 
     if let Some(p) = &cfg.load {
         println!("loaded: {} (steps_trained {})", p.display(), meta.steps_trained);
@@ -104,106 +286,135 @@ pub fn run_repl(cfg: &RunCfg) -> Result<(), String> {
     );
 
     let stdin = std::io::stdin();
-    let locked = stdin.lock();
+    let mut locked = stdin.lock();
     let mut totals = Totals::new();
     let mut learn_on = cfg.learn;
     // The host maintains steps_trained (engine meta is a snapshot): loaded
     // base + every temporal step fed while learning.
     let base_trained = meta.steps_trained;
     let mut trained_steps: u64 = 0;
+    let mut buf: Vec<u8> = Vec::new();
 
-    for line in locked.lines() {
-        let line = line.map_err(|e| format!("stdin read error: {e}"))?;
-        // A trailing \r (CRLF sources) is stripped; the '\n' stays the
-        // sentinel that terminates a line and is the last byte's target.
-        let line = line.trim_end_matches('\r');
-        if let Some(cmd) = line.strip_prefix('/') {
-            let cmd = cmd.trim();
-            let mut parts = cmd.split_whitespace();
-            match parts.next() {
-                Some("quit") | Some("q") => break,
-                Some("save") => {
-                    let path: PathBuf = match parts.next() {
-                        Some(p) => p.into(),
-                        None => cfg.save.clone(),
-                    };
-                    save_repl(&engine, base_trained + trained_steps, &path)?;
-                    println!("saved: {}", path.display());
-                }
-                Some("stats") => {
-                    println!(
-                        "stats: lines {} learned {} bytes {} hits {} acc {:.3} \
-                         steps_trained {} drift L1 {:.4}",
-                        totals.lines,
-                        totals.learned_lines,
-                        totals.bytes,
-                        totals.hits,
-                        totals.acc(),
-                        base_trained + trained_steps,
-                        param_drift_l1(&start_model, &engine.read_model().map_err(|e| e.to_string())?),
+    loop {
+        buf.clear();
+        let n = locked
+            .read_until(b'\n', &mut buf)
+            .map_err(|e| format!("stdin read error: {e}"))?;
+        if n == 0 {
+            break; // EOF
+        }
+        // read_until INCLUDES the delimiter when present; only the EOF-final
+        // line comes without the trailing b'\n'.
+        let had_nl = buf.last() == Some(&b'\n');
+        // A trailing \r (CRLF sources) is stripped — the '\n' terminates a
+        // line and stays the last scored byte's target.
+        let content: &[u8] = strip_trailing_cr(if had_nl { &buf[..n - 1] } else { &buf });
+        // Commands are recognised ONLY on valid-UTF-8 lines starting with
+        // '/'; anything else (non-UTF-8 bytes included) is fed as data —
+        // a bad byte never kills the session.
+        let cmd_line = std::str::from_utf8(content).ok().filter(|s| s.starts_with('/'));
+        if let Some(s) = cmd_line {
+            match parse_command(s, learn_on) {
+                Ok(Some(cmd)) => {
+                    let trained = base_trained + trained_steps;
+                    let quit = handle_command(
+                        cmd,
+                        &mut engine,
+                        &mut totals,
+                        &mut start_model,
+                        trained,
+                        &cfg.save,
+                        &mut learn_on,
                     );
-                }
-                Some("reset") => {
-                    engine.reset_state();
-                    totals = Totals::new();
-                    println!("reset: network state + counters cleared");
-                }
-                Some("learn") => match parts.next() {
-                    Some("on") => {
-                        learn_on = true;
-                        println!("learn: on");
+                    if quit {
+                        break;
                     }
-                    Some("off") => {
-                        learn_on = false;
-                        println!("learn: off");
-                    }
-                    other => {
-                        println!(
-                            "usage: /learn on|off (currently {})",
-                            match other {
-                                Some(s) => s.to_string(),
-                                None => on_off(learn_on).to_string(),
-                            }
-                        );
-                    }
-                },
-                other => {
-                    println!(
-                        "unknown command: /{} — commands: /save [path] /stats /reset \
-                         /learn on|off /quit",
-                        other.unwrap_or("")
-                    );
                 }
+                Ok(None) => unreachable!("cmd_line starts with '/'"),
+                Err(msg) => println!("{msg}"),
             }
+            let _ = std::io::stdout().flush();
             continue;
         }
-        if line.is_empty() && !learn_on {
-            // Still count as a (frozen) empty feed? A bare empty line has no
-            // bytes to predict — skip silently to keep the tape tidy.
-            continue;
-        }
-        let hit_line = feed_line(
-            &mut engine,
-            line,
-            learn_on,
-            &mut totals,
-            cfg.window,
-        )?;
-        if hit_line.is_none() {
-            continue;
-        }
-        totals.lines += 1;
-        if learn_on {
-            totals.learned_lines += 1;
-            trained_steps += hit_line.unwrap_or(0);
-            if cfg.autosave_k > 0 && totals.learned_lines % cfg.autosave_k as u64 == 0 {
-                save_repl(&engine, base_trained + trained_steps, &cfg.save)?;
-                println!(
-                    "autosave: {} (learned lines {})",
-                    cfg.save.display(),
-                    totals.learned_lines
-                );
+        // Data line: split into the SCORED part (with its follow-up target)
+        // and — only for an EOF-final line without newline — one trailing
+        // byte that is fed FROZEN afterwards (no successor to score it).
+        let (scored_line, frozen_tail) = if had_nl {
+            // Normal line: every byte scored; the last byte's target is the
+            // line's real b'\n' terminator.
+            (content, None)
+        } else {
+            match content.split_last() {
+                // EOF fragment empty after the CR strip: no byte exists to
+                // feed (an empty LINE with a real '\n' is handled below via
+                // the empty-line policy; this is "EOF right after a \r").
+                None => {
+                    let _ = std::io::stdout().flush();
+                    continue;
+                }
+                Some((&last, body)) => (body, Some(last)),
             }
+        };
+        if scored_line.is_empty() && frozen_tail.is_none() {
+            // Single empty-line policy: a real empty line is a legitimate
+            // 1-byte feed of b'\n' (frozen step when learn is off — nothing
+            // scored/printed/counted; scored learn window with target b'\n'
+            // when learn is on).
+            match feed_line(
+                &mut engine,
+                &[],
+                b'\n',
+                learn_on,
+                &mut totals,
+                cfg.window,
+            )? {
+                Some(trained) => record_line(
+                    &mut totals,
+                    learn_on,
+                    trained,
+                    base_trained,
+                    &mut trained_steps,
+                    cfg.autosave_k,
+                    &engine,
+                    &cfg.save,
+                ),
+                None => {}
+            }
+        } else if frozen_tail.is_some() && scored_line.is_empty() {
+            // 1-byte EOF-final line: nothing scoreable (the byte's target
+            // would be its successor, which does not exist) — count the
+            // line, then feed the byte frozen below.
+            totals.lines += 1;
+        } else {
+            match feed_line(
+                &mut engine,
+                scored_line,
+                frozen_tail.unwrap_or(b'\n'),
+                learn_on,
+                &mut totals,
+                cfg.window,
+            )? {
+                Some(trained) => record_line(
+                    &mut totals,
+                    learn_on,
+                    trained,
+                    base_trained,
+                    &mut trained_steps,
+                    cfg.autosave_k,
+                    &engine,
+                    &cfg.save,
+                ),
+                None => unreachable!("nonempty scored line is always counted"),
+            }
+        }
+        if let Some(last) = frozen_tail {
+            // FROZEN final byte of an EOF-terminated line: the engine's
+            // state advances past it (it is predicted), but with no
+            // successor it is neither a hit nor a miss and gets no tape
+            // symbol.
+            engine
+                .run_window_steps(&[last], None, false, 1)
+                .map_err(|e| e.to_string())?;
         }
         let _ = std::io::stdout().flush();
     }
@@ -218,26 +429,61 @@ pub fn run_repl(cfg: &RunCfg) -> Result<(), String> {
     Ok(())
 }
 
-/// Feed one text line to the engine as byte stream (B=1), learning on
-/// `learn`; prints the tape line and updates the totals. `Ok(None)` marks a
-/// line with zero predictable bytes (empty input); `Ok(Some(n))` returns
-/// the number of temporal steps fed (= line byte count).
+/// Feed one line's bytes to the engine as a byte stream (B=1) and print the
+/// tape line for scored bytes. `line` is the scored input; `tail_target` is
+/// the byte that FOLLOWS the line's last byte in the stream: the line's own
+/// `\n` terminator for newline-terminated lines (and for the empty-line
+/// feed), or the final byte of an EOF-terminated line for its body — so no
+/// target is ever invented (review fix: the EOF-final byte used to be
+/// scored against an invented b'\n' that never existed in the stream).
+///
+/// Returns `Ok(None)` for the frozen learn-off empty feed (b'\n' fed,
+/// predicted, nothing scored/printed/counted); `Ok(Some(n))` otherwise,
+/// with `n` = number of temporal (learn) steps fed = scored byte count.
+/// Scoring (tape/hits/losses) happens regardless of the learn gate — a
+/// frozen line still reports predictions against its real targets.
 fn feed_line(
     engine: &mut Engine,
-    line: &str,
+    line: &[u8],
+    tail_target: u8,
     learn: bool,
     totals: &mut Totals,
     window: u32,
 ) -> Result<Option<u64>, String> {
-    // bytes[i] fed at step i; target(i) = bytes[i+1], and the FINAL byte's
-    // target is the line terminator b'\n' (append it to the target stream).
-    let bytes = line.as_bytes();
-    if bytes.is_empty() {
-        return Ok(None);
+    if line.is_empty() {
+        debug_assert_eq!(tail_target, b'\n', "empty feeds are newline-terminated");
+        let out = engine
+            .run_window_steps(
+                &[b'\n'],
+                if learn { Some(&[b'\n'][..]) } else { None },
+                learn,
+                1,
+            )
+            .map_err(|e| e.to_string())?;
+        if !learn {
+            // Frozen empty feed: state advanced, nothing scored.
+            return Ok(None);
+        }
+        let hit = out.pred[0] == b'\n';
+        totals.bytes += 1;
+        totals.hits += u64::from(hit);
+        let loss = out.losses[0] as f64;
+        totals.loss_sum += loss;
+        let tape = if hit { "." } else { "x" };
+        println!(
+            "{tape} acc {}/1 {:.0}% loss {loss:.3} (run acc {:.3})",
+            u64::from(hit),
+            u64::from(hit) as f32 * 100.0,
+            totals.acc()
+        );
+        return Ok(Some(1));
     }
-    let n = bytes.len();
-    let mut targets = bytes[1..].to_vec();
-    targets.push(b'\n');
+    // bytes[i] fed at step i; target(i) = bytes[i+1], and the line's last
+    // byte targets `tail_target` (the stream's real follow-up byte).
+    let n = line.len();
+    let mut targets = Vec::with_capacity(n);
+    targets.extend_from_slice(&line[1..]);
+    targets.push(tail_target);
     let w = window as usize;
     let mut hits = 0u64;
     let mut loss_sum = 0.0f64;
@@ -247,7 +493,7 @@ fn feed_line(
         let steps = w.min(n - done);
         let out = engine
             .run_window_steps(
-                &bytes[done..done + steps],
+                &line[done..done + steps],
                 Some(&targets[done..done + steps]),
                 learn,
                 steps as u32,
@@ -268,8 +514,8 @@ fn feed_line(
     totals.bytes += n as u64;
     totals.hits += hits;
     totals.loss_sum += loss_sum;
-    let mean = if n > 0 { loss_sum / n as f64 } else { 0.0 };
-    let pct = if n > 0 { hits as f32 / n as f32 * 100.0 } else { 0.0 };
+    let mean = loss_sum / n as f64;
+    let pct = hits as f32 / n as f32 * 100.0;
     println!(
         "{tape} acc {hits}/{n} {pct:.0}% loss {mean:.3} (run acc {:.3})",
         totals.acc()
@@ -283,6 +529,17 @@ fn save_repl(engine: &Engine, trained: u64, path: &std::path::Path) -> Result<()
     let mut m = engine.read_model().map_err(|e| e.to_string())?;
     m.meta.steps_trained = trained;
     m.save(path)
+}
+
+/// Strip ALL trailing b'\r' (mirrors the old `str::trim_end_matches('\r')`
+/// on the UTF-8 view; now also applied to non-UTF-8 lines, which used to
+/// abort the session instead).
+fn strip_trailing_cr(bytes: &[u8]) -> &[u8] {
+    let mut end = bytes.len();
+    while end > 0 && bytes[end - 1] == b'\r' {
+        end -= 1;
+    }
+    &bytes[..end]
 }
 
 fn on_off(b: bool) -> &'static str {

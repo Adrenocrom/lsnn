@@ -371,11 +371,22 @@ impl Topology {
     /// layer, one feedforward + one feedback per adjacent pair) and bit-exact
     /// match against the canonical packed layout (order, shapes, w_off).
     pub fn validate(&self) -> Result<(), String> {
-        if self.input == 0 {
-            return Err("validate: input size must be > 0".to_string());
+        // Byte-level contract (plan.md Hard decisions): 256 input channels and
+        // a 256-way readout are FIXED by the network shape — input blocks are
+        // indexed by raw bytes and DELTA/LOSS slots assume readout = byte
+        // count, so any other size silently breaks the byte-level pipeline
+        // (v2 review fix: validate previously accepted any non-zero size).
+        if self.input != DEFAULT_INPUT {
+            return Err(format!(
+                "validate: byte-level network requires input == {DEFAULT_INPUT}, got {}",
+                self.input
+            ));
         }
-        if self.readout == 0 {
-            return Err("validate: readout size must be > 0".to_string());
+        if self.readout != DEFAULT_READOUT {
+            return Err(format!(
+                "validate: byte-level network requires readout == {DEFAULT_READOUT}, got {}",
+                self.readout
+            ));
         }
         if self.hidden.is_empty() {
             return Err("validate: topology needs hidden layers".to_string());
@@ -542,12 +553,16 @@ impl Topology {
         v
     }
 
-    /// Feedback matrix shape: row-major `[k post][j presyn]`, square in the
-    /// hidden neurons (contract API; fb length checks use hidden_total^2
-    /// directly).
+    /// Feedback matrix shape: row-major `[k post][j presyn]` —
+    /// `[readout, hidden_total]` (v2 review fix: the shape was square in the
+    /// hidden neurons, a v1 savefile relic that went out of bounds for k ≥
+    /// hidden_total whenever readout > hidden_total; shader `learn_signal`
+    /// indexes FB[k * n_hidden_total + j] for k < n_out, so readout rows is
+    /// the only correct shape) (contract API; fb length checks use
+    /// readout * hidden_total directly).
     #[allow(dead_code)]
     pub fn fb_shape(&self) -> (u32, u32) {
-        (self.hidden_total(), self.hidden_total())
+        (self.readout, self.hidden_total())
     }
 
     /// Humanized one-liner, contains the layer sizes, e.g.
@@ -599,7 +614,8 @@ mod tests {
         assert_eq!(t.hidden_total(), 3072);
         assert_eq!(t.out_syn_count(), 256 * 3072);
         assert_eq!(t.hidden_offsets(), vec![0, 1024]);
-        assert_eq!(t.fb_shape(), (3072, 3072));
+        // v2: FB is [readout × hidden_total] (was square hidden_total² in v1)
+        assert_eq!(t.fb_shape(), (256, 3072));
         // src/dst layers incl. external markers
         let b = &t.blocks;
         assert_eq!((b[0].src_layer, b[0].dst_layer), (EXT_LAYER, 0));
@@ -618,7 +634,8 @@ mod tests {
         assert_eq!(t.validate(), Ok(()));
         assert_eq!(t.synapse_count(), 10_747_904);
         assert_eq!(t.out_syn_count(), 851_968);
-        assert_eq!(t.fb_shape(), (3328, 3328));
+        // v2: FB is [readout × hidden_total] (was square hidden_total² in v1)
+        assert_eq!(t.fb_shape(), (256, 3328));
         let kinds: Vec<u32> = t.blocks.iter().map(|b| b.kind.as_u32()).collect();
         // canonical order: Input, per layer (Recurrent; FF+FB before layer L>0
         // appear first) ... i.e. Input, Rec(L0), FF(L0→L1), FB(L1→L0), Rec(L1),
