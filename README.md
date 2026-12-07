@@ -51,6 +51,204 @@ window (e-prop Alg. 1 episode form), so `--eta`/`--eta-out` are window-MEAN
 rates; the defaults (0.005/0.001) as well as 0.01/0.004 train stably at
 `--window 32`.
 
+## Parameters
+
+Hand-rolled `--key value` parser (no clap). Flags are **gated per mode**: a
+flag outside the chosen mode's accepted set is a usage error (exit 2), never
+a silently-ignored no-op. Exit codes: `0` ok, `2` usage/validation, `1`
+runtime. `--help`/`-h` is honoured at any argument position; any other
+unknown flag, a foreign flag, or a value that is itself a flag
+(`--eta --beta 1`) exits 2 — except for `--prompt`, whose value may
+legitimately start with `--`. Numbers parse to their declared type
+(u32/u64/f32) first, then one shared validation pass applies the ranges
+below. Accepted flag sets (exact, per the governance lists in `src/main.rs`):
+
+| mode | accepted flags |
+|---|---|
+| `train` | `--source` `--hidden` `--batch` `--window` `--steps` `--eta` `--eta-out` `--lambda-reg` `--tau-a` `--beta` `--alif-fraction` `--refrac` `--r-target` `--fb-scale` `--seed` `--load` `--save` `--allow-big` |
+| `run` | `--load` `--save` `--learn` `--autosave-k` `--window` |
+| `generate` | `--load` `--prompt` `--source` `--len` `--temperature` `--seed` |
+
+### `lsnn train`
+
+Needs `--source PATH` and exactly one model source: a fresh topology via
+`--hidden "n1,n2,..."` or a saved model via `--load` (both together are an
+error). The corpus must be non-empty valid UTF-8. Batch element `b` of
+window step `t` reads `corpus[pos0 + b + t·B]` and predicts
+`corpus[pos0 + b + (t+1)·B]`; `pos0` advances by `B·T` per window and
+training stops early when a full window would read past the corpus end.
+`steps_trained` accumulates `T` per window; loss / byte-accuracy / weight
+drift L1 print on the first and every 25th window. With zero trained
+windows (corpus too small) nothing is saved.
+
+| flag | default | type & unit | valid range |
+|---|---|---|---|
+| `--source PATH` | *required* | path | non-empty, valid UTF-8 file |
+| `--hidden "n1,n2,..."` | — | layer sizes | ≥ 2 layers, each ≥ 1 neuron; > 2048/layer needs `--allow-big` |
+| `--batch B` | 1 | u32, streams | 1..=32 |
+| `--window T` | 32 | u32, steps per window | 1..=4096 |
+| `--steps N` | 200 | u32, training windows | 1..=10,000,000 |
+| `--eta F` | 0.005 | f32, window-mean rate | finite ≥ 0 |
+| `--eta-out F` | 0.001 | f32, window-mean rate | finite ≥ 0 |
+| `--lambda-reg F` | 0.001 | f32 | finite ≥ 0 |
+| `--tau-a F` | 2000 | f32, ms | finite > 0 |
+| `--beta F` | 0.07 | f32 | finite ≥ 0 |
+| `--alif-fraction F` | 0.25 | f32, share per layer | 0..=1 |
+| `--refrac N` | 2 | u32, steps | any u32 (no cap) |
+| `--r-target F` | 10.0 | f32, Hz | finite ≥ 0 |
+| `--fb-scale F` | 1.0 | f32 | finite ≥ 0 |
+| `--seed N` | 42 | u64 | full u64 range |
+| `--load PATH` | — | path | v2 `.lsnn` only (strict load) |
+| `--save PATH` | `model.lsnn` | path | atomic write (`.tmp` + rename) |
+| `--allow-big` | off | boolean (no value) | lifts the 2048-neuron-per-layer cap |
+
+Mechanism:
+
+- `--hidden`: byte-level topology, 256 in → H1 ⟷ H2 ⟷ … → 256 out with
+  `dt = 1 ms` fixed. Every hidden layer is recurrent, adjacent layers get
+  feedforward + learnable-feedback blocks, the readout sees the last layer
+  plus an H1 skip; layer sizes may be asymmetric (dispatch always covers the
+  largest layer). Over-cap layers are reported with their exact sizes before
+  the "at least 2 layers" check.
+- `--batch`: B independent byte streams share one weight set. The per-stream
+  eligibility buffers DELW+EPSA cost synapses×8 B each (the dominant memory
+  term, see below). Gradients are batch-MEAN averaged, so batch does not
+  scale the effective learning rate, and `--batch 1` is bit-identical to the
+  pre-averaging behaviour.
+- `--eta` / `--eta-out`: per-window rates for the hidden W (and WOUT + bias);
+  the engine divides by T before uploading (`meta.eta / window`), applies
+  ΔW once per window, and clamps |ΔW| ≤ 0.05 and |W| ≤ 8. Stamped into meta
+  and persisted (see below).
+- `--lambda-reg` + `--r-target`: rate regulariser folded into the learning
+  signal, `C_j = Σ_k FB[k][j]·δ_k + λ·(rate_j − r_target_steps)`. `rate_j`
+  is a per-step spike-fraction EMA (τ_r = 100 ms) and the Hz-valued
+  `--r-target` is converted per-step (×dt/1000). Firing above target adds a
+  POSITIVE term, and `ΔW = −η·C_j·e` then DECREASES the weights — a descent
+  term penalising over-fast firing (P4 fixed the old reward sign). λ rides
+  the same 1/T-normalised update.
+- `--tau-a` / `--beta` / `--alif-fraction`: the ALIF machinery. Adaptation
+  state `a_t = ρ·a_{t−1} + z_t` with `ρ = exp(−dt/τ_a)` raises the firing
+  threshold to `v_th + β·a` (v_th = 1.0) — slow spike-frequency adaptation
+  (~seconds at the 2000 ms default, dt = 1 ms). The adaptive threshold also
+  enters the eligibility, `e = ψ_j·(x̄_i − β_j·ε_a)`. Neuron `i` of an
+  n-neuron layer is ALIF iff `i/n < alif_fraction` (packed order: adaptive
+  neurons come FIRST); β = 0 makes it a plain LIF.
+- `--refrac N`: after a spike the neuron cannot fire for N consecutive
+  steps; the tent pseudo-derivative ψ is 0 while refractory.
+- `--fb-scale`: init scale of the FIXED random feedback matrix (entries
+  `gauss(0,1)·fb_scale`) that broadcasts the readout error δ into the
+  per-neuron learning signals C_j. Init-time only: the matrix never
+  changes, the savefile stores the matrix (not the scale), and `fb_scale`
+  in a loaded header has no runtime effect.
+- `--seed`: SplitMix64 seed. Per-buffer salted streams initialise weights /
+  wout / fb (bias = zeros), so the same seed gives a bit-identical init; it
+  also seeds the temperature sampler in `generate`. Not persisted.
+- Fixed neuron constants (NOT flags): τ_m = 20 ms, γ_pd = 0.3, dt = 1 ms,
+  v_th = 1.0, readout integrator τ_out = 20 ms, rate EMA τ_r = 100 ms.
+- `--load`: the file wins — see "Persistence & load semantics" below.
+
+### `lsnn run`
+
+stdin REPL with online learning, always batch B = 1; requires `--load` (run
+never builds a fresh model — `--hidden` is governance-rejected). Network
+state persists across lines (continuous streaming context); lines longer
+than T bytes are fed in ≤T-step chunks; scoring (tape `.`/`x`, accuracy,
+mean window loss) runs regardless of the learn gate.
+
+| flag | default | valid range | what it does |
+|---|---|---|---|
+| `--load PATH` | *required* | v2 `.lsnn` only | model to run |
+| `--save PATH` | `model.lsnn` | path | target of `/save` and of autosaves |
+| `--learn on\|off` | `on` | literal `on`/`off` | startup learn gate; runtime `/learn on\|off` |
+| `--autosave-k N` | 0 = off | u32, counted learned lines | save every Nth learned line |
+| `--window T` | 32 | 1..=4096 | line-chunk length (steps per feed) |
+
+`/reset` clears state + counters and re-baselines the `/stats` drift
+measurement; `/save` writes atomically like a final save.
+
+### `lsnn generate`
+
+Frozen generation (learn = false, no targets); requires `--load`. Output
+prints as one LOSSY UTF-8 line — multibyte characters may split at the
+`--len` boundary (rendered as U+FFFD).
+
+| flag | default | valid range | what it does |
+|---|---|---|---|
+| `--load PATH` | *required* | v2 `.lsnn` only | model to generate from |
+| `--prompt STRING` | — | non-empty (explicit `--prompt ""` is a usage error) | prompt text; value may start with `--` |
+| `--source PATH` | — | first 64 bytes of the file, trimmed to a UTF-8 boundary | prompt fallback source |
+| `--len N` | 64 | u32 bytes, 1..=1,000,000 | number of bytes to generate |
+| `--temperature F` | 0.0 | f32, finite ≥ 0 | 0 = engine argmax; > 0 = softmax sampling |
+| `--seed N` | 42 | u64 | seeds the temperature sampler |
+
+Prompt precedence: `--prompt` string > `--source` head > a deterministic
+1-byte default context (`a`). With `--temperature T > 0` each byte is drawn
+from `p_k ∝ exp((y_k − max)/T)` over the readout logits, one SplitMix64 draw
+per byte; `--temperature 0` follows the argmax prediction chain.
+
+### Learning-rate scaling
+
+Per window, per synapse (the reduce kernels apply once per window):
+
+```
+ΔW = −eta/T · mean over batch streams of Σ_t (learning signal × eligibility)
+```
+
+- **Window-mean η**: `params_of` uploads `meta.eta / T` (same for
+  `eta_out`), matching e-prop Alg. 1's −η/T·Σ_t episode form. The CLI value
+  calibrates a MEAN over the window, not a sum, so it is window-count
+  invariant: the same `--eta` applies the same per-window update scale at
+  T = 32 or T = 64.
+- **Batch mean**: `reduce_apply` / `reduce_out` / `reduce_bias` divide the
+  accumulated per-stream gradient sum by `f32(P.batch)`. The B batch streams
+  are independent sequences whose gradients get averaged, so increasing
+  `--batch` NO LONGER scales the effective learning rate (η×B was the
+  pre-fix behaviour; `--batch 1` is bit-identical to it). The run REPL is
+  unaffected (always B = 1).
+- **Clamps**: per-window update |ΔW| ≤ 0.05 and |W| ≤ 8 (weights, WOUT,
+  bias) — oversized η therefore shows up as clamp saturation, not divergence.
+
+### Memory
+
+Per batch element the engine allocates ≈ synapses×8 B for the DELW + EPSA
+per-stream eligibility buffers ([1024,2048] ⇒ 10.5 M synapses ⇒ 80
+MiB/stream), plus per-stream state (NEUR 32 B per hidden neuron; LJ and CUR
+4 B each; DELWOUT 256·hidden·4 B) and fixed per-model buffers (packed W,
+WOUT, FB). STEPDATA/LOSS use one 256 B slot per window step (dynamic
+offsets `t·256`, batch rows packed inside); readback stagings are sized
+once per engine.
+
+- The batch×synapses×8 B > 4 GiB pre-flight guard in `Engine::from_model` is
+  currently **commented out** in `src/gpu.rs`. Oversized `--batch ×
+  --hidden` combinations pass construction and fail later at wgpu
+  buffer-allocation time instead of returning the guard's early CPU-side
+  message. The separate 1 GiB guard on the window×batch×readout readback
+  stagings IS still active.
+- On a 16 GB-class GPU stay moderate: `[1024,2048]` at B = 32 holds 2.56 GiB
+  of DELW+EPSA and trains comfortably; eligibility memory grows linearly as
+  synapses×8 B×batch, so prefer growing `--batch` before `--hidden`.
+
+### Persistence & load semantics
+
+- Persisted in the header **meta**: `steps_trained`, `eta`, `eta_out`,
+  `lambda_reg`, `batch`, `window`, `created`. Persisted in the header
+  **topology**: `input` (fixed 256), `hidden[]`, `readout` (fixed 256),
+  `dt_ms`, `alif_fraction`, `refrac_steps`, `tau_m_ms`, `tau_a_ms`, `beta`,
+  `gamma_pd`, `fb_scale`, `r_target`, and the block list. NOT persisted:
+  `--seed`, `--steps`, `--len`, `--temperature`, `--prompt`, `--learn`.
+- `--load` strictly validates the file (magic/version, JSON schema, section
+  counts, duplicates, trailing bytes, non-finite floats); version-1 files
+  are rejected with a retrain/regenerate hint.
+- A loaded model overrides the CLI: topology and ALL neuron hyperparameters
+  (τ_a, β, alif fraction, refractory, r_target, fb_scale, and λ via meta)
+  come from the file. The train-mode neuron flags configure only fresh
+  `--hidden` builds.
+- CLI learning rates reach a loaded model only when its meta is
+  schedule-agnostic: if `meta.eta == 0.0 && meta.eta_out == 0.0`, the CLI
+  `--eta`/`--eta-out`/`--lambda-reg` are stamped in (learn windows otherwise
+  fail the engine guard "learn=true requires eta/eta_out > 0 in the model
+  meta"). A model saved with non-zero rates keeps them on reload.
+
 ## Savefile format
 
 `*.lsnn` (little endian): magic `"LSNNMODL"`, u32 version = **2**, u32 JSON
@@ -70,18 +268,20 @@ onto ANY matching engine. Byte-level contract: `validate()` requires exactly
 
 ## Tests
 
-`cargo test` runs four suites (**138** tests after the P5 review wave: 45 unit
-+ 38 CPU contract + 49 GPU contract + 6 CLI e2e):
+`cargo test` runs four suites (**140** tests after the P5 review wave: 45 unit
++ 38 CPU contract + 51 GPU contract + 6 CLI e2e):
 CPU contract (rng streams + salts, topology packing/validate incl. 3-layer
 asymmetric and u32-carry guard, byte-level 256-in/256-out validation pin,
 savefile roundtrip incl. cross-topology loading and corrupt-file rejection,
 `r_target` persistence, RFC 8259 leading-zero + `f32bits:` marker strictness,
 atomic save, JSON f32 bit-exactness, flag/baseline unit tests), GPU contract
-T3–T13 (determinism, frozen bit-identity, learning moves weights +
+T3–T15 (determinism, frozen bit-identity, learning moves weights +
 reproduces bit-exactly, save/load identity, batch equivalence, state
 snapshot invariants incl. z∈{0,1}, ψ∈[0,γ/vth], partial windows, shader
 drift guard, batch-major LJ rows (T12), per-layer dispatch on [512,2048]
-(T13), learned-bias-preserving reset (T8b)) and CLI e2e (6 tests: train →
+(T13), reduce-kernel batch-mean on the real GPU rig incl. b1-vs-b4
+identity (T14), engine-level end-to-end batch invariance of the learned
+weights (T15), learned-bias-preserving reset (T8b)) and CLI e2e (6 tests: train →
 save → run REPL with learning → generate, mode-governance exit codes,
 position-independent --help, no-model-file-without-save). Every GPU-touching test **soft-skips when no
 adapter is present**; all tests serialize on a process mutex to keep driver
@@ -99,8 +299,9 @@ repeat-prior ceiling 1.0).
   majority baseline — the repeat prior is genuinely learned, not the byte
   marginal. Measured perf on an AMD 9070 XT (RADV/Vulkan, dev binary):
   [1024,2048] engine learns ≈13 windows/s (32 steps each) with 80 MiB
-  DELW+EPSA per batch element; the from_model guard refuses
-  batch×synapses×8 B > 4 GiB.
+  DELW+EPSA per batch element; the batch×synapses×8 B > 4 GiB pre-flight
+  guard is currently disabled (commented out in `src/gpu.rs`), so oversized
+  batch×hidden combinations instead fail at GPU buffer-allocation time.
 - **P4 fixed e-prop bugs** (details + measured before/after in
   `plan.md` Risks): postsyn-for-presyn eligibility in `update_eprop`,
   one-step-shifted readout eligibility in `update_out` (now the
