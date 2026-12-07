@@ -20,6 +20,7 @@ mod gpu;
 use savefile::{Meta, Model};
 use topology::{NeuronParams, Topology};
 use gpu::{Engine, GpuError};
+use wgpu::util::DeviceExt;
 
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -104,6 +105,16 @@ const CT_LANE0_DEAD: &str = "fn flat(g: vec3<u32>) -> u32 {";
 const CT_PSI_TENT: &str = "psi = gamma / vth * max(0.0, 1.0 - abs(v0 - a_thr) / vth);";
 const CT_EPSA_SEED: &str = "EPSA[b * syn_total()] = 0.0;";
 
+const T14_ETA: f32 = 0.002; // per-window eta: eta*T*max|grad| << CLAMP_DW
+const T14_TOL: f32 = 1.0e-5;
+const T14_BATCH: u32 = 4;
+const T14_WINDOW: u32 = 8;
+/// T15 end-to-end tolerance: a few ulps of the model weights. Init weights
+/// are O(1) ⇒ ulp ≈ 6e-8·2, and each delta carries one W−dw rounding plus
+/// the reducer's 4-term rounding ⇒ ≤ ~1.5e-6 observed; the discriminating
+/// signal of a SUM revert is ≥ eta·|d| ≈ 1e-3, ~700× larger.
+const T15_ULP_TOL: f32 = 1.5e-6;
+
 #[test]
 fn shader_source_drift_guard() {
     assert!(
@@ -136,6 +147,888 @@ fn shader_source_drift_guard() {
             "shaders.wgsl contains the WGSL reserved word {word:?}"
         );
     }
+}
+
+// ---- T14/T15: batch-invariant e-prop update (batch-mean reduction) -------
+//
+// reduce_apply/reduce_out/reduce_bias once applied eta to the plain SUM over
+// the batch, so the effective learning rate scaled with --batch: at B > 1 the
+// per-window delta overshot into the ±CLAMP_DW = 0.05 clamp every window and
+// training oscillated instead of climbing. The fix divides the accumulated
+// sum by f32(P.batch) = mean-before-eta.
+//
+// T14 = real-GPU minimal rig: it compiles src/shaders.wgsl itself (the exact
+// include_str! source), mirrors gpu.rs's bind plumbing byte-for-byte (the
+// 20-entry bind group layout; the 64 B uniform ParamsStatic in gpu.rs field
+// order; STEP_STRIDE-sized dynamic entries for LOSS/STEPDATA; the P8
+// dispatch shapes: reduce_apply/reduce_out flat over n×batch lanes,
+// reduce_bias exactly n_out lanes for its lane0 decode), seeds ONLY the
+// three gradient buffers the reduce kernels accumulate over (batch-major
+// DELW/DELWOUT rows, delbias at BIASBUF offset n_out) and dispatches each
+// entry point on zeroed weight outputs, so the readback IS the applied
+// delta (out = 0 − clamp(eta·mean)). This pins (b) identical-rows
+// invariance and (c) mean-of-distinct-rows per kernel; a revert to the
+// plain batch sum fails by ~batch×.
+//
+// T15 = the same invariance end-to-end on the production Engine (real
+// e-prop gradients, stream bytes as the per-row "gradient"): (a) B=1
+// baselines, (b) B=4 with four IDENTICAL streams moves W/WOUT/bias exactly
+// like B=1 (scale invariance), (c) B=4 with four DISTINCT streams moves
+// them exactly like the MEAN of the four B=1 baselines (mean semantics).
+//
+// eta scales are far below CLAMP_DW in every branch (max applied |dw| in
+// the T14 fixture: eta_out·1.75 = 0.035 < 0.05), so all pins are pure
+// eta-scale arithmetic, INDEPENDENT of clamp engagement; a reverted sum
+// inflates updates by ~batch× and fails the relations by orders of
+// magnitude (and would hit the clamp at production eta — the audited
+// overshoot symptom).
+//
+// batch=1 bit-identity argument (the fix must not move B=1 at all): for
+// B = 1 the accumulation loop leaves `sum` as the single element d0 (the
+// 0.0-initialized accumulation existed before the fix), and d0 / f32(1)
+// computes d0 / 1.0: IEEE 754 round-to-nearest divides x / 1.0 to exactly x
+// for every finite f32 (x·1 is exact, and division by an exact power of
+// two's unit 1.0 returns the operand), so mean == sum == d0 bit-for-bit;
+// (−0.0)+(+0.0) = +0.0 in the initializer matches the old code bit-for-bit
+// too. Every subsequent operation (eta·sum, clamps, weight write) therefore
+// sees IDENTICAL inputs before and after the fix — T15's (a) baseline holds
+// bit-identically for both.
+
+/// One reduce kernel of the rig (its target buffer / dispatch shape / eta).
+#[derive(Clone, Copy)]
+enum Reduce {
+    Apply,
+    Out,
+    Bias,
+}
+
+/// Largest single flat dispatch row of the shader lane decoder; must equal
+/// shaders.wgsl's CHUNK (gpu.rs keeps the same constant as SHADER_CHUNK).
+const T14_CHUNK: u64 = 4_194_240;
+
+/// Deterministic pseudo-random gradient value in [0.75, 1.75) for row `b`
+/// at element `i` (sum-revert would scale updates by ~batch× but stays
+/// under the ±0.05 clamp for every fixture magnitude below, keeping the
+/// failure mode an unclamped scale violation rather than a clamp edge).
+fn t14_row_mix(b: u64, i: usize) -> f32 {
+    let h = (b.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (i as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F))
+        >> 11;
+    ((h % 1024) as f32) / 1024.0 + 0.75
+}
+
+/// Host expectation for one element: f32 batch MEAN of the per-row values
+/// (ascending b — the shader's accumulation order). Callers multiply by eta
+/// themselves; f32(P.batch) conversion is exact for batch ≤ 2^24.
+fn t14_expect_mean(rows: &dyn Fn(u32) -> f32, batch: u32) -> f32 {
+    let mut sum = 0.0f32;
+    for b in 0..batch {
+        sum += rows(b);
+    }
+    sum / (batch as f32)
+}
+
+/// Byte-exact mirror of gpu.rs's private `ParamsStatic` (64 B, field order
+/// per shaders.wgsl `struct ParamsStatic`): the rig uploads its own uniform,
+/// so drift between gpu.rs, shaders.wgsl and this mirror is struct-linted
+/// here and behaviour-tested by T15's production-engine runs.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct T14ParamsStatic {
+    n_in: u32,
+    n_out: u32,
+    batch: u32,
+    n_blocks: u32,
+    n_hidden_total: u32,
+    layer_count: u32,
+    refrac_steps: u32,
+    kappa_m: f32,
+    eta: f32,
+    eta_out: f32,
+    lambda_reg: f32,
+    r_target: f32,
+    alpha_r: f32,
+    c_r: f32,
+    dt_ms: f32,
+    kappa: f32,
+}
+
+/// Minimal GPU rig for T14 (the file-level `#![allow(dead_code)]` covers the
+/// keep-alive fields): device + queue + the FULL 20-entry bind group from
+/// gpu.rs::assemble, one pipeline per reduce_* entry point, zero-filled
+/// buffers for everything the kernels touch (mapped_at_creation is
+/// zero-initialized, the same invariant Buffers::new establishes with its
+/// queued zero-fill) and one COPY_DST readback staging. Dispatch and bind
+/// shapes mirror gpu.rs::encode_step exactly (P8 flat n×batch lanes,
+/// reduce_bias 1-D n_out lanes, dynamic LOSS/STEPDATA slot windows).
+struct T14Rig {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    _layout: wgpu::BindGroupLayout,
+    _pipeline_layout: wgpu::PipelineLayout,
+    reduce_apply: wgpu::ComputePipeline,
+    reduce_out: wgpu::ComputePipeline,
+    reduce_bias: wgpu::ComputePipeline,
+    bg: wgpu::BindGroup,
+    stepdata: wgpu::Buffer,
+    loss: wgpu::Buffer,
+    beta: wgpu::Buffer,
+    blocktbl: wgpu::Buffer,
+    laypar: wgpu::Buffer,
+    htbl: wgpu::Buffer,
+    fb: wgpu::Buffer,
+    w: wgpu::Buffer,
+    wout: wgpu::Buffer,
+    bias: wgpu::Buffer,
+    delw: wgpu::Buffer,
+    epsa: wgpu::Buffer,
+    lj: wgpu::Buffer,
+    delta: wgpu::Buffer,
+    y: wgpu::Buffer,
+    delwout: wgpu::Buffer,
+    cur: wgpu::Buffer,
+    x1in: wgpu::Buffer,
+    neur: wgpu::Buffer,
+    readback: wgpu::Buffer,
+}
+
+impl T14Rig {
+    /// Build the rig: gpu.rs `pick_adapter` + `GpuCtx::new` + `assemble`
+    /// mirrored onto synthetic tiny buffers (same adapter policy, same
+    /// layout entries / min binding sizes, same dynamic-offset windows).
+    fn new(topo: &Topology, batch: u32) -> Result<T14Rig, GpuError> {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let mut best: Option<wgpu::Adapter> = None;
+        let mut best_rank: Option<(usize, usize)> = None;
+        for a in pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all())) {
+            let info = a.get_info();
+            if info.device_type == wgpu::DeviceType::Cpu {
+                continue;
+            }
+            let rank = (
+                matches!(
+                    info.backend,
+                    wgpu::Backend::Vulkan | wgpu::Backend::Metal | wgpu::Backend::Dx12
+                ) as usize,
+                (info.device_type == wgpu::DeviceType::DiscreteGpu) as usize,
+            );
+            if best_rank.is_none() || rank > best_rank.unwrap() {
+                best_rank = Some(rank);
+                best = Some(a);
+            }
+        }
+        let adapter = best.ok_or_else(|| {
+            GpuError::NoAdapter("no non-CPU adapter found (GPU tests will soft-skip)".to_string())
+        })?;
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("lsnn-t14-device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: adapter.limits(),
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                memory_hints: wgpu::MemoryHints::Performance,
+                trace: wgpu::Trace::Off,
+            }))
+            .map_err(|e| GpuError::Request(e.to_string()))?;
+
+        let b = u64::from(batch);
+        let n_in = u64::from(topo.input);
+        let n_out = u64::from(topo.readout);
+        let ht = u64::from(topo.hidden_total());
+        let syn = topo.synapse_count();
+        let osyn = topo.out_syn_count();
+        let storage = wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST
+            | wgpu::BufferUsages::COPY_SRC;
+        let mk = |label, size: u64| {
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: storage,
+                mapped_at_creation: true,
+            });
+            // Mapped-at-creation is zero-filled (the same invariant
+            // Buffers::new establishes with its queued zero-fill); unmap
+            // immediately or later queue.write_buffer calls are rejected.
+            buf.unmap();
+            buf
+        };
+        let upload = |label, data: &[u8]| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: data,
+                usage: storage,
+            })
+        };
+        let upload_uniform = |label, data: &[u8]| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: data,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            })
+        };
+        let stepdata = mk("t14-stepdata", gpu::STEP_STRIDE);
+        let loss = mk("t14-loss", gpu::STEP_STRIDE);
+        let beta = upload("t14-beta", bytemuck::cast_slice(&topo.beta_mask()));
+        let blocktbl = upload(
+            "t14-blocktbl",
+            bytemuck::cast_slice(&topo.block_table_bytes()),
+        );
+        let laypar = upload("t14-laypar", bytemuck::cast_slice(&topo.layer_table()));
+        let htbl_u32: Vec<u32> = topo
+            .hidden_info
+            .iter()
+            .flat_map(|h| [h.neuron_off, h.size, 0u32, 0u32])
+            .collect();
+        let htbl = upload("t14-htbl", bytemuck::cast_slice(&htbl_u32));
+        let fb = mk("t14-fb", n_out * ht * 4);
+        let w = mk("t14-w", syn * 4);
+        let wout = mk("t14-wout", osyn * 4);
+        let bias = mk("t14-bias", n_out * (b + 1) * 4);
+        let delw = mk("t14-delw", b * syn * 4);
+        let epsa = mk("t14-epsa", b * syn * 4);
+        let lj = mk("t14-lj", b * ht * 4);
+        let delta = mk("t14-delta", b * n_out * 4);
+        let y = mk("t14-y", b * n_out * 4);
+        let delwout = mk("t14-delwout", b * osyn * 4);
+        let cur = mk("t14-cur", b * ht * 4);
+        let x1in = mk("t14-x1in", b * n_in * 4);
+        let neur = mk("t14-neur", b * ht * 32);
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("t14-readback"),
+            size: (osyn * 4).max(syn * 4), // largest rig readback (W or WOUT)
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let params = T14ParamsStatic {
+            n_in: topo.input,
+            n_out: topo.readout,
+            batch,
+            n_blocks: topo.blocks.len() as u32,
+            n_hidden_total: topo.hidden_total(),
+            layer_count: topo.hidden.len() as u32,
+            refrac_steps: topo.neuron.refrac_steps,
+            kappa_m: topology::alpha_of(topo.neuron.tau_m_ms, topo.dt_ms),
+            eta: T14_ETA,
+            eta_out: T14_ETA * 10.0, // meta_with scales eta_out ×10
+            lambda_reg: 0.001,
+            r_target: topo.neuron.r_target * topo.dt_ms / 1000.0,
+            alpha_r: topology::alpha_of(100.0, topo.dt_ms),
+            c_r: 1.0 - topology::alpha_of(100.0, topo.dt_ms),
+            dt_ms: topo.dt_ms,
+            kappa: topology::kappa_of(20.0, topo.dt_ms),
+        };
+        // A valid STEPDATA slot ([batch cur][batch target]) so learn=true
+        // semantics would hold even though the reduce kernels never read it.
+        let mut slot = [0u32; 64]; // STEP_STRIDE/4 = 64 words
+        let bu = batch as usize;
+        for s in 0..bu {
+            slot[bu + s] = 3; // valid readout target; cur stays 0
+        }
+        queue.write_buffer(&stepdata, 0, bytemuck::cast_slice(&slot));
+        let params_buf = upload_uniform("t14-params", bytemuck::bytes_of(&params));
+
+        // ---- the exact gpu.rs bind-group layout (20 entries) -------------
+        let buf_entry = |binding: u32,
+                         read_only: bool,
+                         min_size: u64|
+         -> wgpu::BindGroupLayoutEntry {
+            wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only },
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(min_size),
+                },
+                count: None,
+            }
+        };
+        let dyn_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                has_dynamic_offset: true,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let any_size_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("lsnn-t14-bgl"),
+            entries: &[
+                // 0 = uniform ParamsStatic (64 B)
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(64),
+                    },
+                    count: None,
+                },
+                // 2 = LOSS (dynamic), 3 = STEPDATA (dynamic)
+                dyn_entry(2),
+                dyn_entry(3),
+                // 4 BETA ro, 14 BLOCKTBL ro, 15 LAYPAR ro, 17 FB ro, 20 HTBL ro
+                buf_entry(4, true, 4),
+                buf_entry(14, true, 16),
+                buf_entry(15, true, 16),
+                buf_entry(17, true, 4),
+                buf_entry(20, true, 16),
+                // 5 W, 6 DELW, 7 EPSA, 8 LJ, 9 DELTA, 10 Y, 11 WOUT,
+                // 12 DELWOUT, 13 BIASBUF, 16 CUR, 18 X1IN (rw), 19 NEUR rw 32
+                any_size_entry(5),
+                any_size_entry(6),
+                any_size_entry(7),
+                any_size_entry(8),
+                any_size_entry(9),
+                any_size_entry(10),
+                any_size_entry(11),
+                any_size_entry(12),
+                any_size_entry(13),
+                any_size_entry(16),
+                any_size_entry(18),
+                buf_entry(19, false, 32),
+            ],
+        });
+        fn t14_entire<'a>(binding: u32, buf: &'a wgpu::Buffer) -> wgpu::BindGroupEntry<'a> {
+            wgpu::BindGroupEntry {
+                binding,
+                resource: buf.as_entire_binding(),
+            }
+        }
+        fn t14_dyn<'a>(binding: u32, buf: &'a wgpu::Buffer) -> wgpu::BindGroupEntry<'a> {
+            wgpu::BindGroupEntry {
+                binding,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: buf,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(gpu::STEP_STRIDE),
+                }),
+            }
+        }
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lsnn-t14-bg"),
+            layout: &bgl,
+            entries: &[
+                t14_entire(0, &params_buf),
+                t14_dyn(2, &loss),
+                t14_dyn(3, &stepdata),
+                t14_entire(4, &beta),
+                t14_entire(5, &w),
+                t14_entire(6, &delw),
+                t14_entire(7, &epsa),
+                t14_entire(8, &lj),
+                t14_entire(9, &delta),
+                t14_entire(10, &y),
+                t14_entire(11, &wout),
+                t14_entire(12, &delwout),
+                t14_entire(13, &bias),
+                t14_entire(14, &blocktbl),
+                t14_entire(15, &laypar),
+                t14_entire(16, &cur),
+                t14_entire(17, &fb),
+                t14_entire(18, &x1in),
+                t14_entire(19, &neur),
+                t14_entire(20, &htbl),
+            ],
+        });
+        let pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("lsnn-t14-pl"),
+                bind_group_layouts: &[Some(&bgl)][..],
+                immediate_size: 0,
+                ..Default::default()
+            });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("lsnn-shaders-t14"),
+            source: wgpu::ShaderSource::Wgsl(SHADER_SRC_CT.into()),
+        });
+        let make = |name: &'static str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(name),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some(name),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let reduce_apply = make("reduce_apply");
+        let reduce_out = make("reduce_out");
+        let reduce_bias = make("reduce_bias");
+        Ok(T14Rig {
+            device,
+            queue,
+            _layout: bgl,
+            _pipeline_layout: pipeline_layout,
+            reduce_apply,
+            reduce_out,
+            reduce_bias,
+            bg,
+            stepdata,
+            loss,
+            beta,
+            blocktbl,
+            laypar,
+            htbl,
+            fb,
+            w,
+            wout,
+            bias,
+            delw,
+            epsa,
+            lj,
+            delta,
+            y,
+            delwout,
+            cur,
+            x1in,
+            neur,
+            readback,
+        })
+    }
+
+    /// Dispatch one reduce entry point EXACTLY like gpu.rs::encode_step's P8
+    /// (reduce_apply/reduce_out: flat n×batch lanes in one row; reduce_bias:
+    /// exactly n_out lanes for its lane0 decode) and read back `bytes` of
+    /// `src` (the buffer the kernel just wrote) as f32s.
+    fn run_read(
+        &self,
+        which: Reduce,
+        n: u64,
+        batch: u32,
+        src: &wgpu::Buffer,
+        bytes: u64,
+    ) -> Result<Vec<f32>, GpuError> {
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("lsnn-t14-reduce"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("lsnn-t14-pass"),
+                timestamp_writes: None,
+            });
+            match which {
+                Reduce::Apply => pass.set_pipeline(&self.reduce_apply),
+                Reduce::Out => pass.set_pipeline(&self.reduce_out),
+                Reduce::Bias => pass.set_pipeline(&self.reduce_bias),
+            }
+            pass.set_bind_group(0, &self.bg, &[0u32, 0u32]);
+            let lanes = 64u64;
+            match which {
+                Reduce::Bias => {
+                    if n > 0 {
+                        pass.dispatch_workgroups(n.div_ceil(lanes) as u32, 1, 1);
+                    }
+                }
+                Reduce::Apply | Reduce::Out => {
+                    let total = n * u64::from(batch);
+                    if total > 0 {
+                        assert!(
+                            total <= T14_CHUNK,
+                            "T14 fixture must stay within one flat dispatch row"
+                        );
+                        pass.dispatch_workgroups(total.div_ceil(lanes) as u32, 1, 1);
+                    }
+                }
+            }
+        }
+        encoder.copy_buffer_to_buffer(src, 0, &self.readback, 0, bytes);
+        self.queue.submit(Some(encoder.finish()));
+        let slice = self.readback.slice(..bytes);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| GpuError::Request(e.to_string()))?;
+        // The poll above drives the callback to completion; its result (or a
+        // lost channel — never on this path) is captured here like gpu.rs
+        // captures map errors, mapped views are dropped before unmap.
+        rx.recv()
+            .map_err(|_| GpuError::Request("t14 map callback lost".to_string()))?
+            .map_err(|e| GpuError::Validation(format!("t14 map_async failed: {e}")))?;
+        let view = slice
+            .get_mapped_range()
+            .map_err(|e| GpuError::Validation(format!("t14 buffer view failed: {e}")))?;
+        let out: Vec<f32> = view
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        drop(view);
+        self.readback.unmap();
+        Ok(out)
+    }
+
+    /// The seeded gradient buffer of `which` (exactly the buffer the reduce
+    /// kernel accumulates over): DELW for reduce_apply, DELWOUT for
+    /// reduce_out, delbias (BIASBUF minus its learned [0, n_out) prefix) for
+    /// reduce_bias.
+    fn grad_buf(&self, which: Reduce) -> &wgpu::Buffer {
+        match which {
+            Reduce::Apply => &self.delw,
+            Reduce::Out => &self.delwout,
+            Reduce::Bias => &self.bias, // offset 4*n_out is applied by seeds
+        }
+    }
+}
+
+/// Re-zero the reduce OUTPUT regions between rig cases (the mapped-at-
+/// creation zero-fill does not survive a previous case's weight writes).
+/// Sizes are EXACT (queue.write_buffer rejects oversized writes) and the
+/// bias write covers the learned prefix [0, n_out) too, so each case starts
+/// from the same zeroed weight/output state.
+fn t14_zero_outputs(rig: &T14Rig, syn: usize, osyn: usize, n_out: usize, batch: u32) {
+    let w_zeros = vec![0u8; syn * 4];
+    let wout_zeros = vec![0u8; osyn * 4];
+    let bias_zeros = vec![0u8; n_out * 4 * (1 + batch as usize)];
+    rig.queue.write_buffer(&rig.w, 0, &w_zeros);
+    rig.queue.write_buffer(&rig.wout, 0, &wout_zeros);
+    rig.queue.write_buffer(&rig.bias, 0, &bias_zeros);
+}
+
+#[test]
+fn t14_reduce_kernels_batch_mean_on_gpu() {
+    let _g = gpu_lock("t14");
+    let topo = topo(); // [48, 32] — tiny but exactly gpu.rs's buffer shapes
+    let syn = topo.synapse_count() as usize; // 39264
+    let osyn = topo.out_syn_count() as usize; // 256 * 80
+    let n_out = topo.readout as usize; // 256
+    let rig_or_skip = |batch: u32| -> Option<T14Rig> {
+        match T14Rig::new(&topo, batch) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                skip(&e);
+                None
+            }
+        }
+    };
+    let Some(rig1) = rig_or_skip(1) else { return };
+    let Some(rig4) = rig_or_skip(T14_BATCH) else { return };
+
+    // Seed one kernel's gradient buffer (batch-major rows, idx = b*n + s)
+    // with the given row function, run its reduce entry point exactly as
+    // gpu.rs dispatches it, and read back the freshly written weight region.
+    let run_case = |rig: &T14Rig,
+                    which: Reduce,
+                    grad: &wgpu::Buffer,
+                    grad_off: u64,
+                    elems: usize,
+                    batch: u32,
+                    n_lanes: u64,
+                    rows: &dyn Fn(u32, usize) -> f32|
+     -> Vec<f32> {
+        // Layout of the seeded gradient rows, EXACTLY as the kernel reads
+        // them: DELW/DELWOUT are batch-major (idx = b*syn + s), but the
+        // delbias scratch is K-major (idx = k*P.batch + b — see reduce_bias
+        // in shaders.wgsl), so the bias case must be written transposed.
+        let mut data = Vec::with_capacity(elems * batch as usize);
+        match which {
+            Reduce::Bias => {
+                for k in 0..elems {
+                    for b in 0..batch as usize {
+                        data.push(rows(b as u32, k));
+                    }
+                }
+            }
+            _ => {
+                for b in 0..batch as usize {
+                    for s in 0..elems {
+                        data.push(rows(b as u32, s));
+                    }
+                }
+            }
+        }
+        rig.queue
+            .write_buffer(grad, grad_off, bytemuck::cast_slice(&data));
+        let dst = match which {
+            Reduce::Apply => &rig.w,
+            Reduce::Out => &rig.wout,
+            Reduce::Bias => &rig.bias, // learned prefix at offset 0
+        };
+        let lanes = match which {
+            // reduce_bias decodes ONLY k = lane0(gid) ⇒ exactly n_out lanes
+            // (gpu.rs dispatch_flat_1d); the other two flat n×batch lanes.
+            Reduce::Bias => n_out as u64,
+            _ => n_lanes * batch as u64,
+        };
+        rig.run_read(which, lanes, batch, dst, elems as u64 * 4)
+            .unwrap_or_else(|e| panic!("t14 reduce readback: {e:?}"))
+    };
+
+    // (kernel tag, dispatch mode, gradient buffer selector, grad offset,
+    //  elements per row, eta the kernel applies)
+    let eta_out = T14_ETA * 10.0; // meta_with's ×10 η_out, same scale class
+    let kernels = [
+        ("reduce_apply", Reduce::Apply, syn, 0u64, T14_ETA),
+        ("reduce_out", Reduce::Out, osyn, 0, eta_out),
+        ("reduce_bias", Reduce::Bias, n_out, 4 * n_out as u64, eta_out),
+    ];
+    for (name, which, elems, grad_off, eta) in kernels {
+        // Clamp independence FIRST: every fixture |eta·value| stays below
+        // CLAMP_DW = 0.05 so the pins below are pure eta-scale arithmetic.
+        let worst = eta * 1.75; // max |row value| is 1.75 (see t14_row_mix)
+        assert!(
+            worst < 0.05,
+            "t14 {name}: fixture magnitude {worst} would engage CLAMP_DW"
+        );
+        // (a) batch=1: dw == eta*d0 elementwise (the kernel reads row 0).
+        t14_zero_outputs(&rig1, syn, osyn, n_out, 1);
+        let got1 = run_case(
+            &rig1,
+            which,
+            &rig1.grad_buf(which),
+            grad_off,
+            elems,
+            1,
+            elems as u64,
+            &|_b, s| t14_row_mix(0xA, s) - 1.75,
+        );
+        for (i, &v) in got1.iter().enumerate() {
+            let d0i = t14_row_mix(0xA, i) - 1.75;
+            let expect = -eta * t14_expect_mean(&|_b| d0i, 1);
+            assert!(
+                (v - expect).abs() <= T14_TOL,
+                "t14 {name} (a) B=1: out[{i}] {v} != -eta*d0 {expect} (d0 row value {d0i})"
+            );
+        }
+
+        // (c) DISTINCT rows on the batch=4 rig: dw == eta * mean(rows).
+        t14_zero_outputs(&rig4, syn, osyn, n_out, T14_BATCH);
+        let got4c = run_case(
+            &rig4,
+            which,
+            &rig4.grad_buf(which),
+            grad_off,
+            elems,
+            T14_BATCH,
+            elems as u64,
+            &|b, s| t14_row_mix(0xD + u64::from(b), s) - 1.75,
+        );
+        for (i, &v) in got4c.iter().enumerate() {
+            let expect = -eta
+                * t14_expect_mean(&|b| t14_row_mix(0xD + u64::from(b), i) - 1.75, T14_BATCH);
+            assert!(
+                (v - expect).abs() <= T14_TOL,
+                "t14 {name} (c) B=4 distinct rows: out[{i}] {v} != -eta*mean {expect}"
+            );
+        }
+
+        // (b) IDENTICAL rows (all rows == stream-0's batch-1 gradient):
+        // dw == eta*d0 — the same value as (a). A plain batch SUM would
+        // produce eta*4*d0 (clamped to ±0.05), violating this by ~batch×.
+        t14_zero_outputs(&rig4, syn, osyn, n_out, T14_BATCH);
+        let got4b = run_case(
+            &rig4,
+            which,
+            &rig4.grad_buf(which),
+            grad_off,
+            elems,
+            T14_BATCH,
+            elems as u64,
+            &|_b, s| t14_row_mix(0xA, s) - 1.75,
+        );
+        for (i, &v) in got4b.iter().enumerate() {
+            let d0i = t14_row_mix(0xA, i) - 1.75;
+            let expect = -eta * t14_expect_mean(&|_b| d0i, 1);
+            assert!(
+                (v - expect).abs() <= T14_TOL,
+                "t14 {name} (b) B=4 identical rows: out[{i}] {v} != -eta*d0 {expect} \
+                 (batch-mean reverted to sum?)"
+            );
+        }
+        eprintln!("t14 {name} ok (batch-mean pinned on GPU)");
+    }
+}
+
+/// (a)+(b)+(c) end-to-end on the production Engine (real e-prop gradients):
+/// per-window deltas of W/WOUT/bias must be BATCH-INVARIANT — B=4 with four
+/// identical streams moves everything exactly like the B=1 baseline, and B=4
+/// with four distinct streams moves everything exactly like the MEAN of the
+/// four per-stream B=1 baselines. A per-row engine baseline is valid because
+/// the forward pass consumes only its own stream row (T7/T12 pin row
+/// independence) and the ONLY cross-row coupling is the reduce mean.
+#[test]
+fn t15_engine_batch_invariance_end_to_end() {
+    let _g = gpu_lock("t15");
+    let bytes_row = window_bytes(T14_WINDOW, 1);
+    let targets_row = window_targets(T14_WINDOW, 1, 5);
+
+    // One learn window + before/after model snapshots on a fresh engine.
+    let learn_once = |batch: u32, bytes: &[u8], targets: &[u8]| -> Result<(Model, Model), GpuError> {
+        let mut m = model_with(T14_ETA);
+        m.meta.steps_trained = 1;
+        let mut e = gpu::Engine::from_model(m, batch, T14_WINDOW)?;
+        let before = e.read_model()?;
+        e.run_window(bytes, Some(targets), true)?;
+        let after = e.read_model()?;
+        Ok((before, after))
+    };
+    let bit_ids = |a: &[f32], b: &[f32], tag: &str, i0: usize| {
+        assert_eq!(a.len(), b.len(), "{tag}: length");
+        for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
+            assert_eq!(
+                x.to_bits(),
+                y.to_bits(),
+                "{tag}: delta bits differ at {i} (first-diff index {i0})"
+            );
+        }
+    };
+    let wdelta = |b: &Model, a: &Model| -> Vec<f32> {
+        b.weights.iter().zip(a.weights.iter()).map(|(x, y)| x - y).collect()
+    };
+    let odelta = |b: &Model, a: &Model| -> Vec<f32> {
+        b.wout.iter().zip(a.wout.iter()).map(|(x, y)| x - y).collect()
+    };
+    let bdelta = |b: &Model, a: &Model| -> Vec<f32> {
+        b.bias.iter().zip(a.bias.iter()).map(|(x, y)| x - y).collect()
+    };
+
+    // (a) B=1 baselines, twice: the update path must be deterministic, and
+    // (per the bit-identity argument in the banner) identical pre/post fix.
+    let (ba1, aa1) = learn_once(1, &bytes_row, &targets_row)
+        .unwrap_or_else(|e| panic!("T15(a1): {e:?}"));
+    let (ba2, aa2) = learn_once(1, &bytes_row, &targets_row)
+        .unwrap_or_else(|e| panic!("T15(a2): {e:?}"));
+    bit_ids(&wdelta(&ba1, &aa1), &wdelta(&ba2, &aa2), "T15 a1 vs a2 W", 0);
+    bit_ids(&odelta(&ba1, &aa1), &odelta(&ba2, &aa2), "T15 a1 vs a2 WOUT", 0);
+    bit_ids(&bdelta(&ba1, &aa1), &bdelta(&ba2, &aa2), "T15 a1 vs a2 bias", 0);
+    // Clamp-independence sanity: no baseline delta may reach ±0.05 (else the
+    // fixed-update relations below would be clamp-masked and a reverted sum
+    // could hide inside the clamp).
+    for (i, (&x, &y)) in ba1.weights.iter().zip(aa1.weights.iter()).enumerate() {
+        assert!((x - y).abs() < 0.05, "T15 sanity: W delta at {i} reached the clamp");
+    }
+    for (x, y) in ba1
+        .wout
+        .iter()
+        .zip(aa1.wout.iter())
+        .chain(ba1.bias.iter().zip(aa1.bias.iter()))
+    {
+        assert!((x - y).abs() < 0.05, "T15 sanity: out/bias delta reached the clamp");
+    }
+
+    // (c) the four DISTINCT batch rows as B=1 baselines (distinct streams,
+    // distinct per-row targets): real gradients differ per stream, which is
+    // exactly what the mean-of-rows check in (c') consumes.
+    let mut row_bytes = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut row_targets = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for t in 0..T14_WINDOW as usize {
+        for b in 0..4usize {
+            row_bytes[b].push(((7 * b * 31 + 11 * t * 17 + 5) % 256) as u8);
+            row_targets[b].push(((3 * b * 13 + 23 * t + 9) % 256) as u8);
+        }
+    }
+    let row_after: Vec<Model> = row_bytes
+        .iter()
+        .zip(row_targets.iter())
+        .map(|(bytes, targets)| {
+            // per-row B=1 delta (before-model is ba1's deterministic twin)
+            let (_before, after) = learn_once(1, bytes, targets)
+                .unwrap_or_else(|e| panic!("T15(c row): {e:?}"));
+            after
+        })
+        .collect();
+
+    // (a-bis) bit-identity floor: all B=1 engines above share the SAME
+    // before-model (deterministic init from seed 2026_1206 via model_with),
+    // so its weight bits must match a fresh host-side rebuild bit-for-bit.
+    let rebuilt = Model::new_random(topo(), 2026_1206, Meta::default());
+    assert_eq!(
+        ba1.weights.len(),
+        rebuilt.weights.len(),
+        "T15 before-model length"
+    );
+    for (i, (x, y)) in ba1.weights.iter().zip(rebuilt.weights.iter()).enumerate() {
+        assert_eq!(
+            x.to_bits(),
+            y.to_bits(),
+            "T15 before-model determinism (W) at {i}"
+        );
+    }
+
+    // (b) B=4 with four IDENTICAL rows: the SAME stream for every row at
+    // every step (window_bytes(B,4)-style interleaving would give four
+    // DIFFERENT streams), so the four real e-prop gradients are identical
+    // and the deltas must MATCH the B=1 baseline to a few ulps of W
+    // (bit-exactness is impossible: adding d to itself 4× rounds, and
+    // W − dw quantizes at ulp(W) ≈ 2.4e-6 — but a reverted SUM would be
+    // ~4× larger, ≥ 1e-3, far outside the tolerance).
+    let row_b = window_bytes(T14_WINDOW, 1);
+    let row_t = window_targets(T14_WINDOW, 1, 5);
+    let mut same_bytes = Vec::with_capacity(T14_WINDOW as usize * T14_BATCH as usize);
+    let mut same_targets = Vec::with_capacity(T14_WINDOW as usize * T14_BATCH as usize);
+    for t in 0..T14_WINDOW as usize {
+        for _b in 0..T14_BATCH {
+            same_bytes.push(row_b[t]);
+            same_targets.push(row_t[t]);
+        }
+    }
+    let (bb4, ab4) = learn_once(T14_BATCH, &same_bytes, &same_targets)
+        .unwrap_or_else(|e| panic!("T15(b): {e:?}"));
+    let close = |tag: &str, d1: &[f32], d4: &[f32]| {
+        assert_eq!(d1.len(), d4.len(), "{tag}: length");
+        for (i, (&x, &y)) in d1.iter().zip(d4.iter()).enumerate() {
+            assert!(
+                (x - y).abs() <= T15_ULP_TOL,
+                "T15 (b): {tag}[{i}] delta {y} != B=1 delta {x} \
+                 (batch-mean reverted to sum ⇒ ~4× larger?)"
+            );
+        }
+    };
+    close("W", &wdelta(&ba1, &aa1), &wdelta(&bb4, &ab4));
+    close("WOUT", &odelta(&ba1, &aa1), &odelta(&bb4, &ab4));
+    close("bias", &bdelta(&ba1, &aa1), &bdelta(&bb4, &ab4));
+
+    // (c') B=4 with four DISTINCT rows: each delta must equal the MEAN of
+    // the four per-row B=1 deltas (a reverted sum gives eta*sum, 4× larger).
+    let mut b4d = vec![0u8; T14_WINDOW as usize * 4];
+    let mut t4d = vec![0u8; T14_WINDOW as usize * 4];
+    for t in 0..T14_WINDOW as usize {
+        for b in 0..4usize {
+            b4d[t * 4 + b] = row_bytes[b][t];
+            t4d[t * 4 + b] = row_targets[b][t];
+        }
+    }
+    let (bc4, ac4) = learn_once(T14_BATCH, &b4d, &t4d).unwrap_or_else(|e| panic!("T15(c'): {e:?}"));
+    // Precompute the per-row B=1 deltas ONCE per section (calling pick() per
+    // element would rebuild full-length vectors inside the loop — O(n²)).
+    let check_mean = |tag: &str, pick: &dyn Fn(&Model, &Model) -> Vec<f32>| {
+        let per_row: [Vec<f32>; 4] =
+            std::array::from_fn(|k| pick(&ba1, &row_after[k]));
+        let d4 = pick(&bc4, &ac4);
+        assert_eq!(per_row[0].len(), d4.len(), "{tag}: delta length");
+        for (i, &v) in d4.iter().enumerate() {
+            let expect = (per_row[0][i] + per_row[1][i] + per_row[2][i] + per_row[3][i]) / 4.0;
+            assert!(
+                (v - expect).abs() <= T15_ULP_TOL,
+                "T15 (c'): {tag}[{i}] delta {v} != mean-of-row-deltas {expect} \
+                 (mean over batch reverted to sum?)"
+            );
+        }
+    };
+    check_mean("W", &wdelta);
+    check_mean("WOUT", &odelta);
+    check_mean("bias", &bdelta);
+    eprintln!("T15 ok (engine-level batch invariance pinned)");
 }
 
 // ---- T3: frozen determinism (no targets, learn=false) -------------------

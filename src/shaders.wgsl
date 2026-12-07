@@ -530,7 +530,9 @@ fn traces(@builtin(global_invocation_id) gid: vec3<u32>) {
 // ----------------------------------------------------------- P8: reduce/apply
 
 /// Deterministic per-batch reduction (fixed ascending batch order) applied to
-/// the packed weights: W −= clamp(eta * Σ_b DELW, ±0.05), |W| clamped to 8.
+/// the packed weights: W −= clamp(eta * mean_b DELW, ±0.05), |W| clamped to 8
+/// (the mean keeps the effective learning rate independent of --batch; the
+/// window-mean eta is normalized by window length only, per-gpu.rs-params_of).
 @compute @workgroup_size(64)
 fn reduce_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
     let g = lane0(gid);
@@ -542,6 +544,7 @@ fn reduce_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var b = 0u; b < P.batch; b = b + 1u) {
         sum = sum + DELW[b * syn + g];
     }
+    sum = sum / f32(P.batch); // mean over batch: keep effective LR independent of --batch
     let dw = clamp(P.eta * sum, -CLAMP_DW, CLAMP_DW);
     W[g] = clamp(W[g] - dw, -CLAMP_W, CLAMP_W);
 }
@@ -557,6 +560,7 @@ fn reduce_out(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var b = 0u; b < P.batch; b = b + 1u) {
         sum = sum + DELWOUT[b * osyn + g];
     }
+    sum = sum / f32(P.batch); // mean over batch: keep effective LR independent of --batch
     let dw = clamp(P.eta_out * sum, -CLAMP_DW, CLAMP_DW);
     WOUT[g] = clamp(WOUT[g] - dw, -CLAMP_W, CLAMP_W);
 }
@@ -575,6 +579,7 @@ fn reduce_bias(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var b = 0u; b < P.batch; b = b + 1u) {
         sum = sum + BIASBUF[P.n_out + k * P.batch + b];
     }
+    sum = sum / f32(P.batch); // mean over batch: keep effective LR independent of --batch
     let db = clamp(P.eta_out * sum, -CLAMP_DW, CLAMP_DW);
     BIASBUF[k] = clamp(BIASBUF[k] - db, -CLAMP_W, CLAMP_W);
 }
