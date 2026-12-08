@@ -273,7 +273,7 @@ fn mode_governance_rejects_foreign_flags() {
 #[test]
 fn mode_flagsets_match_contract() {
     // Every documented mode set is a subset of the known flags.
-    for mode in [Mode::Train, Mode::Run, Mode::Generate] {
+    for mode in [Mode::Train, Mode::Run, Mode::Chat, Mode::Generate] {
         for key in crate::mode_flagset(mode) {
             assert!(
                 crate::KNOWN_FLAGS.contains(key),
@@ -281,6 +281,38 @@ fn mode_flagsets_match_contract() {
             );
         }
     }
+}
+
+#[test]
+fn chat_flagset_matches_run() {
+    // Chat mode shares run's accepted-flag set EXACTLY (CHAT_FLAGS is a
+    // const alias of RUN_FLAGS — the same slice, so the two cannot drift).
+    assert!(
+        std::ptr::eq(crate::mode_flagset(Mode::Chat), crate::mode_flagset(Mode::Run)),
+        "chat's flagset must be the SAME slice as run's (const alias)"
+    );
+    // Content pin (redundant with the alias pin above, but keeps the test
+    // meaningful if the alias is ever replaced by a copied list).
+    assert_eq!(crate::mode_flagset(Mode::Chat), crate::mode_flagset(Mode::Run));
+    // Train-only flags are governance-rejected in chat mode (exit 2 class):
+    // chat never builds a fresh model, so --steps/--batch are meaningless.
+    assert!(
+        mode_err(Mode::Chat, &["--steps", "2"]).starts_with("--steps is not valid in chat mode"),
+        "--steps must be a governance error in chat mode"
+    );
+    assert!(
+        mode_err(Mode::Chat, &["--batch", "2"]).starts_with("--batch is not valid in chat mode"),
+        "--batch must be a governance error in chat mode"
+    );
+    // ... while run's own flags parse in chat mode too.
+    assert!(parse_flags(
+        &["--load", "m.lsnn", "--learn", "off", "--autosave-k", "3", "--window", "8"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>(),
+        Mode::Chat
+    )
+    .is_ok());
 }
 
 #[test]
@@ -322,6 +354,23 @@ fn run_help_contains_table() {
     assert!(usage.contains("--temperature"));
     // The full-network-state flag is documented in the flag table.
     assert!(usage.contains("--state on|off"));
+    // P6 chat mode: the modes list, the CHAT REPL COMMANDS section and the
+    // example all mention chat.
+    assert!(usage.contains("chat"), "usage must mention chat mode:\n{usage}");
+    assert!(
+        usage.contains("CHAT REPL COMMANDS"),
+        "usage must carry the CHAT REPL COMMANDS section:\n{usage}"
+    );
+    assert!(
+        usage.contains("lsnn chat --load"),
+        "usage must carry a chat example invocation\n{usage}"
+    );
+    // The short usage line lists all four modes.
+    assert!(
+        crate::USAGE_SHORT.contains("modes: train, run, chat, generate"),
+        "USAGE_SHORT must list chat:\n{}",
+        crate::USAGE_SHORT
+    );
 }
 
 // ---- train.rs helpers mirroring the e2e corpus ---------------------------

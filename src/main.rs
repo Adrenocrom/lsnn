@@ -4,6 +4,8 @@
 //! P2 GPU engine + shaders. P3 CLI modes (hand-rolled no-clap parser):
 //!   lsnn train    — corpus training (strided batch windows, e-prop online)
 //!   lsnn run      — stdin REPL with online learning + /commands
+//!   lsnn chat     — turn-based chat REPL: learn on user input, frozen
+//!                   argmax replies
 //!   lsnn generate — frozen (or temperature-sampled) text generation
 //! Bytes, not tokens: all I/O is UTF-8 bytes (256 in/out channels).
 //!
@@ -14,6 +16,7 @@
 //! silently-ignored no-op (e.g. `generate --save out.lsnn` did nothing and
 //! would now exit 2).
 
+mod chat;
 mod gpu;
 mod rng;
 mod run;
@@ -25,6 +28,7 @@ mod train;
 #[path = "gen.rs"]
 mod textgen;
 
+use chat::ChatCfg;
 use run::RunCfg;
 use std::path::PathBuf;
 use textgen::GenCfg;
@@ -39,6 +43,7 @@ USAGE:
 MODES:
   train      train on a UTF-8 corpus file, save the model
   run        stdin REPL: learn per line, byte-prediction tape, /commands
+  chat       stdin chat REPL: learn on your input, frozen argmax replies
   generate   frozen / temperature-sampled text generation from a prompt
 
 Global note: everything is byte-level UTF-8; generated output may split
@@ -69,13 +74,15 @@ accepted set is a usage error, exit 2):
   --fb-scale F           feedback-matrix init scale (default 1.0; train)
   --seed N               init/sampling seed u64 (default 42)
   --load PATH            load a previously saved .lsnn model
-  --save PATH            save target (default \"model.lsnn\"; train, run)
+  --save PATH            save target (default \"model.lsnn\"; train, run,
+                         chat)
   --state on|off         save/restore the full network state (recurrent +
                          adaptive buffers) with the model file (default on;
-                         train, run, generate)
-  --learn on|off         start the REPL learning on/off (default on; run only)
+                         train, run, chat, generate)
+  --learn on|off         start the REPL learning on/off (default on;
+                         run, chat)
   --autosave-k N         autosave every N learned lines (default 0 = off;
-                         run only)
+                         run, chat)
   --len N                bytes to generate 1..=1000000 (generate; default 64)
   --temperature F        0 = argmax, > 0 = softmax sampling (default 0.0;
                          generate only)
@@ -92,22 +99,36 @@ RUN REPL COMMANDS (stdin, one per line):
   /learn on|off          toggle online learning for subsequent lines
   /quit                  leave the REPL (EOF also ends it)
 
+CHAT REPL COMMANDS (stdin, one per line):
+  /save [path]           save the model (default: --save path)
+  /stats                 turns/bytes/hits/accuracy + steps_trained +
+                         drift since reset
+  /reset                 clear network state + counters
+  /learn on|off          toggle online learning (applies to user input only)
+  /quit                  leave the chat (EOF also ends it)
+
+  Learning applies to USER input only (targets are the real next bytes).
+  Replies are frozen argmax continuations of the network (never learning
+  targets). Chat never builds a fresh model: --load is required.
+
 EXAMPLES:
   lsnn train --source corpus.txt --hidden 1024,2048 --steps 2000
   lsnn run --load model.lsnn --learn on
+  lsnn chat --load model.lsnn
   lsnn generate --load model.lsnn --prompt \"Once \" --len 400 --temperature 0.8
 ";
 
 /// Short usage line printed by usage errors (the full table is one
 /// `lsnn --help` away — kept out of error noise).
 const USAGE_SHORT: &str = "\
-usage: lsnn <MODE> [FLAGS]        modes: train, run, generate
+usage: lsnn <MODE> [FLAGS]        modes: train, run, chat, generate
 try `lsnn --help` for the full flag table";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Mode {
     Train,
     Run,
+    Chat,
     Generate,
     Help,
 }
@@ -117,6 +138,7 @@ impl Mode {
         match self {
             Mode::Train => "train",
             Mode::Run => "run",
+            Mode::Chat => "chat",
             Mode::Generate => "generate",
             Mode::Help => "help",
         }
@@ -134,6 +156,9 @@ const TRAIN_FLAGS: &[&str] = &[
 const RUN_FLAGS: &[&str] = &[
     "--load", "--save", "--learn", "--autosave-k", "--window", "--state",
 ];
+/// Chat shares run's surface exactly (same flags, same REPL commands plus
+/// /help) — an alias, not a copy, so the two sets cannot drift apart.
+const CHAT_FLAGS: &[&str] = RUN_FLAGS;
 const GEN_FLAGS: &[&str] = &[
     "--load", "--prompt", "--source", "--len", "--temperature", "--seed",
     "--state",
@@ -157,6 +182,7 @@ fn mode_flagset(mode: Mode) -> &'static [&'static str] {
     match mode {
         Mode::Train => TRAIN_FLAGS,
         Mode::Run => RUN_FLAGS,
+        Mode::Chat => CHAT_FLAGS,
         Mode::Generate => GEN_FLAGS,
         // Help never reaches parse_flags (real_main handles it before).
         Mode::Help => &[],
@@ -211,17 +237,28 @@ fn real_main(argv: &[String]) -> i32 {
                 2
             }
             Ok(f) => {
-                let cfg = match mode {
-                    Mode::Train => Cfg::Train(f),
-                    Mode::Run => Cfg::Run(f),
-                    Mode::Generate => Cfg::Generate(f),
-                    Mode::Help => unreachable!("help handled above"),
-                };
-                match dispatch(cfg) {
-                    Ok(()) => 0,
-                    Err(e) => {
-                        eprintln!("error: {e}");
-                        1
+                // Mode-cfg usage errors (checked BEFORE dispatch, exit 2): a
+                // mode that cannot possibly run with the parsed flag bag is
+                // a usage error, not a runtime one — a chat session can
+                // never start without a model to load (chat has no fresh
+                // --hidden build and no seed sampling to fall back on).
+                if let Some(msg) = cfg_usage_error(mode, &f) {
+                    eprintln!("error: {msg}\n\n{USAGE_SHORT}");
+                    2
+                } else {
+                    let cfg = match mode {
+                        Mode::Train => Cfg::Train(f),
+                        Mode::Run => Cfg::Run(f),
+                        Mode::Chat => Cfg::Chat(f),
+                        Mode::Generate => Cfg::Generate(f),
+                        Mode::Help => unreachable!("help handled above"),
+                    };
+                    match dispatch(cfg) {
+                        Ok(()) => 0,
+                        Err(e) => {
+                            eprintln!("error: {e}");
+                            1
+                        }
                     }
                 }
             }
@@ -253,12 +290,12 @@ impl std::fmt::Display for SplitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SplitError::MissingSubcommand => {
-                write!(f, "missing subcommand (expected train, run or generate)")
+                write!(f, "missing subcommand (expected train, run, chat or generate)")
             }
             SplitError::Unknown(s) => write!(
                 f,
-                "unknown subcommand '{s}' (expected train, run or generate — \
-                 try `lsnn --help`)"
+                "unknown subcommand '{s}' (expected train, run, chat or \
+                 generate — try `lsnn --help`)"
             ),
         }
     }
@@ -269,6 +306,7 @@ fn split_mode(argv: &[String]) -> Result<(Mode, &[String]), SplitError> {
     let mode = match first.as_str() {
         "train" => Mode::Train,
         "run" => Mode::Run,
+        "chat" => Mode::Chat,
         "generate" => Mode::Generate,
         "--help" | "-h" | "help" => Mode::Help,
         other => return Err(SplitError::Unknown(other.to_string())),
@@ -276,9 +314,27 @@ fn split_mode(argv: &[String]) -> Result<(Mode, &[String]), SplitError> {
     Ok((mode, &argv[1..]))
 }
 
+/// Mode-level flag-bag usage error (checked in real_main BEFORE dispatch, so
+/// it exits 2 with the short usage): `chat` cannot possibly run without
+/// `--load` — chat mode builds no fresh model (its cfg carries no hidden
+/// list and consumes no seed). The `train`/`run`/`generate` equivalents
+/// keep their wording and exit-1 classification (legacy contract pinned by
+/// the existing tests; the messages live in `dispatch`).
+fn cfg_usage_error(mode: Mode, f: &Flags) -> Option<String> {
+    if mode == Mode::Chat && f.load.is_none() {
+        return Some(
+            "chat requires --load model.lsnn (chat mode builds no fresh \
+             model; --hidden is train-only)"
+                .to_string(),
+        );
+    }
+    None
+}
+
 enum Cfg {
     Train(Flags),
     Run(Flags),
+    Chat(Flags),
     Generate(Flags),
 }
 
@@ -334,6 +390,32 @@ fn dispatch(cfg: Cfg) -> Result<(), String> {
                 state: f.state_runtime,
             };
             run::run_repl(&cfg)
+        }
+        Cfg::Chat(f) => {
+            // Flag governance makes --hidden unreachable in chat mode (it is
+            // train-only), so a model can only come from --load. The exit-2
+            // usage error for a missing --load lives in `cfg_usage_error`
+            // (real_main, pre-dispatch); this branch is the defensive net
+            // if the dispatch wiring ever changes.
+            if f.hidden.is_none() && f.load.is_none() {
+                return Err("chat requires --load model.lsnn (chat mode builds \
+                            no fresh model; --hidden is train-only)"
+                    .to_string());
+            }
+            let neuron = f.neuron()?;
+            let cfg = ChatCfg {
+                load: f.load.clone(),
+                save: f.save.clone().unwrap_or_else(|| DEFAULT_SAVE.into()),
+                window: f.window,
+                eta: f.eta,
+                eta_out: f.eta_out,
+                lambda_reg: f.lambda_reg,
+                neuron,
+                learn: f.learn_runtime,
+                autosave_k: f.autosave_k,
+                state: f.state_runtime,
+            };
+            chat::run_chat(&cfg)
         }
         Cfg::Generate(f) => {
             // Flag governance makes --hidden unreachable in generate mode

@@ -37,6 +37,10 @@ cargo build --release        # stable Rust; wgpu 30, pollster, bytemuck only
 ./target/release/lsnn run --load model.lsnn --learn on
 #   REPL commands: /save [path] /stats /reset /learn on|off /quit
 
+# turn-based chat: learns online on your input, replies are frozen argmax continuations
+./target/release/lsnn chat --load model.lsnn
+#   chat commands: /help /save [path] /stats /reset /learn on|off /quit
+
 # frozen generation (--temperature 0 argmax; >0 softmax sampling with --seed)
 ./target/release/lsnn generate --load model.lsnn --prompt "Once " --len 400
 ```
@@ -68,6 +72,7 @@ below. Accepted flag sets (exact, per the governance lists in `src/main.rs`):
 |---|---|
 | `train` | `--source` `--hidden` `--batch` `--window` `--steps` `--eta` `--eta-out` `--lambda-reg` `--tau-a` `--beta` `--alif-fraction` `--refrac` `--r-target` `--fb-scale` `--seed` `--load` `--save` `--allow-big` `--state` |
 | `run` | `--load` `--save` `--learn` `--autosave-k` `--window` `--state` |
+| `chat` | `--load` `--save` `--learn` `--autosave-k` `--window` `--state` (same set as `run`) |
 | `generate` | `--load` `--prompt` `--source` `--len` `--temperature` `--seed` `--state` |
 
 ### `lsnn train`
@@ -181,6 +186,46 @@ mean window loss) runs regardless of the learn gate.
 
 `/reset` clears state + counters and re-baselines the `/stats` drift
 measurement; `/save` writes atomically like a final save.
+
+### `lsnn chat`
+
+Turn-based chat REPL, always batch B = 1; requires `--load` (chat never
+builds a fresh model — bare `chat` and `chat --hidden` are usage errors,
+exit 2; `--hidden` is governance-rejected as train-only anyway). Each user
+message is one TURN: the message is fed as scored learn-window chunks
+(≤ `--window` steps; targets = the real next byte in the message, the last
+byte's target = the stream's `\n` terminator — no invented labels), ONE
+frozen step of the terminator advances the state through it (the seam — its
+own successor is the bot's first byte, unknowable when fed), and the reply
+is a FROZEN argmax continuation seeded by the seam's prediction: push the
+predicted byte, feed it 1-step frozen, take the next prediction, until the
+terminator (pushed and fed) or the 160-byte cap. **Learning applies to USER
+input only** — replies are never learning targets (training on self-generated
+bytes would make scoring self-fulfilling and reinforce attractors). Honest
+bound: the network is a byte-LM, so a reply is its learned byte distribution
+continued argmax-style (an abcabc… fixture replies with its continuation),
+not semantics.
+
+| flag | default | valid range | what it does |
+|---|---|---|---|
+| `--load PATH` | *required* | v2 `.lsnn` only | model to chat with |
+| `--save PATH` | `model.lsnn` | path | target of `/save` and of autosaves |
+| `--learn on\|off` | `on` | literal `on`/`off` | startup learn gate (user input only); runtime `/learn on\|off` |
+| `--autosave-k N` | 0 = off | u32, counted learned turns | save every Nth learned turn |
+| `--window T` | 32 | 1..=4096 | message-chunk length (steps per feed) |
+| `--state on\|off` | `on` | literal `on`/`off` | restore/persist the full network state with the model file |
+
+Commands (`/help` prints this list; `/q` alias for `/quit`; EOF also ends
+the chat): `/save [path]` (default `--save`), `/stats`
+(`stats: turns T learned LT bytes U hits H acc A steps_trained S drift since
+reset L1 D`), `/reset` (clears network state + counters and re-baselines
+the drift, same as run), `/learn on|off` (applies to user input only),
+`/quit`. Each turn prints `turn N in: {tape} acc … (loss …)` (with
+`(frozen)` when learning is off), then `bot: …` and
+`turn N out: R bytes (frozen argmax continuation)` (R includes the
+terminator). An empty line is the run-mode 1-byte `\n` feed (scored when
+learn is on, silent when off) — not a turn, no reply. The final summary is
+`chat done: turns T user bytes U hits H acc A`.
 
 ### `lsnn generate`
 
@@ -333,14 +378,22 @@ no state, so such a reload stays a cold boot.
 
 ## Tests
 
-`cargo test` runs four suites (**219** tests after the full-state feature:
-54 unit + 47 CPU contract + 61 GPU contract + 10 CLI e2e, plus the two
-temporary investigation harnesses):
+`cargo test` runs four suites (**176** dev-binary tests after chat mode:
+55 unit (was 54; +`chat_flagset_matches_run`, and `run_help_contains_table`
+extended in place) + 47 CPU contract + 61 GPU contract + 13 CLI e2e =
+10 run-mode + 3 chat; plus the temporary batch-control investigation
+harness — one validation run, ~400 s on this machine. Honesty note: the
+pre-P6 headline ("219 tests, two harnesses") could not be reproduced as
+per-binary observable counts on this working copy (55+47+61+10 = 173
+dev-binary + 1 harness); a headline number that does not decompose into
+the harness totals was replaced by these observable ones rather than kept
+uncritically):
 CPU contract (rng streams + salts, topology packing/validate incl. 3-layer
 asymmetric and u32-carry guard, byte-level 256-in/256-out validation pin,
 savefile roundtrip incl. cross-topology loading and corrupt-file rejection,
 `r_target` persistence, RFC 8259 leading-zero + `f32bits:` marker strictness,
-atomic save, JSON f32 bit-exactness, flag/baseline unit tests), GPU contract
+atomic save, JSON f32 bit-exactness, flag/baseline unit tests incl. the
+chat/run flagset-equality pins), GPU contract
 T3–T16 (determinism, frozen bit-identity, learning moves weights +
 reproduces bit-exactly, save/load identity, batch equivalence, state
 snapshot invariants incl. z∈{0,1}, ψ∈[0,γ/vth], partial windows, shader
@@ -348,11 +401,15 @@ drift guard, batch-major LJ rows (T12), per-layer dispatch on [512,2048]
 (T13), reduce-kernel batch-mean on the real GPU rig incl. b1-vs-b4
 identity (T14), engine-level end-to-end batch invariance of the learned
 weights (T15), learned-bias-preserving reset (T8b), full-state round-trip
-as a warm start (T16)) and CLI e2e (10 tests: train →
-save → run REPL with learning → generate, mode-governance exit codes,
-position-independent --help, no-model-file-without-save, ring streaming
-past the corpus end, corpus-smaller-than-one-window-span + 1-byte-corpus
-ring training, state-survives-save-load). Every GPU-touching test **soft-skips when no
+as a warm start (T16)) and CLI e2e (13 tests: the 10 run-mode ones —
+train → save → run REPL with learning → generate, mode-governance exit
+codes, position-independent --help, no-model-file-without-save, ring
+streaming past the corpus end, corpus-smaller-than-one-window-span +
+1-byte-corpus ring training, state-survives-save-load — plus the 3 chat
+tests (P6, tests/chat_e2e.rs): two learn turns with stats/tape/bot pins,
+the bare-`chat` and `chat --hidden` exit-2 governance pins, and the
+learn-off turn pinning that a frozen turn adds NO steps_trained while
+still replying). Every GPU-touching test **soft-skips when no
 adapter is present**; all tests serialize on a process mutex to keep driver
 crashes attributable. `t11_learning_sanity` is a permanent learning pin
 added in P4: 120 learn windows of an abcabc… rotation on a [64,64] engine
