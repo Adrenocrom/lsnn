@@ -74,7 +74,8 @@ pub fn run_generate(cfg: &GenCfg) -> Result<(), String> {
     )?;
     let topo: Topology = model.topology.clone();
     let meta: Meta = model.meta.clone();
-    let mut engine = Engine::from_model(model, 1, cfg.window).map_err(|e| e.to_string())?;
+    let mut engine =
+        Engine::from_model(model, 1, cfg.window, 0.0, cfg.seed, false).map_err(|e| e.to_string())?;
 
     let prompt = pick_prompt(cfg)?;
     print_banner(

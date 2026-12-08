@@ -1,13 +1,14 @@
 //! Savefile (`*.lsnn`) for lsnn models + hand-rolled JSON header (P1).
 //!
-//! Binary layout (VERSION = 3; version-2 files — parameters only — still
+//! Binary layout (VERSION = 4; version-2 files — parameters only — still
 //! LOAD, they simply carry no state, so a v2 reload stays a cold boot;
+//! version-3 files load with the hidden bias at zeros (see section 8 below);
 //! version-1 files are rejected: their section 3 was a square hidden_total²
 //! feedback matrix, which the engine cannot consume, and their header
 //! lacked the now-required `topology.r_target` key):
 //! ```text
 //! MAGIC "LSNNMODL" (8 bytes)
-//! u32le VERSION (=3)
+//! u32le VERSION (=4)
 //! u32le json_len
 //! json_len bytes: UTF-8 JSON header (schema below)
 //! sections, each: u32le id | u32le count | count × f32le
@@ -15,6 +16,9 @@
 //!   1 = wout    (dense [k out][j presyn], len = out_syn_count = readout*hidden_total)
 //!   2 = bias    (len = readout)
 //!   3 = fb      (row-major [k post][j presyn], len = readout*hidden_total)
+//!   8 = hbias   (P7 B3, len = topology.hidden_total() — the learnable hidden
+//!                bias current I_bias; the writer ALWAYS writes it in v4
+//!                files, all-zeros when never learned)
 //! ```
 //! v3 adds the FULL NETWORK STATE sections — the recurrent/adaptive buffers
 //! that carry the network's context across steps. Without them a reload is
@@ -32,6 +36,15 @@
 //! ```
 //! Section 4 keeps the two u32 lanes (refr, pad) as raw words — a float
 //! round-trip would corrupt the refractory counter.
+//!
+//! Section 8 vs the all-four-state-sections rule: section 8 is a PARAMETER
+//! section (like 0..3), not a state section. It therefore does NOT join the
+//! SEC_NEUR..=SEC_EPSA present/absent consistency rule (section 8 is
+//! legitimately absent in v2/v3 files — the loader fills the hidden bias
+//! with zeros then); conversely a v4 file MUST carry it (strict, like the
+//! four parameter sections). Old readers reading section ids ≥ 8 would
+//! reject them the same way this loader rejects section id ≥ 4 in a
+//! version < 4 file ("section id {id} is not valid in version {version}").
 //!
 //! Header JSON schema (exactly, unknown/duplicate keys rejected):
 //! `{"topology":{"input","hidden":[u32..],"readout","dt_ms","alif_fraction",
@@ -53,15 +66,21 @@ use crate::topology::{BlockKind, NeuronParams, Topology};
 use std::path::Path;
 
 pub const MAGIC: &[u8; 8] = b"LSNNMODL";
-/// v3: adds the full-network-state sections (4..7) and the optional
-/// `"state"` header object. v2 files (parameters only, no state) still
-/// LOAD — they simply carry no state, so a v2 reload stays a cold boot.
-pub const VERSION: u32 = 3;
+/// v4: adds the learnable hidden bias (section 8, `SEC_HBIAS`). v3 files
+/// (parameters + state, no hidden bias) still LOAD — the loader fills
+/// `hbias` with zeros (the pre-B3 identity). v2 files (parameters only, no
+/// state) still LOAD — they simply carry no state, so a v2 reload stays a
+/// cold boot. v1 files are REJECTED (square feedback matrix + no
+/// `r_target` key).
+pub const VERSION: u32 = 4;
 /// Oldest file version this loader still accepts (v2 = parameters only).
 pub const MIN_VERSION: u32 = 2;
 /// First file version that carries the full-network-state sections (4..7).
 /// Files older than this may not contain them.
 pub const STATE_VERSION: u32 = 3;
+/// First file version that carries the learnable hidden bias (section 8).
+/// Files older than this may not contain it (extended per-version id check).
+pub const HBIAS_VERSION: u32 = 4;
 
 /// Section ids in the `.lsnn` file.
 pub const SEC_WEIGHTS: u32 = 0;
@@ -76,8 +95,12 @@ pub const SEC_Y: u32 = 5;
 pub const SEC_X1IN: u32 = 6;
 /// Full network state: adaptive eligibility EPSA (f32).
 pub const SEC_EPSA: u32 = 7;
-/// Number of section ids the v3 format defines.
-pub const SEC_COUNT: usize = 8;
+/// P7 B3: learnable hidden bias I_bias (f32, len = hidden_total). A v4
+/// writer ALWAYS writes it (all-zeros when never learned); a v2/v3 file
+/// legitimately lacks it and the loader fills zeros.
+pub const SEC_HBIAS: u32 = 8;
+/// Number of section ids the v4 format defines.
+pub const SEC_COUNT: usize = 9;
 
 /// Per-buffer PRNG salts (see `rng::salt`). Each buffer gets its own stream
 /// `SplitMix64::new(salt(seed, SALT_*))` so buffers are independent for a
@@ -243,6 +266,11 @@ pub struct Model {
     pub bias: Vec<f32>,
     /// Fixed random feedback `[k post][j presyn]`, readout × hidden_total.
     pub fb: Vec<f32>,
+    /// P7 B3: learnable hidden bias current I_bias, one entry per hidden
+    /// neuron (ALWAYS applied by the engine; zeros = the pre-B3 identity).
+    /// Persisted in v4 files (section 8); a legacy (v2/v3) load yields
+    /// zeros. A fresh model starts at zeros (`--learn-bias on` grows it).
+    pub hbias: Vec<f32>,
     pub meta: Meta,
     /// Full network state (recurrent + adaptive buffers). `None` = the
     /// model carries no state (a fresh model, or a v2 file): loading it
@@ -297,6 +325,10 @@ impl Model {
             .map(|_| or.gauss() * std_out)
             .collect();
         let bias = vec![0.0f32; topology.readout as usize];
+        // P7 B3: the hidden bias starts at zeros (bit-exact identity with
+        // the pre-B3 engine); `--learn-bias on` grows it during training.
+        // No rng draws consumed for it (deterministic zeros, like bias).
+        let hbias = vec![0.0f32; topology.hidden_total() as usize];
         let mut fr = SplitMix64::new(salt(seed, SALT_FB));
         // v2: fb draws = readout * hidden_total (the shape readout rows draw
         // stream differs from v1's hidden_total² only in COUNT, not order,
@@ -317,6 +349,7 @@ impl Model {
             wout,
             bias,
             fb,
+            hbias,
             meta,
             // A freshly built model carries NO engine state: the engine
             // zeroes NEUR/Y/X1IN/EPSA at construction, so persisting an
@@ -333,8 +366,10 @@ impl Model {
     ///
     /// v3: when the model carries a [`StateBlob`], the full-network-state
     /// sections (4..7) are appended after the parameter sections and the
-    /// header gains the `"state"` object; a state-less model produces the
-    /// v2-shaped file (two header keys, four parameter sections).
+    /// header gains the `"state"` object; a state-less model omits them
+    /// (the header keeps the v2-shaped two keys).
+    /// v4 (P7 B3): the hidden-bias section 8 is ALWAYS appended last (even
+    /// all-zeros), after the optional state sections.
     pub fn save(&self, path: &Path) -> Result<(), String> {
         self.topology.validate()?;
         let sc = self.topology.synapse_count();
@@ -364,6 +399,14 @@ impl Model {
                 self.fb.len()
             ));
         }
+        // P7 B3: the hidden bias is a full parameter section in v4 files.
+        let ht = u64::from(self.topology.hidden_total());
+        if self.hbias.len() as u64 != ht {
+            return Err(format!(
+                "save: hbias length {} != hidden_total {ht}",
+                self.hbias.len()
+            ));
+        }
         if self.meta.batch == 0 || self.meta.window == 0 {
             return Err("save: meta batch and window must be >= 1".to_string());
         }
@@ -375,6 +418,7 @@ impl Model {
             (SEC_WOUT, &self.wout, "wout"),
             (SEC_BIAS, &self.bias, "bias"),
             (SEC_FB, &self.fb, "fb"),
+            (SEC_HBIAS, &self.hbias, "hbias"),
         ] {
             if let Some(i) = data.iter().position(|f| !f.is_finite()) {
                 return Err(format!(
@@ -428,13 +472,20 @@ impl Model {
         write_section(&mut buf, SEC_WOUT, &self.wout)?;
         write_section(&mut buf, SEC_BIAS, &self.bias)?;
         write_section(&mut buf, SEC_FB, &self.fb)?;
-        // v3: state sections follow the parameter sections in id order.
+        // v3: state sections follow the parameter sections in id order
+        // (ids 4..7).
         if let Some(st) = &self.state {
             write_section_u32(&mut buf, SEC_NEUR, &st.neur)?;
             write_section(&mut buf, SEC_Y, &st.y)?;
             write_section(&mut buf, SEC_X1IN, &st.x1in)?;
             write_section(&mut buf, SEC_EPSA, &st.epsa)?;
         }
+        // v4 (P7 B3): the hidden-bias parameter section closes the file in
+        // strictly ascending id order (0..3 < 4..7 < 8). The writer ALWAYS
+        // writes it (even all-zeros) so a v4 file is strictly
+        // self-describing — the loader treats a missing section 8 in a v4
+        // file as corruption, mirroring the four parameter sections.
+        write_section(&mut buf, SEC_HBIAS, &self.hbias)?;
         // Atomic publish: write the .tmp sibling, then rename over `path`.
         let tmp = {
             let mut name = path.as_os_str().to_os_string();
@@ -465,6 +516,10 @@ impl Model {
     /// `state == None` (a cold boot); a v3 file carries the state sections
     /// 4..7 and the optional `"state"` header object, and the two must
     /// agree (all four sections present or all four absent).
+    /// v4 (P7 B3): the hidden-bias section 8 is required in v4 files
+    /// (missing = error) and defaults to zeros in v2/v3 files; a section id
+    /// 8 in a version < 4 file is rejected like v2 rejects ids 4..7
+    /// ("section id {id} is not valid in version {version}").
     pub fn load(path: &Path) -> Result<Model, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("load {}: {e}", path.display()))?;
         if bytes.len() < 16 {
@@ -517,9 +572,18 @@ impl Model {
             let id = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
             let count = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap());
             pos += 8;
-            if version < STATE_VERSION && id >= SEC_NEUR {
-                // v2 files have no state sections — their ids 4.. are a
-                // format error, not a silently ignored extension.
+            // Per-version section-id gate: a section id the file's version
+            // does not define is a format error, not a silently ignored
+            // extension. v2 rejects ids >= 4 (SEC_NEUR), v3 rejects id >= 8
+            // (SEC_HBIAS) — extended per the P7 B3 v4 bump.
+            let max_id = if version < STATE_VERSION {
+                SEC_NEUR - 1
+            } else if version < HBIAS_VERSION {
+                SEC_EPSA
+            } else {
+                SEC_HBIAS
+            };
+            if id > max_id {
                 return Err(format!(
                     "load: section id {id} is not valid in version {version}"
                 ));
@@ -613,6 +677,34 @@ impl Model {
             out[id] = data.iter().map(|w| f32::from_bits(*w)).collect();
         }
         let [weights, wout, bias, fb] = out;
+        // P7 B3 (v4): the learnable hidden bias. A v4 file MUST carry
+        // section 8 (strict, like the four parameter sections — its writer
+        // always writes it, even all-zeros); a v2/v3 file legitimately
+        // lacks it and the loader fills ZEROS (the pre-B3 identity; no
+        // error). Section 8 is a PARAMETER section: it deliberately does
+        // NOT join the SEC_NEUR..=SEC_EPSA all-four-state-sections rule
+        // (see the module-doc distinction) — a v3 file with a state and
+        // no section 8 is the normal legacy shape, not an inconsistency.
+        let hbias = match sections[SEC_HBIAS as usize].take() {
+            Some(data) => {
+                let want_ht = u64::from(topology.hidden_total());
+                if data.len() as u64 != want_ht {
+                    return Err(format!(
+                        "load: section {SEC_HBIAS} count {} != expected {want_ht}",
+                        data.len(),
+                    ));
+                }
+                data.iter().map(|w| f32::from_bits(*w)).collect()
+            }
+            None if version >= HBIAS_VERSION => {
+                return Err(format!(
+                    "load: missing section {SEC_HBIAS} (hbias is required in \
+                     version {version} files; zeros-shaped legacy models come \
+                     from versions < {HBIAS_VERSION})"
+                ));
+            }
+            None => vec![0.0f32; topology.hidden_total() as usize],
+        };
         // v3: rebuild the state blob (all four sections are present here —
         // the consistency check above guaranteed it).
         let state = match state_header {
@@ -680,6 +772,7 @@ impl Model {
             wout,
             bias,
             fb,
+            hbias,
             meta,
             state,
         })
@@ -2177,7 +2270,7 @@ mod tests {
         let bytes = std::fs::read(&p).unwrap();
         std::fs::remove_file(&p).unwrap();
         let offs = section_offsets(&bytes);
-        assert_eq!(offs.len(), 8, "four parameter + four state sections");
+        assert_eq!(offs.len(), 9, "four parameter + four state + hbias (v4)");
         // Splice section 5 (y) out of the file: the remaining sections 4, 6
         // and 7 are still there, so the loader must notice that the state
         // set is incomplete.
@@ -2326,5 +2419,253 @@ mod tests {
         // The float lanes are still readable as floats.
         assert_eq!(got.neur_lane(0, 0).to_bits(), 0.25f32.to_bits());
         assert_eq!(got.neur_lane(0, 1).to_bits(), 0.375f32.to_bits());
+    }
+
+    // ---------- v4 (P7 B3): learnable hidden bias section 8 ----------
+
+    #[test]
+    fn v4_hbias_roundtrip_bit_exact() {
+        // A nonzero hbias round-trips bit-exactly through section 8, both
+        // with and without state sections (section 8 is independent of the
+        // all-four-state rule).
+        for with_state in [false, true] {
+            let topo = small_topo();
+            let mut model = Model::new_random(topo.clone(), 31, Meta::default());
+            model.hbias = (0..topo.hidden_total() as usize)
+                .map(|i| (i as f32) * 0.125 - 0.5)
+                .collect();
+            if with_state {
+                model.state = Some(state_blob(&topo, 1));
+            }
+            let p = tmp_path("hbias_rt");
+            model.save(&p).unwrap();
+            let back = Model::load(&p).unwrap_or_else(|e| panic!("load: {e}"));
+            std::fs::remove_file(&p).unwrap();
+            assert_eq!(back.topology, model.topology);
+            assert!(back.state.is_some() == with_state);
+            assert_eq!(back.hbias.len(), model.hbias.len(), "hbias length");
+            for (a, b) in model.hbias.iter().zip(&back.hbias) {
+                assert_eq!(a.to_bits(), b.to_bits(), "hbias bit mismatch");
+            }
+        }
+    }
+
+    #[test]
+    fn v4_hbias_written_even_when_all_zeros_and_fresh_starts_zero() {
+        // A fresh model carries zeros and a saved v4 file ALWAYS contains
+        // section 8 (even all-zeros) — the loader rejects its absence.
+        let topo = small_topo();
+        let model = Model::new_random(topo.clone(), 32, Meta::default());
+        assert!(
+            model.hbias.iter().all(|&x| x == 0.0),
+            "a fresh model's hbias must start at all zeros"
+        );
+        let p = tmp_path("hbias_zero");
+        model.save(&p).unwrap();
+        let bytes = std::fs::read(&p).unwrap();
+        let offs = section_offsets(&bytes);
+        let ids: Vec<u32> = offs.iter().map(|(id, _, _)| *id).collect();
+        assert_eq!(
+            ids,
+            vec![SEC_WEIGHTS, SEC_WOUT, SEC_BIAS, SEC_FB, SEC_HBIAS],
+            "a state-less v4 file must carry exactly the parameter sections + 8"
+        );
+        let back = Model::load(&p).unwrap_or_else(|e| panic!("load: {e}"));
+        std::fs::remove_file(&p).unwrap();
+        assert!(back.hbias.iter().all(|&x| x == 0.0), "zeros must round-trip");
+        // Same with a state carried: ids 4..7 in between, 8 still last.
+        let mut model = Model::new_random(topo.clone(), 33, Meta::default());
+        model.state = Some(state_blob(&topo, 1));
+        let p2 = tmp_path("hbias_zero_state");
+        model.save(&p2).unwrap();
+        let bytes2 = std::fs::read(&p2).unwrap();
+        let ids2: Vec<u32> = section_offsets(&bytes2)
+            .iter()
+            .map(|(id, _, _)| *id)
+            .collect();
+        assert_eq!(
+            ids2,
+            vec![SEC_WEIGHTS, SEC_WOUT, SEC_BIAS, SEC_FB, SEC_NEUR, SEC_Y, SEC_X1IN, SEC_EPSA, SEC_HBIAS],
+            "ids must be strictly ascending with 8 last"
+        );
+        let back2 = Model::load(&p2).unwrap_or_else(|e| panic!("load: {e}"));
+        std::fs::remove_file(&p2).unwrap();
+        assert!(back2.hbias.iter().all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn v3_file_loads_with_zero_hbias() {
+        // Hand-build a v3 file (the pre-B3 shape: VERSION 3, sections 0..7
+        // by the v3 writer's order, no section 8): it must load with
+        // hbias = ALL ZEROS and no error. Built by saving a state-carrying
+        // model and REWRITING the version word to 3 (the byte layout of the
+        // parameter + state sections is identical across v3/v4 apart from
+        // the section 8 tail, which is spliced off).
+        let topo = small_topo();
+        let mut model = Model::new_random(topo.clone(), 34, Meta::default());
+        model.state = Some(state_blob(&topo, 1));
+        let p = tmp_path("v3_src");
+        model.save(&p).unwrap();
+        let bytes = std::fs::read(&p).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        // Splice off the trailing section 8 (its [id][count][payload]).
+        let offs = section_offsets(&bytes);
+        let (_, off8, cnt8) = *offs.last().expect("sections present");
+        assert_eq!(off8 + 8 + cnt8 as usize * 4, bytes.len(), "section 8 is last");
+        let v3_bytes = bytes[..off8].to_vec();
+        let mut v3 = v3_bytes.clone();
+        v3[8..12].copy_from_slice(&3u32.to_le_bytes());
+        let p3 = tmp_path("v3");
+        std::fs::write(&p3, &v3).unwrap();
+        let back = Model::load(&p3).unwrap_or_else(|e| panic!("a v3 file must load: {e}"));
+        let _ = std::fs::remove_file(&p3);
+        assert_eq!(back.hbias.len(), topo.hidden_total() as usize);
+        assert!(
+            back.hbias.iter().all(|&x| x == 0.0),
+            "a v3 file must load with an all-zero hbias"
+        );
+        // ... while its state and parameters still round-trip exactly.
+        assert!(back.state.is_some(), "the v3 state must survive");
+        assert_bits_eq(&model.weights, &back.weights);
+        assert_bits_eq(&model.hbias, &back.hbias);
+    }
+
+    #[test]
+    fn v4_file_missing_section8_is_rejected() {
+        // Strict v4: a v4 file without section 8 is corruption (the v4
+        // writer always writes it) — the splice of a v3-shaped body into a
+        // v4 version word must be rejected with the missing-section error.
+        let topo = small_topo();
+        let mut model = Model::new_random(topo.clone(), 35, Meta::default());
+        model.state = Some(state_blob(&topo, 1));
+        let p = tmp_path("v4_src");
+        model.save(&p).unwrap();
+        let bytes = std::fs::read(&p).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        let offs = section_offsets(&bytes);
+        let (_, off8, _) = *offs.last().expect("sections present");
+        let v4_no8 = bytes[..off8].to_vec();
+        // keep VERSION = 4 (the source file's own version word)
+        let p4 = tmp_path("v4_no8");
+        std::fs::write(&p4, &v4_no8).unwrap();
+        let r = Model::load(&p4);
+        let _ = std::fs::remove_file(&p4);
+        let msg = r.err().expect("a v4 file without section 8 must be rejected");
+        assert!(msg.contains("missing section 8"), "{msg}");
+        // (the variable keeps v4_no8 alive for the message above)
+        assert!(!v4_no8.is_empty());
+    }
+
+    #[test]
+    fn section8_rejected_in_older_versions() {
+        // A section id beyond the file's own version's id set is a format
+        // error, not a silently ignored extension: id 8 in a v2 file
+        // (allowed ids 0..3) and in a v3 file (allowed ids 0..7) are both
+        // rejected with the same canonical message shape v2 used for ids
+        // 4.., extended by the B3 bump.
+        let topo = small_topo();
+        let model = Model::new_random(topo.clone(), 36, Meta::default());
+        for version in [2u32, 3u32] {
+            let header = model.header_json();
+            let mut buf = Vec::new();
+            buf.extend_from_slice(MAGIC);
+            buf.extend_from_slice(&version.to_le_bytes());
+            buf.extend_from_slice(&(header.len() as u32).to_le_bytes());
+            buf.extend_from_slice(header.as_bytes());
+            write_section(&mut buf, SEC_WEIGHTS, &model.weights).unwrap();
+            write_section(&mut buf, SEC_WOUT, &model.wout).unwrap();
+            write_section(&mut buf, SEC_BIAS, &model.bias).unwrap();
+            write_section(&mut buf, SEC_FB, &model.fb).unwrap();
+            // The state sections are v3-only; v2 keeps its four sections.
+            if version == 3 {
+                write_section_u32(&mut buf, SEC_NEUR, &state_blob(&topo, 1).neur).unwrap();
+                write_section(&mut buf, SEC_Y, &state_blob(&topo, 1).y).unwrap();
+                write_section(&mut buf, SEC_X1IN, &state_blob(&topo, 1).x1in).unwrap();
+                write_section(&mut buf, SEC_EPSA, &state_blob(&topo, 1).epsa).unwrap();
+            }
+            write_section(&mut buf, SEC_HBIAS, &vec![0.0f32; topo.hidden_total() as usize]).unwrap();
+            let p = tmp_path("oldver_sec8");
+            std::fs::write(&p, &buf).unwrap();
+            let r = Model::load(&p);
+            let _ = std::fs::remove_file(&p);
+            let msg = r.err().unwrap_or_else(|| {
+                panic!("a section-8 payload in version {version} must be rejected")
+            });
+            assert!(
+                msg.contains(&format!("section id {SEC_HBIAS} is not valid in version {version}")),
+                "version {version}: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_section8_is_rejected() {
+        let topo = small_topo();
+        let mut model = Model::new_random(topo.clone(), 37, Meta::default());
+        model.hbias = vec![0.25f32; topo.hidden_total() as usize];
+        let p = tmp_path("dup8_src");
+        model.save(&p).unwrap();
+        let bytes = std::fs::read(&p).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        // Append a SECOND section 8 (same payload as the first).
+        let mut b = bytes.clone();
+        b.extend_from_slice(&SEC_HBIAS.to_le_bytes());
+        b.extend_from_slice(&(topo.hidden_total() as u32).to_le_bytes());
+        for i in 0..topo.hidden_total() as usize {
+            b.extend_from_slice(&model.hbias[i].to_le_bytes());
+        }
+        let p2 = tmp_path("dup8");
+        std::fs::write(&p2, &b).unwrap();
+        let r = Model::load(&p2);
+        let _ = std::fs::remove_file(&p2);
+        let msg = r.err().expect("a duplicate section 8 must be rejected");
+        assert!(
+            msg.contains(&format!("duplicate section id {SEC_HBIAS}")),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn non_finite_section8_rejected_by_save_and_load() {
+        // The writer refuses to emit a non-finite hbias (nothing written at
+        // the target), and a hand-crafted section 8 NaN is rejected by the
+        // loader like every other non-finite section payload.
+        let topo = small_topo();
+        let mut model = Model::new_random(topo.clone(), 38, Meta::default());
+        model.hbias[0] = f32::NAN;
+        let p = tmp_path("hbias_nan");
+        let r = model.save(&p);
+        assert!(r.is_err(), "expected save error for NaN hbias");
+        let msg = r.err().unwrap();
+        assert!(msg.contains("non-finite"), "{msg}");
+        assert!(msg.contains("hbias"), "{msg}");
+        assert!(!p.exists(), "the target must not be written");
+        // Loader side: take a valid saved v4 body, drop its (all-zero)
+        // trailing section 8 and append one whose FIRST payload word is NaN
+        // — the same non-finite rejection the other sections get, exercised
+        // for section 8 at the raw-bytes level.
+        let p2 = tmp_path("hbias_body_src");
+        let clean = Model::new_random(topo.clone(), 39, Meta::default());
+        clean.save(&p2).unwrap();
+        let bytes_full = std::fs::read(&p2).unwrap();
+        std::fs::remove_file(&p2).unwrap();
+        let offs_full = section_offsets(&bytes_full);
+        let (_, off8_full, _) = *offs_full.last().expect("sections present");
+        let mut b = bytes_full[..off8_full].to_vec();
+        b.extend_from_slice(&SEC_HBIAS.to_le_bytes());
+        b.extend_from_slice(&(topo.hidden_total() as u32).to_le_bytes());
+        b.extend_from_slice(&f32::NAN.to_le_bytes()); // first entry NaN
+        for _ in 1..topo.hidden_total() as usize {
+            b.extend_from_slice(&0.0f32.to_le_bytes());
+        }
+        let p3 = tmp_path("hbias_nan_load");
+        std::fs::write(&p3, &b).unwrap();
+        let r = Model::load(&p3);
+        let _ = std::fs::remove_file(&p3);
+        let msg = r.err().expect("a NaN in section 8 must be rejected");
+        assert!(
+            msg.contains(&format!("non-finite float in section {SEC_HBIAS}")),
+            "{msg}"
+        );
     }
 }

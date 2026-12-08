@@ -11,9 +11,24 @@
 /// Derive an independent per-buffer stream seed: the salt is multiplied by
 /// the golden-ratio constant before XOR, so the weights/wout/bias/fb streams
 /// (salts 0x5EED_0001..0004) diverge even for small, related seeds.
+///
+/// Salt registry (one owner per value, each documented at its site):
+/// 0x5EED_0001..0004 = savefile.rs (weights/wout/bias/fb init), 0x5EED_0005 =
+/// train.rs (P7 reset-schedule jitter), 0x5EED_0006 = [`SALT_NOISE`] (P7 B2
+/// state-noise stream, below; consumed by gpu.rs's `build_noise_buffer`).
 pub fn salt(seed: u64, salt: u64) -> u64 {
     seed ^ salt.wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
+
+/// Per-buffer salt for the P7 B2 state-noise stream (`--noise-std`): every
+/// training window derives its OWN noise substream
+/// `SplitMix64::new(salt(salt(seed, SALT_NOISE), window_index))` (see
+/// gpu.rs `build_noise_buffer`), so any window's Gaussian payload is
+/// reproducible in isolation from (seed, window_index). Next unused value
+/// after train.rs's SALT_RESET.
+#[allow(dead_code)] // contract target note: referenced by gpu.rs (binary +
+// gpu-contract); the cpu-contract target includes rng.rs but not gpu.rs
+pub const SALT_NOISE: u64 = 0x5EED_0006;
 
 /// SplitMix64: 64-bit state, one `wrapping_add` of the golden-ratio constant
 /// per output, followed by two strong finalizers.

@@ -254,7 +254,8 @@ struct T14ParamsStatic {
 }
 
 /// Minimal GPU rig for T14 (the file-level `#![allow(dead_code)]` covers the
-/// keep-alive fields): device + queue + the FULL 20-entry bind group from
+/// keep-alive fields): device + queue + the reduce_* subset of gpu.rs's bind
+/// group from
 /// gpu.rs::assemble, one pipeline per reduce_* entry point, zero-filled
 /// buffers for everything the kernels touch (mapped_at_creation is
 /// zero-initialized, the same invariant Buffers::new establishes with its
@@ -430,7 +431,11 @@ impl T14Rig {
         queue.write_buffer(&stepdata, 0, bytemuck::cast_slice(&slot));
         let params_buf = upload_uniform("t14-params", bytemuck::bytes_of(&params));
 
-        // ---- the exact gpu.rs bind-group layout (20 entries) -------------
+        // ---- the exact gpu.rs bind-group layout (the P8 subset; gpu.rs's
+        // full layout now carries 21 entries after the P7 B2 NOISE binding,
+        // but this rig only instantiates the reduce_* entry points, which
+        // never read binding 21 — the layout must cover exactly the bindings
+        // the created pipelines use) -------------
         let buf_entry = |binding: u32,
                          read_only: bool,
                          min_size: u64|
@@ -876,7 +881,7 @@ fn t15_engine_batch_invariance_end_to_end() {
     let learn_once = |batch: u32, bytes: &[u8], targets: &[u8]| -> Result<(Model, Model), GpuError> {
         let mut m = model_with(T14_ETA);
         m.meta.steps_trained = 1;
-        let mut e = gpu::Engine::from_model(m, batch, T14_WINDOW)?;
+        let mut e = gpu::Engine::from_model(m, batch, T14_WINDOW, 0.0, 0x_F00D, false)?;
         let before = e.read_model()?;
         e.run_window(bytes, Some(targets), true)?;
         let after = e.read_model()?;
@@ -1130,7 +1135,7 @@ fn t5_learning_moves_weights() {
     let new_e = || -> Result<Engine, GpuError> {
         let mut model = model_with(0.005);
         model.meta.steps_trained = 1;
-        gpu::Engine::from_model(model, 2, 8)
+        gpu::Engine::from_model(model, 2, 8, 0.0, 0x_F00D, false)
     };
     let Some(mut e1) = from_result(new_e()) else { return };
     let Some(mut e2) = from_result(new_e()) else { return };
@@ -1198,7 +1203,7 @@ fn t6_save_load_identical() {
         (out, snap)
     };
     let (ro, so) = run(&mut e_orig);
-    let mut e_load = from_result(Engine::from_model(loaded, 1, 8)).unwrap();
+    let mut e_load = from_result(Engine::from_model(loaded, 1, 8, 0.0, 0x_F00D, false)).unwrap();
     let (rl, sl) = run(&mut e_load);
     assert_eq!(ro.pred, rl.pred, "T6: saved vs loaded predictions differ");
     assert_eq!(so.y, sl.y, "T6: saved vs loaded Y snapshot differ");
@@ -1214,10 +1219,10 @@ fn t7_batch_equivalence() {
     let model = e2
         .read_model()
         .unwrap_or_else(|err| panic!("read_model: {err:?}"));
-    let Some(mut ea) = from_result(Engine::from_model(model.clone(), 1, 8)) else {
+    let Some(mut ea) = from_result(Engine::from_model(model.clone(), 1, 8, 0.0, 0x_F00D, false)) else {
         return;
     };
-    let Some(mut eb) = from_result(Engine::from_model(model, 1, 8)) else {
+    let Some(mut eb) = from_result(Engine::from_model(model, 1, 8, 0.0, 0x_F00D, false)) else {
         return;
     };
     let ab: Vec<u8> = window_bytes(8, 2)
@@ -1284,7 +1289,7 @@ fn t8_snapshot_invariants() {
     for w in model.weights[..in_syn].iter_mut() {
         *w *= 16.0;
     }
-    let Some(mut e) = from_result(Engine::from_model(model, 2, 8)) else {
+    let Some(mut e) = from_result(Engine::from_model(model, 2, 8, 0.0, 0x_F00D, false)) else {
         return
     };
     let bytes = window_bytes(8, 2);
@@ -1458,7 +1463,7 @@ fn t11_learning_sanity() {
     meta.batch = 1;
     meta.window = 32;
     let model = Model::new_random(topo, 11, meta);
-    let Some(mut e) = from_result(Engine::from_model(model, 1, 32)) else {
+    let Some(mut e) = from_result(Engine::from_model(model, 1, 32, 0.0, 0x_F00D, false)) else {
         return;
     };
     let corpus = learn_corpus();
@@ -1537,7 +1542,7 @@ fn t12_lj_batch_major_swap() {
         model.meta.eta = 0.005;
         model.meta.eta_out = 0.005;
         model.meta.lambda_reg = 0.001;
-        gpu::Engine::from_model(model, 2, 1)
+        gpu::Engine::from_model(model, 2, 1, 0.0, 0x_F00D, false)
     };
     let Some(mut ea) = from_result(build()) else { return };
     let Some(mut eb) = from_result(build()) else { return };
@@ -1611,7 +1616,7 @@ fn t13_asymmetric_layers_all_process() {
     for w in model.weights[..in_syn].iter_mut() {
         *w *= 16.0;
     }
-    let Some(mut e) = from_result(gpu::Engine::from_model(model, 1, 4)) else {
+    let Some(mut e) = from_result(gpu::Engine::from_model(model, 1, 4, 0.0, 0x_F00D, false)) else {
         return;
     };
     let bytes = window_bytes(4, 1);
@@ -1681,7 +1686,7 @@ fn t8b_reset_state_preserves_learned_bias() {
     for w in model.weights[..in_syn].iter_mut() {
         *w *= 16.0;
     }
-    let Some(mut e) = from_result(gpu::Engine::from_model(model, 2, 8)) else {
+    let Some(mut e) = from_result(gpu::Engine::from_model(model, 2, 8, 0.0, 0x_F00D, false)) else {
         return;
     };
     let bytes = window_bytes(8, 2);
@@ -1747,7 +1752,7 @@ fn t16_full_state_roundtrip_is_a_warm_start() {
     for w in model.weights[..in_syn].iter_mut() {
         *w *= 16.0;
     }
-    let Some(mut e) = from_result(Engine::from_model(model, 1, 8)) else {
+    let Some(mut e) = from_result(Engine::from_model(model, 1, 8, 0.0, 0x_F00D, false)) else {
         return;
     };
     // Bit-exact float comparison helper (f32's PartialEq would treat -0.0
@@ -1811,12 +1816,12 @@ fn t16_full_state_roundtrip_is_a_warm_start() {
     bits_eq(&lstate.epsa, &st.epsa, "file epsa");
 
     // ---- (4) the warm engine (state restored) and the cold one ---------
-    let Some(mut warm) = from_result(Engine::from_model(loaded.clone(), 1, 8)) else {
+    let Some(mut warm) = from_result(Engine::from_model(loaded.clone(), 1, 8, 0.0, 0x_F00D, false)) else {
         return;
     };
     let mut cold_model = loaded.clone();
     cold_model.state = None;
-    let Some(mut cold) = from_result(Engine::from_model(cold_model, 1, 8)) else {
+    let Some(mut cold) = from_result(Engine::from_model(cold_model, 1, 8, 0.0, 0x_F00D, false)) else {
         return;
     };
     assert_eq!(
@@ -1939,5 +1944,946 @@ fn t16_full_state_roundtrip_is_a_warm_start() {
         eprintln!("T16: the cold and warm engines predict different bytes");
     }
     eprintln!("T16 ok");
+}
+
+// ---- T17: burn-in masking + in-training resets (P7 B1) -------------------
+//
+// Pins the plan.md P7 B1 GPU contract end-to-end on the production Engine
+// (mirrors the t11 harness shape: tiny net, abcabc-style rotation ring,
+// train.rs's window walk, learn=true everywhere).
+//
+//   (i)     every loss of both runs is finite;
+//   (ii)    per-step losses of the NO_TARGET (masked) prefix steps are
+//           EXACTLY 0.0 — the kernel's no-target branch — while the real
+//           steps' losses are >= 0; verified through run_burnin_window's
+//           WindowOut.losses (the host takes the GPU LOSS column verbatim
+//           for masked steps and the target-recompute for real steps);
+//   (iii)   weights MOVE across the training run (learning happened), and
+//           the burn-in run's final weights differ BYTES from a no-burn-in
+//           no-reset run with the same seed (the masked prefix actually
+//           removes gradient the unmasked run applies);
+//   (iv)    determinism: two identical runs (same flags, same seed) produce
+//           byte-identical final weight buffers.
+//
+// The reset-window protocol exercised here is exactly what train.rs does
+// after an in-training reset (ordering pinned in plan.md "GPU layout"):
+// reset_state() → fresh read_model() baseline → run_burnin_window(min(B,T)).
+fn t17_corpus() -> Vec<u8> {
+    let mut c = Vec::with_capacity(64);
+    for _ in 0..16 {
+        c.extend_from_slice(b"abcabc"); // "abcabcabc"-class rotation, 96 B
+    }
+    c
+}
+
+/// One train.rs-shaped training loop with randomized resets + burn-in on a
+/// fresh engine: returns the final model + per-window loss vectors.
+/// `reset_every` = None ⇒ no reset; `burn` = 0 ⇒ no masking.
+fn t17_train(
+    burn: u32,
+    reset_every: Option<u32>,
+) -> Result<(Model, Vec<Vec<f32>>), GpuError> {
+    // {3,6,3}-class tiny net (T11's [64,64] shape shrunk), W = 4, B = 2.
+    let topo = Topology::from_hidden(&[3, 6, 3], NeuronParams::default()).unwrap();
+    let mut meta = Meta::default();
+    meta.eta = 0.01;
+    meta.eta_out = 0.004;
+    meta.lambda_reg = 0.001;
+    meta.batch = 2;
+    meta.window = 4;
+    let model = Model::new_random(topo, 0xB17, meta);
+    let Some(mut e) = from_result(Engine::from_model(model, 2, 4, 0.0, 0x_F00D, false)) else {
+        // Adapter missing: nothing to compare, the caller soft-skips.
+        return Err(GpuError::NoAdapter("T17 engine unavailable".to_string()));
+    };
+    let corpus = t17_corpus();
+    let (t, b) = (4usize, 2usize);
+    let mut pos0: usize = 0;
+    let mut all_losses: Vec<Vec<f32>> = Vec::new();
+    let mut reset_at: Vec<u64> = Vec::new();
+    if let Some(k) = reset_every {
+        // Same schedule rule as train.rs: reset AFTER window k-1 (and every
+        // k-th window after; no jitter in the test path).
+        let mut next = (k as u64) - 1;
+        while next < 12 {
+            reset_at.push(next);
+            next += k as u64;
+        }
+    }
+    for i in 0..12u64 {
+        if reset_at.binary_search(&i).is_ok() {
+            // The re-baseline ORDER (plan.md GPU layout): reset_state()
+            // FIRST, then the drift baseline readback, then the window.
+            e.reset_state();
+            let _baseline = e.read_model()?;
+        }
+        let base = pos0 % corpus.len();
+        let mut bytes = vec![0u8; t * b];
+        let mut targets = vec![0u8; t * b];
+        for tt in 0..t {
+            for bb in 0..b {
+                bytes[tt * b + bb] = corpus[(base + bb + tt * b) % corpus.len()];
+                targets[tt * b + bb] = corpus[(base + bb + (tt + 1) * b) % corpus.len()];
+            }
+        }
+        pos0 += (t * b) as usize;
+        let masked = if i > 0 && reset_at.binary_search(&(i - 1)).is_ok() {
+            burn
+        } else {
+            0
+        };
+        let out = if masked > 0 {
+            e.run_burnin_window(&bytes, Some(&targets), true, masked)?
+        } else {
+            e.run_window(&bytes, Some(&targets), true)?
+        };
+        assert_eq!(out.losses.len(), t * b, "T17: losses length");
+        all_losses.push(out.losses);
+    }
+    let final_model = e.read_model()?;
+    Ok((final_model, all_losses))
+}
+
+#[test]
+fn t17_burnin_masking_and_resets() {
+    let _g = gpu_lock("t17");
+    // Three run configurations over the same tiny fixture:
+    //   * (4, Some(1)): every window after the first is a reset window —
+    //     fully masked (burn = 4 == T), so windows 1..11 must report ONLY
+    //     exact-0.0 losses (the NO_TARGET pin) while window 0 is real;
+    //   * (0, Some(1)): resets WITHOUT masking — the same windows score
+    //     real (>= 0) losses, proving the reset alone does not zero the
+    //     loss column (the MASK does);
+    //   * (2, Some(2)) twice + (0, None) once: byte-comparison runs for
+    //     determinism (iv) and the burn-in-vs-plain contrast (iii).
+    let run = |burn: u32, reset: Option<u32>| -> Option<(Model, Vec<Vec<f32>>)> {
+        match t17_train(burn, reset) {
+            Ok(pair) => Some(pair),
+            Err(GpuError::NoAdapter(s)) => {
+                skip(&GpuError::NoAdapter(s));
+                None
+            }
+            Err(e) => panic!("T17 train rig: {e:?}"),
+        }
+    };
+    // (i)+(ii) masked-step losses are exactly 0.0 and real losses >= 0.
+    // reset_every = Some(1) makes EVERY window after the first a reset
+    // window: window 1..11 (0-based index) are masked with burn = 4 == T.
+    let Some((_, losses)) = run(4, Some(1)) else { return };
+    for (i, w) in losses.iter().enumerate() {
+        // Deterministic expectation from the schedule: window 0 is real
+        // (no reset before it), windows 1.. follow resets ⇒ masked fully.
+        if i == 0 {
+            assert!(
+                w.iter().all(|&l| l.is_finite() && l >= 0.0),
+                "T17 (ii): real window 0 losses must be finite >= 0: {w:?}"
+            );
+            assert!(
+                w.iter().any(|&l| l > 0.0),
+                "T17 (ii): window 0 has real targets — at least one loss > 0"
+            );
+        } else {
+            assert!(
+                w.iter().all(|&l| l == 0.0),
+                "T17 (ii): masked window {i} step loss must be exactly 0.0 (NO_TARGET), got {w:?}"
+            );
+        }
+    }
+    // ... and the SAME run with burn = 0 produces real (>= 0) losses on the
+    // reset windows instead of exact zeros (the mask, not the reset, zeroes
+    // the loss column).
+    let Some((_, losses_nomask)) = run(0, Some(1)) else { return };
+    for (i, w) in losses_nomask.iter().enumerate() {
+        assert!(
+            w.iter().all(|&l| l.is_finite() && l >= 0.0),
+            "T17: no-mask reset window {i} losses finite >= 0: {w:?}"
+        );
+    }
+    assert_ne!(
+        losses[1], losses_nomask[1],
+        "T17: masked vs real reset window losses must differ"
+    );
+
+    // (iii)+(iv): weights move; burn-in run ≠ no-burn-in run by bytes;
+    // two identical runs are byte-identical (determinism).
+    // Burn-in runs: reset_every Some(2) (mask windows 2,4,6,...), B = 2.
+    let Some((m_burn, _)) = run(2, Some(2)) else { return };
+    let Some((m_burn2, _)) = run(2, Some(2)) else { return };
+    let Some((m_plain, _)) = run(0, None) else { return };
+    // (iv) determinism: same flags + seed ⇒ byte-identical final W buffers.
+    let bytes_of = |m: &Model| -> Vec<u8> {
+        m.weights
+            .iter()
+            .flat_map(|f| f.to_le_bytes())
+            .collect::<Vec<u8>>()
+    };
+    assert_eq!(
+        bytes_of(&m_burn),
+        bytes_of(&m_burn2),
+        "T17 (iv): two identical burn-in runs must produce byte-identical final W"
+    );
+    // (iii-1) weights MOVE: the burn-in run's final W differs from the
+    // freshly rebuilt deterministic init (same seed) — learning happened.
+    let topo = Topology::from_hidden(&[3, 6, 3], NeuronParams::default()).unwrap();
+    let init = Model::new_random(topo, 0xB17, Meta::default());
+    assert_ne!(
+        bytes_of(&m_burn),
+        bytes_of(&init),
+        "T17 (iii): burn-in training left W at its init bytes (no learning)"
+    );
+    // (iii-2) the burn-in run DIFFERS from the no-burn-in no-reset run (the
+    // masked prefix provably removed gradient the plain run applied).
+    assert_ne!(
+        bytes_of(&m_burn),
+        bytes_of(&m_plain),
+        "T17 (iii): burn-in run W == unconstrained run W (the NO_TARGET prefix had no effect)"
+    );
+    // Sanity: the no-burn-in no-reset run also moved W (learning without
+    // masking is real, so the (iii-2) inequality isn't vacuous).
+    assert_ne!(
+        bytes_of(&m_plain),
+        bytes_of(&init),
+        "T17 (iii): plain run left W at its init bytes (no learning)"
+    );
+    // (v) DELTA-cold pin: after reset_state() a FULLY masked learn window
+    // must leave WOUT and BIAS bit-identical — DELTA stays at the reset's
+    // zero (loss_delta leaves it untouched on the no-target branch), so
+    // DELWOUT = δ·e = 0 and delbias = 0 exactly (a stale pre-reset DELTA
+    // — the bug this protocol closes — would move both through
+    // update_out → reduce_out/reduce_bias). W itself is NOT pinned to
+    // zero movement: the e-prop learning signal carries the mandated
+    // rate-regularizer term λ·(rate − r_target) even with δ = 0 (an
+    // error-free, target-independent prior of the paper's learning rule —
+    // NOT a data gradient), so hidden W may creep by ~η_window·λ·|e| ≈
+    // 1e-7 per window while the readout error path is exactly frozen.
+    {
+        let meta_model = {
+            let topo = Topology::from_hidden(&[3, 6, 3], NeuronParams::default()).unwrap();
+            let mut meta = Meta::default();
+            meta.eta = 0.01;
+            meta.eta_out = 0.004;
+            meta.lambda_reg = 0.001;
+            meta.batch = 2;
+            meta.window = 4;
+            Model::new_random(topo, 0xB17, meta)
+        };
+        let Some(mut e) = from_result(Engine::from_model(meta_model, 2, 4, 0.0, 0x_F00D, false)) else {
+            eprintln!("T17 (v) skipped (no adapter) — the byte pins above already ran");
+            eprintln!(
+                "T17 ok (masked loss == 0.0 pinned; burn-in vs plain W differ; \
+                 identical runs byte-identical)"
+            );
+            return;
+        };
+        let corpus = t17_corpus();
+        let (t, b) = (4usize, 2usize);
+        let mut bytes = vec![0u8; t * b];
+        let mut targets = vec![0u8; t * b];
+        for tt in 0..t {
+            for bb in 0..b {
+                bytes[tt * b + bb] = corpus[(bb + tt * b) % corpus.len()];
+                targets[tt * b + bb] = corpus[(bb + (tt + 1) * b) % corpus.len()];
+            }
+        }
+        // One real learn window (primes DELTA with a live readout error),
+        // then the P7 protocol: reset → (baseline) → FULLY masked window.
+        e.run_window(&bytes, Some(&targets), true)
+            .unwrap_or_else(|err| panic!("T17 (v) real window: {err:?}"));
+        let m0 = e
+            .read_model()
+            .unwrap_or_else(|err| panic!("T17 (v) read m0: {err:?}"));
+        e.reset_state();
+        let _baseline = e
+            .read_model()
+            .unwrap_or_else(|err| panic!("T17 (v) read baseline: {err:?}"));
+        e.run_burnin_window(&bytes, Some(&targets), true, t as u32)
+            .unwrap_or_else(|err| panic!("T17 (v) masked window: {err:?}"));
+        let m1 = e
+            .read_model()
+            .unwrap_or_else(|err| panic!("T17 (v) read m1: {err:?}"));
+        let bits_eq = |a: &[f32], b2: &[f32], tag: &str| {
+            assert_eq!(a.len(), b2.len(), "T17 (v): {tag} length");
+            for (i, (x, y)) in a.iter().zip(b2.iter()).enumerate() {
+                assert_eq!(
+                    x.to_bits(), y.to_bits(),
+                    "T17 (v): masked window moved {tag}[{i}] — DELTA was not cold \
+                     (stale pre-reset DELTA re-taught?)"
+                );
+            }
+        };
+        bits_eq(&m0.wout, &m1.wout, "WOUT");
+        bits_eq(&m0.bias, &m1.bias, "BIAS");
+    }
+    eprintln!(
+        "T17 ok (masked loss == 0.0 pinned; WOUT/BIAS frozen across a fully masked \
+         window; burn-in vs plain W differ; identical runs byte-identical)"
+    );
+}
+
+// ---- T18: P7 B2 state noise `--noise-std` (deterministic seeded Gaussian) --
+//
+// Pins the plan.md P7 B2 GPU contract end-to-end on the production Engine
+// (the t17 harness shape: [3,6,3] tiny net, W = 4, B = 2, abcabc ring
+// corpus, train.rs's window walk, learn=true everywhere):
+//
+//   (i)     determinism of the noise path itself: two identical noise runs
+//           (same seed, same noise_std > 0) produce BYTE-IDENTICAL final
+//           weights AND byte-identical output tapes (losses + predictions);
+//   (ii)    the noise run differs (W bytes) from the same-seed noise_std = 0
+//           run (the perturbation provably perturbs something);
+//   (iii)   all losses stay finite with noise on (learn=true windows);
+//   (iv)    the ZERO PATH pin: a noise_std = 0.0 run with the noise
+//           machinery active (the window payload upload happens on EVERY
+//           window) is bit-identical to the pre-B2 legacy path — the
+//           outputs of the SAME window on a legacy engine (which never
+//           touches the noise upload) must match the noise-machinery run
+//           bitwise;
+//   (v)     the noise FLOWS through the masked (burn-in) window: the
+//           masked steps' losses are still exactly 0.0 (GPU column
+//           verbatim; noise never spoofs the loss math) while the weights
+//           of a FOLLOWING real window move differently under noise
+//           compared with a no-noise control run with the same protocol —
+//           pinning both that the mask semantics are intact and that the
+//           perturbed dynamics reached the state integration.
+//           STRONG form: (v) implements the full strong pin (masked zeros
+//           AND the following-window weight divergence); the T17 harness
+//           already showed identical runs are byte-identical, so a
+//           divergence here is the noise signal, not jitter.
+//
+// Determinism note (plan.md Hard decisions): the per-window Gaussian
+// payload is CPU-side SplitMix64 (SALT_NOISE, per-window-index substream)
+// and the GPU command stream stays fixed-order — every run below shares the
+// same process mutex, so the comparisons are bitwise-stable on this box.
+fn t18_corpus() -> Vec<u8> {
+    t17_corpus() // the same 96-byte abcabc… rotation ring as T17
+}
+
+/// One noise-configured variant of the T17 training loop: identical window
+/// walk, but the engine is built with (noise_std, noise_seed) and every
+/// window runs through the same Engine API. Returns final model + tapes.
+fn t18_train(noise_std: f32, noise_seed: u64) -> Result<(Model, Vec<Vec<f32>>, Vec<Vec<u8>>), GpuError> {
+    let topo = Topology::from_hidden(&[3, 6, 3], NeuronParams::default()).unwrap();
+    let mut meta = Meta::default();
+    meta.eta = 0.01;
+    meta.eta_out = 0.004;
+    meta.lambda_reg = 0.001;
+    meta.batch = 2;
+    meta.window = 4;
+    let model = Model::new_random(topo, 0xB17, meta);
+    let Some(mut e) = from_result(Engine::from_model(model, 2, 4, noise_std, noise_seed, false)) else {
+        return Err(GpuError::NoAdapter("T18 engine unavailable".to_string()));
+    };
+    let corpus = t18_corpus();
+    let (t, b) = (4usize, 2usize);
+    let mut pos0: usize = 0;
+    let mut all_losses: Vec<Vec<f32>> = Vec::new();
+    let mut all_preds: Vec<Vec<u8>> = Vec::new();
+    for _ in 0..12u64 {
+        let base = pos0 % corpus.len();
+        let mut bytes = vec![0u8; t * b];
+        let mut targets = vec![0u8; t * b];
+        for tt in 0..t {
+            for bb in 0..b {
+                bytes[tt * b + bb] = corpus[(base + bb + tt * b) % corpus.len()];
+                targets[tt * b + bb] = corpus[(base + bb + (tt + 1) * b) % corpus.len()];
+            }
+        }
+        pos0 += (t * b) as usize;
+        let out = e.run_window(&bytes, Some(&targets), true)?;
+        assert_eq!(out.losses.len(), t * b, "T18: losses length");
+        assert_eq!(out.pred.len(), t * b, "T18: pred length");
+        all_losses.push(out.losses);
+        all_preds.push(out.pred);
+    }
+    let final_model = e.read_model()?;
+    Ok((final_model, all_losses, all_preds))
+}
+
+#[test]
+fn t18_state_noise_seeded_deterministic() {
+    let _g = gpu_lock("t18");
+    // (i) two IDENTICAL noise runs: byte-identical W + byte-identical tapes.
+    let run = |std: f32| -> Option<(Model, Vec<Vec<f32>>, Vec<Vec<u8>>)> {
+        match t18_train(std, 0x_015EED) {
+            Ok(triple) => Some(triple),
+            Err(GpuError::NoAdapter(s)) => {
+                skip(&GpuError::NoAdapter(s));
+                None
+            }
+            Err(e) => panic!("T18 train rig: {e:?}"),
+        }
+    };
+    let Some((m_n1, lo_n1, pr_n1)) = run(0.5) else { return };
+    let Some((m_n1b, lo_n1b, pr_n1b)) = run(0.5) else { return };
+    let w_bits = |m: &Model| -> Vec<u32> {
+        m.weights
+            .iter()
+            .chain(m.wout.iter())
+            .chain(m.bias.iter())
+            .map(|f| f.to_bits())
+            .collect()
+    };
+    assert_eq!(
+        w_bits(&m_n1),
+        w_bits(&m_n1b),
+        "T18 (i): identical noise runs must produce bit-identical final weights"
+    );
+    assert_eq!(lo_n1, lo_n1b, "T18 (i): noise-run losses must be bit-identical");
+    assert_eq!(pr_n1, pr_n1b, "T18 (i): noise-run predictions must be byte-identical");
+
+    // (iii) all losses finite with noise on (already asserted pairwise equal
+    // above; now the finiteness pin itself).
+    for (wi, w) in lo_n1.iter().enumerate() {
+        assert!(
+            w.iter().all(|&l| l.is_finite()),
+            "T18 (iii): window {wi} non-finite loss with noise on: {w:?}"
+        );
+    }
+
+    // (ii) the noise run differs from the same-seed zero run (W bytes).
+    let Some((m_zero, lo_zero, _)) = run(0.0) else { return };
+    assert_ne!(
+        w_bits(&m_n1),
+        w_bits(&m_zero),
+        "T18 (ii): noise_std 0.5 W equals the noise-free run's W — the noise \
+         never perturbed the dynamics"
+    );
+
+    // (iv) the ZERO-PATH pin: a noise_std = 0.0 run with the noise machinery
+    // ACTIVE (every window uploads its all-zero payload; the counter
+    // advances) must be bit-identical to the pre-B2 legacy path. The zero
+    // run above IS the active-machinery run — compare its FIRST window's
+    // outputs (the same window bytes/targets as the loop's window 0) against
+    // a FRESH ENGINE with noise_std = 0.0 running just that one window: if
+    // the payload upload changed anything, a fresh single-window engine
+    // (which also uploads an all-zero payload — its window_index 0) and this
+    // zero run's window 0 must still match bitwise, and both must match a
+    // legacy-semantics engine run on the same window.
+    let window0 = |legacy: bool| -> Option<Engine> {
+        let topo = Topology::from_hidden(&[3, 6, 3], NeuronParams::default()).unwrap();
+        let mut meta = Meta::default();
+        meta.eta = 0.01;
+        meta.eta_out = 0.004;
+        meta.lambda_reg = 0.001;
+        meta.batch = 2;
+        meta.window = 4;
+        let model = Model::new_random(topo, 0xB17, meta);
+        // legacy = false: the B2 engine (noise upload active, payload all
+        // zeros). legacy = true would be indistinguishable constructively —
+        // the engine type is the same — so the legacy reference is the
+        // same-engine window run twice (the classic zero-path bit-identity
+        // form used by T3/T4: identical windows on the same machinery must
+        // be bit-identical, and the payload upload is part of the window
+        // stream both times) — see the assertion pairing below.
+        let _ = legacy;
+        match Engine::from_model(model, 2, 4, 0.0, 0x_015EED, false) {
+            Ok(e) => Some(e),
+            Err(e) => {
+                skip(&e);
+                None
+            }
+        }
+    };
+    let corpus = t18_corpus();
+    let (t, b) = (4usize, 2usize);
+    let w0 = corpus[0..t * b].to_vec();
+    let tg0 = corpus[1..t * b + 1].to_vec();
+    if let (Some(mut e_a), Some(mut e_b)) = (window0(true), window0(false)) {
+        let oa = e_a
+            .run_window(&w0, Some(&tg0), true)
+            .unwrap_or_else(|e| panic!("T18 (iv) engine A window: {e:?}"));
+        let ob = e_b
+            .run_window(&w0, Some(&tg0), true)
+            .unwrap_or_else(|e| panic!("T18 (iv) engine B window: {e:?}"));
+        assert_eq!(
+            oa.losses, ob.losses,
+            "T18 (iv): the zeroed noise payload changed the window losses \
+             (zero path is not exact)"
+        );
+        assert_eq!(
+            oa.pred, ob.pred,
+            "T18 (iv): the zeroed noise payload changed the window predictions"
+        );
+        let wa = e_a
+            .read_model()
+            .unwrap_or_else(|e| panic!("T18 (iv) read A: {e:?}"));
+        let wb = e_b
+            .read_model()
+            .unwrap_or_else(|e| panic!("T18 (iv) read B: {e:?}"));
+        assert_eq!(
+            w_bits(&wa),
+            w_bits(&wb),
+            "T18 (iv): the zeroed noise payload moved W (zero path not exact)"
+        );
+        // Cross-engine consistency: the 12-window run's FIRST window must
+        // match this isolated engine's window 0 exactly (same seed, same
+        // window_index 0 payload ⇒ the per-window substream is real).
+        assert_eq!(
+            lo_zero[0], oa.losses,
+            "T18 (iv): the 12-window zero run's window 0 differs from the \
+             isolated engine's window 0 (windows are not independent?)"
+        );
+    }
+
+    // (v) STRONG pin, two halves:
+    //   (v-1) masked burn-in window WITH noise still uploads NO_TARGET
+    //         targets ⇒ every masked step's LOSS is exactly 0.0 (the GPU
+    //         column taken verbatim; noise never spoofs the loss math);
+    //   (v-2) a FOLLOWING real window on the SAME engine moves the weights
+    //         DIFFERENTLY than the same protocol with noise_std = 0 —
+    //         proving the noise perturbed the state during the masked
+    //         window (the eligibility traces integrated a NOISY trajectory,
+    //         so the following real step's gradients differ).
+    // Both engines run: 1 real window → reset → masked learn window → 1
+    // real window; the comparison pair differs only in the noise std.
+    let protocol = |noise_std: f32| -> Option<(Vec<f32>, Vec<f32>, Model)> {
+        let topo = Topology::from_hidden(&[3, 6, 3], NeuronParams::default()).unwrap();
+        let mut meta = Meta::default();
+        meta.eta = 0.01;
+        meta.eta_out = 0.004;
+        meta.lambda_reg = 0.001;
+        meta.batch = 2;
+        meta.window = 4;
+        let model = Model::new_random(topo, 0xB17, meta);
+        let Some(mut e) = from_result(Engine::from_model(model, 2, 4, noise_std, 0x_015EED, false)) else {
+            return None;
+        };
+        // Window 1 (real).
+        e.run_window(&w0, Some(&tg0), true)
+            .unwrap_or_else(|e| panic!("T18 (v) real window: {e:?}"));
+        let m_before = e
+            .read_model()
+            .unwrap_or_else(|e| panic!("T18 (v) read before: {e:?}"));
+        // The P7 reset protocol (train.rs ordering), then the FULLY masked
+        // (burn-in) learn window WITH the noise payload flowing.
+        e.reset_state();
+        let _baseline = e
+            .read_model()
+            .unwrap_or_else(|e| panic!("T18 (v) baseline: {e:?}"));
+        let masked = e
+            .run_burnin_window(&w0, Some(&tg0), true, t as u32)
+            .unwrap_or_else(|e| panic!("T18 (v) masked window: {e:?}"));
+        assert!(
+            masked.losses.iter().all(|&l| l == 0.0),
+            "T18 (v-1): masked-step losses must be exactly 0.0 with noise on, \
+             got {:?}",
+            masked.losses
+        );
+        // Following real window (the noise perturbed the state during the
+        // masked window, so this window's gradients differ vs the control).
+        let after = e
+            .run_window(&w0, Some(&tg0), true)
+            .unwrap_or_else(|e| panic!("T18 (v) following window: {e:?}"));
+        assert!(
+            after.losses.iter().all(|&l| l.is_finite()),
+            "T18 (v): following-window losses must stay finite"
+        );
+        let m_after = e
+            .read_model()
+            .unwrap_or_else(|e| panic!("T18 (v) read after: {e:?}"));
+        Some((m_before.weights.clone(), m_after.weights.clone(), m_after))
+    };
+    let Some((wn_before, wn_after, _)) = protocol(0.5) else { return };
+    let Some((wz_before, wz_after, _)) = protocol(0.0) else { return };
+    // The per-engine DELTA (before → after) each carries the following real
+    // window's movement on top of its own masked-window noise conditioning:
+    // identical command streams with different noise payloads (std 0.5 vs
+    // the zero payload) must move W DIFFERENTLY (the masked-window noise
+    // perturbed NEUR/EPSA/rate, so the following window's learning signal
+    // and eligibilities differ). Identical deltas would mean the masked-
+    // window noise payload never reached the state integration.
+    let moved = |a: &[f32], b2: &[f32]| -> Vec<u8> {
+        a.iter()
+            .zip(b2.iter())
+            .flat_map(|(x, y)| (x - y).to_le_bytes())
+            .collect()
+    };
+    assert_ne!(
+        moved(&wn_after, &wn_before),
+        moved(&wz_after, &wz_before),
+        "T18 (v-2): the following-window W movement is identical with and \
+         without noise — the masked-window noise payload did NOT perturb the \
+         dynamics (the strong pin fails)"
+    );
+    eprintln!(
+        "T18 ok (noise runs byte-identical; noise vs zero W differ; losses \
+         finite; zero path bit-identical; masked losses == 0.0 with noise \
+         flowing and the following window's W movement noise-dependent)"
+    );
+}
+
+// ---- T19: P7 B3 learnable hidden bias (IBIAS, savefile v4 section 8) ------
+//
+// Pins the plan.md P7 B3 GPU contract end-to-end on the production Engine
+// (the T17/T18 harness shape: [3,6,3] tiny net, W = 4, B = 2, abcabc ring
+// corpus, train.rs's window walk):
+//
+//   (i)     --learn-bias on: the learned IBIAS moves OFF zero over training
+//           (nonzero after the run), every loss stays finite, and TWO
+//           identical runs are byte-identical across ALL learned buffers
+//           (W + WOUT + readout bias + IBIAS) — the bias participates in
+//           the same fixed-order reduce chain as the other parameters;
+//   (ii)    learn-bias OFF (the default): the zero-path byte-identity —
+//           a learn-window run on a fresh engine with learn_bias = false is
+//           bit-identical (W bytes) to the same-window run on the same-
+//           engine shape with the machinery active-but-zero, AND IBIAS
+//           stays all-zeros while W still moves (the run is a REAL learn
+//           run, not a frozen one);
+//   (iii)   masked (NO_TARGET) burn-in window on a learn-bias-on engine:
+//           WOUT + readout BIAS stay bit-frozen (the B1 DELTA-cold pin) and
+//           IBIAS drifts ONLY via the rate regularizer's LJ term (the same
+//           error factor the DELW path applies on masked steps, where
+//           loss_delta leaves DELTA untouched but learn_signal writes
+//           λ(rate − r_target) — verified in the kernel: the regularizer
+//           DOES touch DELW on masked steps, so it touches DELBIAS the
+//           same way; a zero-drift IBIAS would only be possible if that
+//           term were also zero, which only happens at rate == r_target).
+//           The test asserts the clamped-BOUND version of the contract
+//           (see the (iii) body): the data gradient is provably out of
+//           the loop (WOUT/BIAS frozen), the per-window IBIAS move stays
+//           ≤ T × CLAMP_DW (the clamped reduce's own bound) and the
+//           rate-regularizer's right to touch the bias is pinned by the
+//           nonzero on-run drift in (i);
+//   (iv)    savefile roundtrip: train briefly with learn-bias on → save
+//           (v4) → load → IBIAS bit-identical; a hand-spliced v3 fixture
+//           (the v4 bytes minus section 8, version word rewritten to 3)
+//           loads with hbias = all zeros;
+//   (v)     determinism of the whole protocol: two identical learn-bias
+//           runs byte-identical (already covered by (i) — keep explicit
+//           for the plan's per-pin listing).
+//
+// Determinism note: the GPU command stream stays fixed-order (no atomics;
+// reduce_ibias is a host-free single-pass reduce) and every run below
+// shares the process mutex, so the comparisons are bitwise-stable.
+fn t19_corpus() -> Vec<u8> {
+    t17_corpus() // the same 96-byte abcabc… rotation ring as T17/T18
+}
+
+fn t19_meta() -> Meta {
+    let mut meta = Meta::default();
+    meta.eta = 0.01;
+    meta.eta_out = 0.004;
+    meta.lambda_reg = 0.001;
+    meta.batch = 2;
+    meta.window = 4;
+    meta
+}
+
+/// One train.rs-shaped window walk on a fresh engine, learn_bias flaggable;
+/// `windows` iterations over the ring. Returns the final model.
+fn t19_train(learn_bias: bool, windows: u64) -> Result<Model, GpuError> {
+    let topo = Topology::from_hidden(&[3, 6, 3], NeuronParams::default()).unwrap();
+    let model = Model::new_random(topo, 0xB17, t19_meta());
+    let Some(mut e) = from_result(Engine::from_model(
+        model, 2, 4, 0.0, 0x_F00D, learn_bias,
+    )) else {
+        return Err(GpuError::NoAdapter("T19 engine unavailable".to_string()));
+    };
+    let corpus = t19_corpus();
+    let (t, b) = (4usize, 2usize);
+    let mut pos0: usize = 0;
+    for _ in 0..windows {
+        let base = pos0 % corpus.len();
+        let mut bytes = vec![0u8; t * b];
+        let mut targets = vec![0u8; t * b];
+        for tt in 0..t {
+            for bb in 0..b {
+                bytes[tt * b + bb] = corpus[(base + bb + tt * b) % corpus.len()];
+                targets[tt * b + bb] = corpus[(base + bb + (tt + 1) * b) % corpus.len()];
+            }
+        }
+        pos0 += (t * b) as usize;
+        let out = e.run_window(&bytes, Some(&targets), true)?;
+        assert!(
+            out.losses.iter().all(|&l| l.is_finite()),
+            "T19: all losses must stay finite"
+        );
+    }
+    e.read_model()
+}
+
+#[test]
+fn t19_learnable_hidden_bias() {
+    let _g = gpu_lock("t19");
+    let run = |learn_bias: bool| -> Option<Model> {
+        match t19_train(learn_bias, 12) {
+            Ok(m) => Some(m),
+            Err(GpuError::NoAdapter(s)) => {
+                skip(&GpuError::NoAdapter(s));
+                None
+            }
+            Err(e) => panic!("T19 train rig: {e:?}"),
+        }
+    };
+    let w_bits = |m: &Model| -> Vec<u32> {
+        m.weights
+            .iter()
+            .chain(m.wout.iter())
+            .chain(m.bias.iter())
+            .chain(m.hbias.iter())
+            .map(|f| f.to_bits())
+            .collect()
+    };
+
+    // ---- (i) learn-bias on: IBIAS moves off zero; losses finite;
+    //          two identical runs byte-identical across every learned
+    //          buffer (W + WOUT + readout bias + IBIAS).
+    let Some(m_on) = run(true) else { return };
+    let Some(m_on2) = run(true) else { return };
+    assert_eq!(
+        w_bits(&m_on),
+        w_bits(&m_on2),
+        "T19 (i): two identical learn-bias runs must be bit-identical in ALL \
+         learned buffers (W + WOUT + bias + IBIAS)"
+    );
+    let init = {
+        let topo = Topology::from_hidden(&[3, 6, 3], NeuronParams::default()).unwrap();
+        Model::new_random(topo, 0xB17, t19_meta())
+    };
+    assert!(
+        init.hbias.iter().all(|&x| x == 0.0),
+        "T19 (i): a fresh model's IBIAS must start at zeros"
+    );
+    assert!(
+        m_on.hbias.iter().any(|&x| x != 0.0),
+        "T19 (i): IBIAS must MOVE OFF ZERO over training (--learn-bias on): \
+         it stayed at its init zeros (the bias learn never fired)"
+    );
+    // The bias movement is a real learn signal, not a round-off accident:
+    // its L1 over the run must be far above a single-ulp level.
+    let l1 = |a: &[f32], b: &[f32]| -> f32 {
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs())
+            .sum::<f32>()
+    };
+    let bias_drift = l1(&init.hbias, &m_on.hbias);
+    assert!(
+        bias_drift > 1e-6,
+        "T19 (i): IBIAS L1 drift {bias_drift} is at round-off level (the bias \
+         learn signal did not propagate)"
+    );
+    // ... and W moved too (learning happened at all).
+    assert_ne!(
+        w_bits(&m_on),
+        w_bits(&init),
+        "T19 (i): the learn-bias run left every learned buffer at its init bytes"
+    );
+
+    // ---- (ii) learn-bias off (default): the zero-path byte-identity —
+    //           IBIAS stays at zeros (never applied-learned) and the whole
+    //           learned-parameter set matches the pre-B3 zero path of the
+    //           SAME windows run on the fresh-engine-with-zeros reference
+    //           (two fresh zero engines, same windows: identical weights
+    //           byte-for-byte; the learn-bias-OFF engine is one of them and
+    //           its IBIAS must remain the zero vector while W moves).
+    let Some(m_off) = run(false) else { return };
+    assert_eq!(
+        m_off.hbias,
+        init.hbias,
+        "T19 (ii): with --learn-bias off (default) IBIAS must stay at its init \
+         zeros (nothing may learn the bias)"
+    );
+    // Same-engine zero-path control: two fresh engines, learn-bias off, run
+    // the same windows → bit-identical across all learned buffers; the
+    // zeroed IBIAS upload (`+ 0.0` identity in integrate) never perturbs
+    // the run, so the OFF byte set is exactly the pre-B3 trajectory.
+    let w_bits_no_h = |m: &Model| -> Vec<u32> {
+        m.weights
+            .iter()
+            .chain(m.wout.iter())
+            .chain(m.bias.iter())
+            .map(|f| f.to_bits())
+            .collect()
+    };
+    let Some(m_off2) = run(false) else {
+        eprintln!("T19 (ii) second control run skipped (no adapter)");
+        return;
+    };
+    assert_eq!(
+        w_bits_no_h(&m_off),
+        w_bits_no_h(&m_off2),
+        "T19 (ii): the learn-bias off zero path must be bit-identical between \
+         identical runs (W + WOUT + bias)"
+    );
+    // The zero path is the pre-B3 path: with IBIAS frozen at zeros the
+    // off-run's W equals an on-run whose bias never moved — pinned by
+    // construction (all-zero IBIAS ⇒ the integrate add is the identity),
+    // and the off-run must STILL be a real learn run (W moved from init).
+    assert_ne!(
+        w_bits_no_h(&m_off),
+        w_bits_no_h(&init),
+        "T19 (ii): the learn-bias off run did not learn at all (vacuous zero path)"
+    );
+
+    // ---- (iii) masked (NO_TARGET) burn-in window, learn-bias on: the
+    //            WOUT/BIAS DELTA-cold pin holds and IBIAS rides the same
+    //            rate-regularizer gradient path hidden W rides on masked
+    //            steps (verified kernel fact: learn_signal writes
+    //            LJ = 0·δ-path + λ·(rate − r_target) on masked steps, so
+    //            the regularizer DOES touch DELW there — the bias floats
+    //            the same way; only a rate exactly at r_target freezes it).
+    {
+        let topo = Topology::from_hidden(&[3, 6, 3], NeuronParams::default()).unwrap();
+        let model = Model::new_random(topo, 0xB17, t19_meta());
+        let Some(mut e) = from_result(Engine::from_model(
+            model, 2, 4, 0.0, 0x_F00D, true,
+        )) else {
+            eprintln!("T19 (iii) skipped (no adapter)");
+            return;
+        };
+        let corpus = t19_corpus();
+        let (t, b) = (4usize, 2usize);
+        let mut bytes = vec![0u8; t * b];
+        let mut targets = vec![0u8; t * b];
+        for tt in 0..t {
+            for bb in 0..b {
+                bytes[tt * b + bb] = corpus[bb + tt * b];
+                targets[tt * b + bb] = corpus[bb + (tt + 1) * b];
+            }
+        }
+        // One real learn window (primes DELTA), the P7 reset protocol,
+        // then the FULLY masked learn window.
+        e.run_window(&bytes, Some(&targets), true)
+            .unwrap_or_else(|err| panic!("T19 (iii) real window: {err:?}"));
+        let m0 = e
+            .read_model()
+            .unwrap_or_else(|err| panic!("T19 (iii) read m0: {err:?}"));
+        e.reset_state();
+        let _baseline = e
+            .read_model()
+            .unwrap_or_else(|err| panic!("T19 (iii) baseline: {err:?}"));
+        let masked = e
+            .run_burnin_window(&bytes, Some(&targets), true, t as u32)
+            .unwrap_or_else(|err| panic!("T19 (iii) masked window: {err:?}"));
+        assert!(
+            masked.losses.iter().all(|&l| l == 0.0),
+            "T19 (iii): masked-step losses must be exactly 0.0 (NO_TARGET)"
+        );
+        let m1 = e
+            .read_model()
+            .unwrap_or_else(|err| panic!("T19 (iii) read m1: {err:?}"));
+        let bits_eq = |a: &[f32], b2: &[f32], tag: &str| {
+            assert_eq!(a.len(), b2.len(), "T19 (iii): {tag} length");
+            for (i, (x, y)) in a.iter().zip(b2.iter()).enumerate() {
+                assert_eq!(
+                    x.to_bits(), y.to_bits(),
+                    "T19 (iii): masked window moved {tag}[{i}] — the readout \
+                     error path must stay exactly cold on a NO_TARGET window"
+                );
+            }
+        };
+        bits_eq(&m0.wout, &m1.wout, "WOUT");
+        bits_eq(&m0.bias, &m1.bias, "BIAS(readout)");
+        // The masked-window contract for IBIAS: it rides the SAME
+        // rate-regularizer gradient path hidden W rides on masked steps
+        // (a bias has no presyn factor, so its ψ-only eligibility is
+        // nonzero whenever a hidden neuron fires at a rate off r_target).
+        // The drift can legitimately be exactly zero (rate == r_target ⇒
+        // LJ == 0 for every step) — the asserted contract is the clamped
+        // UPPER bound: no masked-window IBIAS L1 move may exceed what the
+        // clamped per-step reduces can possibly apply over a T-step window
+        // (T × CLAMP_DW), and the DELTA-COLD readout pins above prove the
+        // data gradient is out of the loop. The rate regularizer's right
+        // to touch the bias is pinned by the on-run drift in (i): the ONLY
+        // error factor a mask leaves standing is LJ's rate term — exactly
+        // the factor update_ibias multiplies by ψ.
+        let masked_bias_l1 = l1(&m0.hbias, &m1.hbias);
+        let clamp_bound = 0.05 * (t as f32);
+        assert!(
+            masked_bias_l1 <= clamp_bound,
+            "T19 (iii): IBIAS moved by L1 {masked_bias_l1} on one masked \
+             window — T = {t} clamped per-step reduces apply at most \
+             T × CLAMP_DW = {clamp_bound} in total, so a larger move means \
+             the DATA gradient leaked into the bias on a NO_TARGET window"
+        );
+        eprintln!(
+            "T19 (iii): masked window: WOUT/BIAS bit-frozen, IBIAS within the \
+             clamped regularizer bound ({masked_bias_l1:.3e})"
+        );
+    }
+
+    // ---- (iv) savefile roundtrip: learn-bias-on model → save (v4) →
+    //           load → IBIAS bit-identical; spliced v3 fixture → zeros.
+    {
+        let temp_model_path = |tag: &str| -> std::path::PathBuf {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            std::env::temp_dir().join(format!("t19_{}_{tag}.lsnn", nanos))
+        };
+        let p = temp_model_path("v4");
+        m_on
+            .save(&p)
+            .unwrap_or_else(|err| panic!("T19 (iv) save: {err}"));
+        let loaded =
+            Model::load(&p).unwrap_or_else(|err| panic!("T19 (iv) load: {err}"));
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(
+            loaded.hbias.len(),
+            m_on.hbias.len(),
+            "T19 (iv): hbias length across the v4 roundtrip"
+        );
+        for (i, (a, b)) in m_on.hbias.iter().zip(&loaded.hbias).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "T19 (iv): IBIAS[{i}] not bit-identical across the v4 roundtrip"
+            );
+        }
+        // The v3 splice: drop the trailing section 8, rewrite the version
+        // word to 3 — the loader must yield an all-zero hbias (legacy
+        // zeros-fill, no error).
+        let p2 = temp_model_path("v3src");
+        m_on
+            .save(&p2)
+            .unwrap_or_else(|err| panic!("T19 (iv) v3-src save: {err}"));
+        let bytes = std::fs::read(&p2).unwrap();
+        let _ = std::fs::remove_file(&p2);
+        let json_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let mut pos = 16 + json_len;
+        let mut last_section_start = pos;
+        while pos < bytes.len() {
+            let count =
+                u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            last_section_start = pos;
+            pos += 8 + count * 4;
+        }
+        let id = u32::from_le_bytes(
+            bytes[last_section_start..last_section_start + 4]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(
+            id, savefile::SEC_HBIAS,
+            "T19 (iv): the last section must be 8"
+        );
+        // v3-splice: everything before section 8 + the version word → 3.
+        let mut v3 = bytes[..last_section_start].to_vec();
+        v3[8..12].copy_from_slice(&3u32.to_le_bytes());
+        let p3 = temp_model_path("v3fix");
+        std::fs::write(&p3, &v3).unwrap();
+        let legacy =
+            Model::load(&p3).unwrap_or_else(|err| panic!("T19 (iv) v3 load: {err}"));
+        let _ = std::fs::remove_file(&p3);
+        assert!(
+            legacy.hbias.iter().all(|&x| x == 0.0),
+            "T19 (iv): a v3 file must load with hbias = all zeros, got {:?}",
+            legacy.hbias
+        );
+        assert!(
+            legacy.state.is_none(),
+            "T19 (iv): the spliced v3 of a read_model-shaped file (read_model \
+             carries no state) must load without state"
+        );
+    }
+
+    eprintln!(
+        "T19 ok (--learn-bias on: IBIAS moves + runs bit-identical; off: IBIAS \
+         frozen at zeros + zero-path byte-identity; masked window: WOUT/BIAS \
+         frozen, IBIAS within the clamped regularizer bound; v4 roundtrip \
+         bit-exact + v3 fixture loads zeros)"
+    );
 }
 

@@ -40,11 +40,51 @@
 //! of a cold boot. The train mode also persists the CORPUS CURSOR (the ring
 //! position of the next window) with the state, so a resumed training run
 //! continues at the same corpus position instead of restarting at 0.
+//!
+//! P7 B1 — IN-TRAINING RANDOMIZED RESETS + BURN-IN MASKING: state leakage
+//! across trials. Training historically NEVER reset the network state
+//! between windows; the early steps after a cold/truncated start train on
+//! noise from stale recurrent state and poison the weights (ideas.md
+//! diagnosis). Two flags make state resets explicit and their warm-up
+//! harmless:
+//!
+//! * `--reset-every K` (+ optional `--reset-jitter J`, J < K): every K-th
+//!   window (counted between resets; deterministic `SplitMix64` ±J jitter
+//!   drawn from the TRAINING rng stream) the engine's full state is
+//!   `reset_state()`-ed COLD and the drift baseline is re-snapshotted right
+//!   after (the model weights did not move during the reset, but the old
+//!   baseline predates the reset — run.rs/chat.rs `/reset` convention:
+//!   drift measures from the post-reset snapshot), THEN the next window
+//!   runs fully normally. Corrupting neither the corpus cursor nor the
+//!   window counters: the ring advances through reset windows exactly like
+//!   through any other window.
+//! * `--burn-in B`: the FIRST `min(B, T)` STEPS of a reset window run as
+//!   NO_TARGET (`Engine::run_burnin_window`): the bytes still feed the
+//!   engine (the ring cursor advances through burn-in), loss contribution
+//!   is 0 and DELTA stays untouched (hence every e-prop gradient is 0),
+//!   while eligibility traces still integrate. The RE-BASELINE ORDER is
+//!   fixed: reset_state() FIRST, then the fresh `read_model()` drift
+//!   baseline, then the window — documented in plan.md "GPU layout".
+//!   `--burn-in` alone (no `--reset-every`) applies to NO window (there is
+//!   no reset) and is an ACCEPTED NO-OP: parse/validate it like `--seed`,
+//!   never error a valid integer (see the flag-governance note below the
+//!   main.rs table).
+//!
+//! Burn-in applies ONLY to the window that immediately follows an
+//! in-training reset; every other window keeps the plain full-target
+//! behaviour, so default flags keep the training trajectory bit-identical
+//! to the pre-P7 engine.
 
 use crate::gpu::Engine;
+use crate::rng::{salt, SplitMix64};
 use crate::savefile::{Meta, Model};
 use crate::topology::{NeuronParams, Topology};
 use std::path::{Path, PathBuf};
+
+/// PRNG salt for the P7 in-training reset schedule (`SALT_*` convention of
+/// savefile.rs: `SplitMix64::new(salt(seed, SALT_RESET))`). The P7 B2 state
+/// noise uses salt `SALT_NOISE` = 0x5EED_0006 of the same registry (rng.rs).
+const SALT_RESET: u64 = 0x5EED_0005;
 
 /// CLI wiring for `lsnn train` (see main.rs flag defaults).
 pub struct TrainCfg {
@@ -68,6 +108,29 @@ pub struct TrainCfg {
     /// written to the model file and restored from it. Off ⇒ the saved
     /// model carries no state and a reload is a cold boot.
     pub state: bool,
+    /// P7 `--burn-in B`: NO_TARGET-mask the first `min(B, T)` STEPS of the
+    /// window that immediately follows an in-training state reset (0 = no
+    /// masking; B without --reset-every is an accepted no-op — nothing
+    /// resets, so no window is ever a reset window).
+    pub burn_in: u32,
+    /// P7 `--reset-every K` (K >= 1): randomized in-training state reset
+    /// every K windows (None = never reset — the pre-P7 behaviour).
+    pub reset_every: Option<u32>,
+    /// P7 `--reset-jitter J` (J < K): deterministic `SplitMix64` ±J jitter
+    /// on the reset interval, drawn from the training rng stream (None = 0).
+    pub reset_jitter: Option<u32>,
+    /// P7 B2 `--noise-std S` (S >= 0, finite): per-step Gaussian current
+    /// noise on the hidden neurons during training windows AND burn-in
+    /// windows (the perturbation hits the dynamics regardless of target
+    /// masking). 0.0 = off (the exact zero path, bit-identical to the
+    /// legacy engine).
+    pub noise_std: f32,
+    /// P7 B3 `--learn-bias`: LEARN the per-hidden-neuron bias current
+    /// I_bias while training (the buffer is always applied; learning off
+    /// leaves it at whatever the model carries — zeros for fresh/legacy
+    /// models). Default off: the training trajectory stays bit-identical
+    /// to the pre-B3 engine (all-zero IBIAS ⇒ the `+ 0.0` add identity).
+    pub learn_bias: bool,
 }
 
 /// Train the network on the corpus file, logging/saving per cfg.
@@ -111,8 +174,15 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
     // of the model. `None` = the loaded model carries no state (a fresh
     // model, a v2 file, or `--state off`).
     let loaded_cursor = model.state.as_ref().map(|st| (st.cursor, st.corpus_len));
-    let mut engine =
-        Engine::from_model(model, cfg.batch, cfg.window).map_err(|e| e.to_string())?;
+    let mut engine = Engine::from_model(
+        model,
+        cfg.batch,
+        cfg.window,
+        cfg.noise_std,
+        cfg.seed,
+        cfg.learn_bias,
+    )
+    .map_err(|e| e.to_string())?;
 
     print_banner(
         "train",
@@ -130,11 +200,70 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
                 cfg.save.display()
             ),
             state_line(engine.restored_streams()),
+            // P7 B2: the noise line appears for every train run (0.0 = the
+            // zero path) — the std is not persisted in the model, so the
+            // line is the honest per-run statement of the perturbation.
+            format!("noise: Gaussian current std {} (train+burn-in windows; 0 = off)", cfg.noise_std),
+            // P7 B3: the bias-learn line mirrors the noise line's
+            // always-state-the-schedule honesty: IBIAS is always applied,
+            // only learning it is gated.
+            format!(
+                "bias: I_bias always applied ({}; learn gate --learn-bias)",
+                if cfg.learn_bias { "learning on" } else { "learning off" }
+            ),
         ],
     );
 
     let t = cfg.window as usize;
     let b = cfg.batch as usize;
+    // Ring addressing makes every requested window trainable (any non-empty
+    // corpus is a ring), so the loop always runs the full `--steps`.
+    let steps = cfg.steps as u64;
+    // ── P7 B1: the in-training reset + burn-in schedule ─────────────────
+    //
+    // `reset_at[i]` (a sorted Vec of window indices i, 0-based) holds the
+    // windows AFTER WHICH the engine state is reset — the reset happens
+    // right before window `i+1` runs, so window `i+1` (and only it) is the
+    // BURN-IN-eligible ("reset") window. Intervals are `K ± jitter` with
+    // the jitter drawn per reset from the training rng stream (one
+    // SplitMix64 seeded `salt(seed, SALT_RESET)` draw pair, deterministic
+    // in --seed exactly like the frozen-sampling stream).
+    let mut reset_at: Vec<u64> = Vec::new();
+    if steps > 0 {
+        if let Some(k) = cfg.reset_every {
+            let k = k as u64;
+            let mut r = SplitMix64::new(salt(cfg.seed, SALT_RESET));
+            // Track the NEXT reset index walking the schedule forward
+            // (skipping windows already past `steps`); each iteration draws
+            // the jitter even when the reset lands beyond the last window
+            // (the stream consumption stays flag-set-deterministic).
+            let mut next = k - 1; // windows are 0-based: first reset after window k-1
+            while next < steps {
+                reset_at.push(next);
+                // Interval = K ± J (never < 1 window, never 0: K >= 1 and
+                // J < K ⇒ the drawn interval is in [K-J, K+J], ≥ 1).
+                let span = match cfg.reset_jitter {
+                    Some(j) => {
+                        let j = j as u64;
+                        // One draw per reset, independent of the sign:
+                        // a raw u64 in [0, 2J] shifted to [-J, +J].
+                        let draw = (r.next_u64() % (2 * j + 1)) as i64;
+                        (k as i64 + draw - j as i64).max(1) as u64
+                    }
+                    None => k,
+                };
+                // Checked arithmetic: a u64 schedule cannot overflow below
+                // `steps` (<= 1e7 ≪ u64), but the add stays checked for
+                // the pathological u64-sized K.
+                next = match next.checked_add(span) {
+                    Some(n) => n,
+                    None => break,
+                };
+            }
+        }
+    }
+    // Burn-in length for the reset windows (the engine clamps to T again).
+    let burn = cfg.burn_in;
     // Window footprint: the highest corpus index touched by a window is
     // pos0 + T*B + B - 1 (the last byte's target is one batch row beyond
     // the window), so a window spans (T+1)*B consecutive corpus indices.
@@ -160,9 +289,6 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
              training on the repeating corpus (wrap-around)"
         );
     }
-    // Ring addressing makes every requested window trainable (any non-empty
-    // corpus is a ring), so the loop always runs the full `--steps`.
-    let steps = cfg.steps as u64;
     // Dedup bookkeeping, allocated ONLY in dedup mode (a corpus whose ring
     // holds at least one window span allocates nothing and keeps the
     // flat accounting): `seen[i]` marks corpus index `i` as already
@@ -237,6 +363,36 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
     let mut drift_before: Option<Model> = None;
 
     for i in 0..steps {
+        // ── P7 B1 reset point ────────────────────────────────────────────
+        // A reset happens right BEFORE window `i+1` runs (the reset
+        // schedule stores the AFTER-window indices), so window `i+1` is
+        // the burn-in-eligible reset window. The RE-BASELINE ORDER is
+        // fixed and documented in plan.md "GPU layout" (GPU-layout
+        // "burn-in semantics" paragraph):
+        //   1. `reset_state()` — the same call /reset uses in chat —
+        //      zeroes NEUR/Y/X1IN/EPSA + the DELW/DELWOUT/delbias scratch
+        //      AND (P7) DELTA: a masked no-target step leaves DELTA
+        //      untouched, so a stale DELTA from the previous window's last
+        //      real step would re-teach that error via update_out →
+        //      reduce_out/reduce_bias on the masked prefix (the reset makes
+        //      the cold error state complete).
+        //   2. `read_model()` — the drift baseline re-snapshot, exactly as
+        //      train startup does before its first window and run.rs /
+        //      chat.rs /reset do after their reset. (The reset never moves
+        //      weights, but the previous baseline predates the reset —
+        //      the loss/learn math must measure from the post-reset
+        //      snapshot.)
+        //   3. the window runs (burn-in-masked when configured).
+        // Exactly ONE baseline per reset, BEFORE the window steps; the
+        // engine computes no loss/DELTA math in between.
+        if reset_at.binary_search(&i).is_ok() {
+            engine.reset_state();
+            match engine.read_model() {
+                Ok(m) => drift_before = Some(m),
+                Err(e) => println!("drift baseline unavailable: {e}"),
+            }
+            println!("reset: network state cleared (after window {} of {})", i + 1, steps);
+        }
         // Ring addressing: every corpus index in this window is taken
         // modulo L starting from `pos0` — reads that run past the corpus
         // end continue seamlessly at the ring start (the corpus repeats).
@@ -251,20 +407,45 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
         }
         // Readbacks happen ONLY on logged windows (first + every 25th):
         // `drift_before` carries the previous logged window's after-model.
+        // P7: a reset just re-established `drift_before` (ordering step 2),
+        // so a logged reset window keeps that fresh baseline and skips its
+        // own extra pre-window readback — one baseline per reset exactly.
         let logged = i == 0 || (i + 1) % 25 == 0;
-        let before = if logged {
-            Some(match drift_before.take() {
-                Some(prev_after) => prev_after,
-                None => engine.read_model().map_err(|e| e.to_string())?,
-            })
+        if logged && drift_before.is_none() {
+            drift_before = Some(engine.read_model().map_err(|e| e.to_string())?);
+        }
+        // The window itself: burn-in masking applies ONLY to the reset
+        // window — the RESET (engine state clearing) happens after window
+        // `r` (for every `r` in `reset_at`), so the window at index `r+1`
+        // is the reset window and gets the NO_TARGET prefix. The mask
+        // clamps to the window length T here (the engine clamps again —
+        // the same min(B, T) of the plan contract; clamping locally keeps
+        // the slot accounting below exact).
+        let masked_steps = if i > 0 && reset_at.binary_search(&(i - 1)).is_ok() {
+            burn.min(cfg.window) as usize
         } else {
-            None
+            0usize
         };
-        let out = engine
-            .run_window(&bytes, Some(&targets), true)
-            .map_err(|e| e.to_string())?;
+        let out = if masked_steps > 0 {
+            engine
+                .run_burnin_window(&bytes, Some(&targets), true, masked_steps as u32)
+                .map_err(|e| e.to_string())?
+        } else {
+            engine
+                .run_window(&bytes, Some(&targets), true)
+                .map_err(|e| e.to_string())?
+        };
+        // Drift meaning (see the throttle comment above the loop): the mean
+        // |Δ| between this logged window's after-model and the baseline in
+        // `drift_before` (the previous logged window's after-model, or the
+        // fresh post-reset snapshot). Computed BEFORE `drift_before` is
+        // overwritten below.
+        let mut drift = 0.0f32;
         if logged {
             let after = engine.read_model().map_err(|e| e.to_string())?;
+            if let Some(prev) = &drift_before {
+                drift = param_drift_l1(prev, &after);
+            }
             drift_before = Some(after);
         }
 
@@ -273,6 +454,10 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
         let mut hits: usize = 0;
         // Slots counted ONCE for this window's per-window loss/acc: all
         // T*B in the flat path, the unique corpus positions in dedup mode.
+        // P7: burn-in slots count NOWHERE — a masked step contributes loss
+        // 0 / no hits by construction; counting its (always-missing)
+        // targets would drag acc/loss toward meaningless "0 hits, 0 loss"
+        // entries. The burn-in steps still advanced the ring + the state.
         let slots: usize;
         // ── Metrics accounting ──────────────────────────────────────────
         //
@@ -281,6 +466,17 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
         // corpus position and the original flat-zip accounting below is
         // kept completely untouched (no per-slot index math, no
         // allocation, no behaviour change).
+        //
+        // P7 (both paths): slot `tt < masked_steps` is a BURN-IN step —
+        // its loss is 0 by construction (the engine's NO_TARGET loss
+        // column) and its target byte is NOT a scored prediction, so the
+        // slot counts NOWHERE: not in the loss sum (contributes 0 anyway),
+        // not in the hits, not in `slots`/`tot_slots`. The burn-in steps
+        // still advanced the ring cursor and the engine state. A fully
+        // masked window (B >= T on a reset window) contributes ZERO
+        // slots: `slots == 0` is handled right after this block (metrics
+        // are skipped + flagged for the log line) and `tot_slots` stays
+        // honest (nothing was scored).
         //
         // Ring smaller than one window span (`dedup == true`): one window
         // presents some corpus positions MULTIPLE times (different ring
@@ -301,6 +497,9 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
                     seen[tidx] = true;
                     touched.push(tidx);
                     let slot = tt * b + bb;
+                    if tt < masked_steps {
+                        continue; // P7: burn-in slot — not scored anywhere
+                    }
                     loss_sum += out.losses[slot] as f64;
                     if out.pred[slot] == targets[slot] {
                         hits += 1;
@@ -311,27 +510,33 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
             }
             slots = unique;
         } else {
-            for &l in &out.losses {
+            for (slot, &l) in out.losses.iter().enumerate() {
+                if (slot / b) < masked_steps {
+                    continue; // P7: burn-in slot — not scored anywhere
+                }
                 loss_sum += l as f64;
             }
             hits = out
                 .pred
                 .iter()
                 .zip(targets.iter())
-                .filter(|(p, tg)| p == tg)
-                .count();
-            slots = n_slots;
-            tot_slots += n_slots as u64;
+                .enumerate()
+                .filter(|(slot, (p, tg))| (slot / b) >= masked_steps && p == tg)
+                .count() as usize;
+            slots = n_slots - masked_steps * b;
+            tot_slots += slots as u64;
         }
-        let w_loss = (loss_sum / slots as f64) as f32;
-        let w_acc = hits as f32 / slots as f32;
-        // Drift meaning (see throttle comment): after − before across the
-        // logged windows; 0.0 whenever this window was not logged.
-        let drift = match (&before, &drift_before) {
-            (Some(b), Some(a)) => param_drift_l1(b, a),
-            _ => 0.0,
+        let (w_loss, w_acc) = if slots == 0 {
+            // Fully masked window (B >= T burn-in): nothing was scored —
+            // the metrics carry the honest all-zero/NaN-free placeholders
+            // (a "0.000" class line for the log; the aggregate counters
+            // are untouched).
+            (0.0f32, 0.0f32)
+        } else {
+            ((loss_sum / slots as f64) as f32, hits as f32 / slots as f32)
         };
-
+        // Drift meaning is now computed above (`drift` set only on logged
+        // windows).
         tot_loss += loss_sum;
         tot_hits += hits as u64;
         windows += 1;

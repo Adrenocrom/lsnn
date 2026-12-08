@@ -20,8 +20,39 @@
 //   16 CUR      rw f32 per hidden neuron × batch (per-step accumulator)
 //   17 FB       ro f32 [n_out × hidden_total] ([k][j] feedback, row-major)
 //   18 X1IN     rw f32 n_in × batch (persistent input traces)
+//   21 NOISE    ro f32 [window × hidden_total] per-window noise payload
+//               (uploaded per window BEFORE the steps, host-seeded; see the
+//               B2 note above)
+//   22 IBIAS    rw f32 per hidden neuron (ALWAYS-APPLIED learned bias current
+//               I_bias; saved in savefile section 8 — see the B3 note below)
+//   23 DELBIAS  rw f32 per hidden neuron × batch (per-stream bias gradient)
 //   19 NEUR     rw array<Neur> (32 B: v,a,x1,z,psi,rate,refr,pad) per unit × batch
 //   20 HTBL     ro vec4u per hidden layer [neuron_off, size, 0, 0]
+//
+// P7 B2 state noise (only buffer NOT owned by Buffers::new): per WINDOW the
+// HOST (gpu.rs) derives a seeded Gaussian current payload [window ×
+// hidden_total] from SplitMix64 (salt(seed, SALT_NOISE) further salted with
+// window_index) and uploads it into binding 21 via set_window_noise before
+// the window's steps dispatch. Row t carries the noise-current sample for
+// every hidden neuron at step t (t = the dispatch's dynamic-offset STEPDATA
+// slot index), so with B > 1 stream b reuses row t's sample — one noise
+// field per STEP (per (t, neuron)), batch streams share it. The kernel add
+// is BELOW; the zero path is exact: gpu.rs uploads all zeros (the bit
+// pattern) for --noise-std 0, and `v0 + 0.0` is the identity for every
+// finite membrane value, so legacy runs are bit-identical. A non-uploaded
+// buffer would read uninitialized storage, so gpu.rs ALWAYS uploads
+// (all-zeros by construction) — there is no unbound noise path at runtime.
+//
+// P7 B3 learnable hidden bias (`--learn-bias`): bindings 22 (IBIAS, the
+// learned per-hidden-neuron bias current) and 23 (DELBIAS, its per-stream
+// gradient scratch) follow the LEARNED-PARAMETER pattern — the exact
+// opposite of B2's NOISE (per-window payload; must never hold learned
+// state): IBIAS is owned by Buffers::new (zero-filled at construction),
+// uploaded/read via upload_model/read_model, persisted in savefile section
+// 8 and NEVER zeroed by reset_state (it is a parameter, like the weights).
+// The bias is ALWAYS applied (zeros ⇒ the bit-exact pre-B3 identity, see
+// the owner-commented integrate line); only LEARNING it is gated by
+// --learn-bias. e-prop eligibility of the bias = ψ_j (see update_ibias).
 //
 // Per-unit/per-batch buffers are batch-major: index = b * n + unit;
 // DELW/EPSA/DELWOUT are b * syn + s. One owner per address per pass, no
@@ -30,8 +61,9 @@
 //
 // Step t pass order: zero_current → deliver_input → deliver → integrate →
 // readout → loss_delta → [learn_signal → trace_input → update_input →
-// update_eprop → update_out] → traces → [reduce_apply → reduce_out →
-// reduce_bias]. Each entry point gets its own compute pass (ordering).
+// update_eprop → update_out → update_ibias (P7 B3)] → traces →
+// [reduce_apply → reduce_out → reduce_bias → reduce_ibias (P7 B3)]
+// (p7 B2: integrate + NOISE — see the binding-21 note).
 //
 // Layer dispatches: `deliver`, `integrate` and `traces` run as ONE pass each
 // with gid.z = hidden layer index, gid.x = neuron within that layer and
@@ -105,6 +137,27 @@ struct Neur {
 @group(0) @binding(18) var<storage, read_write> X1IN: array<f32>;
 @group(0) @binding(19) var<storage, read_write> NEUR: array<Neur>;
 @group(0) @binding(20) var<storage, read> HTBL: array<vec4u>;
+
+// P7 B2 state noise (--noise-std): the per-window Gaussian current payload is
+// uploaded by the HOST (gpu.rs) per window; row `t` of the array holds one
+// noise value per hidden neuron for step `t` (one noise field per STEP,
+// batch streams share it). `integrate` adds NOISE[t*n_hidden_total + j] into
+// the membrane input current, perturbing the DYNAMICS on every step —
+// including the NO_TARGET (burn-in) and frozen learn-false steps and
+// INDEPENDENT of target masking (ideas.md: the perturbation must hit the
+// state update, not the loss math — host_outputs stays verbatim). The
+// zero path is bit-exact: v0 + 0.0 is the IEEE identity for finite v0.
+@group(0) @binding(21) var<storage, read> NOISE: array<f32>;
+
+// P7 B3 learnable hidden bias (--learn-bias): IBIAS is a learned PARAMETER
+// vector (one entry per hidden neuron), always applied by `integrate`
+// regardless of the learn gate; DELBIAS is its per-stream gradient scratch
+// (batch-major, b * n_hidden_total + j — the same batch-major layout LJ
+// uses). Zeros ⇔ the pre-B3 bit-exact behaviour (`v0 + 0.0`; the buffer is
+// always bound + zero-filled at construction so the add is never an
+// uninitialized read — the same reasoning as the NOISE binding above).
+@group(0) @binding(22) var<storage, read_write> IBIAS: array<f32>;
+@group(0) @binding(23) var<storage, read_write> DELBIAS: array<f32>;
 
 fn lane0(g: vec3<u32>) -> u32 {
     return g.x + g.y * CHUNK;
@@ -221,6 +274,16 @@ fn deliver(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 /// LIF/ALIF integration including subtractive reset, tentative pseudo-
 /// derivative (respecting the PRE-step refractory state) and rate EMA.
+/// One per (layer, batch-row) lane of the P1 membrane update (the ONLY P7 B2
+/// shader change): `v0 = alpha·v + CUR + NOISE[t·n_hidden_total + j]` — the
+/// per-window Gaussian noise current rides the exact line where accumulated
+/// input current enters the state update, so the DELIVERED current (a
+/// one-hot byte kick through W_in and z^{t-1} kicks through W_rec) is
+/// perturbed BEFORE the threshold/reset/psi math consumes it. Never reads
+/// STEPDATA or the targets: noise perturbs the DYNAMICS everywhere — frozen
+/// steps, burn-in (NO_TARGET) prefix steps and real steps alike (ideas.md
+/// continuous perturbation training; host_outputs stays the verbatim loss
+/// authority).
 @compute @workgroup_size(64)
 fn integrate(@builtin(global_invocation_id) gid: vec3<u32>) {
     let layer = gid.z;
@@ -233,6 +296,9 @@ fn integrate(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let b = gid.y;
+    // P7 B2: the dynamic-offset slot index (the same decode STEPDATA uses
+    // — see lane0/encode_step); keys the NOISE payload row.
+    let t = lane0(gid);
     let par = LAYPAR[layer];
     let alpha = par.x;
     let rho = par.y;
@@ -242,7 +308,18 @@ fn integrate(@builtin(global_invocation_id) gid: vec3<u32>) {
     let neu = NEUR[idx];
     let beta = BETA[info.x + j];
     let a_old = neu.a;
-    let v0 = alpha * neu.v + CUR[idx];
+    // P7 B2: NOISE row t (t = this step's dynamic-offset slot index = the
+    // STEPDATA slot order) is uploaded per window by the host (never
+    // uninitialized — see the binding-21 header note). Bit-exact zero path:
+    // `+ 0.0` is the identity for every finite value.
+    let noise = NOISE[t * P.n_hidden_total + info.x + j];
+    // P7 B3 (learnable hidden bias I_bias, owner-commented line): the bias
+    // current is added AFTER the noise term, so the per-step membrane input
+    // is v0 = alpha·v + CUR + noise + IBIAS[j]. The +0.0 f32 identity makes
+    // an all-zeros IBIAS bit-exact with the pre-B3 equation (the buffer is
+    // always bound + zero-filled; the LEARNING of a nonzero bias is gated
+    // by --learn-bias, never the application).
+    let v0 = alpha * neu.v + CUR[idx] + noise + IBIAS[info.x + j];
     let a_thr = vth + beta * a_old;
     let may = neu.refr == 0u;
     let z = may && (v0 >= a_thr);
@@ -500,6 +577,53 @@ fn update_out(@builtin(global_invocation_id) gid: vec3<u32>) {
     BIASBUF[P.n_out + k * P.batch + b] = d;
 }
 
+// ------------------------------------------------------------ P7 B3: I_bias
+
+/// P7 B3: per-stream gradient of the learnable hidden bias. DERIVATION
+/// (mirrors the DELW three-factor rule of update_eprop / update_input):
+/// for a synapse weight w_ji the hidden state's membrane input before the
+/// threshold math is v0_j = alpha·v_j + Σ_i w_ji·x_i (+ noise, + I_bias_j),
+/// so the tent pseudo-derivative ψ_j = ∂(threshold math)/∂v0_j is the
+/// backprop factor from the spike through the membrane equation, and the
+/// per-synapse eligibility is e_ji = ψ_j · (input trace, ε_a terms). For
+/// the BIAS the membrane input's dependence is ∂v0_j/∂I_bias_j = 1 — the
+/// bias has NO presyn trace and NO ε_a multiplier (ideas.md: the bias
+/// current is input-INdependent), so the eligibility collapses to exactly
+/// ψ_j (the postsyn spike tent factor, the same value update_eprop
+/// multiplies into every eligibility of neuron j). The e-prop three-factor
+/// form therefore gives
+///     ∂L_t/∂I_bias_j  =  C_j(t) · ψ_j(t)          (per stream b, per step)
+/// with C_j = LJ[j,b] — the same learning signal (feedback broadcast +
+/// rate regulariser) the DELW kernels consume, which is exactly what
+/// "integrated by the same e-prop coefficient style as DELW" means here:
+/// DELW accumulates LJ·e per step and reduce_apply applies
+/// −(meta.eta/T)·mean_b(DELW) per step (the per-step applies ARE the
+/// per-window Σ_t accumulation — the P8 reduce runs inside the step loop),
+/// so DELBIAS accumulates LJ·ψ identically and reduce_ibias applies the
+/// identical coefficient (P.eta = meta.eta / window, host-computed in
+/// params_of — the η field the other hidden-side learned params use).
+/// Masked (NO_TARGET) steps: loss_delta leaves DELTA untouched, but
+/// learn_signal still writes LJ = 0·FB + λ(rate − r_target) — the firing
+/// rate of the SAME step is real (integrate ran), so the rate term moves
+/// hidden W on masked steps exactly as it does unmasked (verified T17 (v)
+/// comment); the bias rides the SAME legitimate path (IBIAS floats like
+/// hidden W on masked steps — see the T19 masked-window contract).
+///
+/// Mirrors update_input/update_eprop one lane per (j, b):
+/// DELBIAS[b * n_hidden_total + j] = LJ[b * n_hidden_total + j] * ψ_j.
+@compute @workgroup_size(64)
+fn update_ibias(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let g = lane0(gid);
+    let n = P.n_hidden_total * P.batch;
+    if (g >= n) {
+        return;
+    }
+    let j = g / P.batch;
+    let b = g % P.batch;
+    let psi = NEUR[state(j, b)].psi;
+    DELBIAS[g] = LJ[g] * psi;
+}
+
 // ------------------------------------------------------------ P7: spike traces
 
 /// NEUR.x1 ← alpha(layer membrane) * x1 + z (per hidden layer via gid.z).
@@ -582,4 +706,31 @@ fn reduce_bias(@builtin(global_invocation_id) gid: vec3<u32>) {
     sum = sum / f32(P.batch); // mean over batch: keep effective LR independent of --batch
     let db = clamp(P.eta_out * sum, -CLAMP_DW, CLAMP_DW);
     BIASBUF[k] = clamp(BIASBUF[k] - db, -CLAMP_W, CLAMP_W);
+}
+
+/// P7 B3: apply the bias gradient — mirror of reduce_apply for the hidden
+/// bias (the readout's reduce_bias would also do, but reduce_apply is the
+/// HIDDEN-side precedent and carries the hidden η = meta.eta / window, the
+/// same learning-rate field `--learn-bias` tunes through; the task pins
+/// "same learning-rate field the other learned params use / the eta field
+/// the hidden params use — mirror exactly"). Delta = mean over streams of
+/// DELBIAS[j,b], update ΔI_bias_j = −eta · delta with the same clamps as
+/// every other learned parameter (no atomics; fixed ascending batch order
+/// ⇒ bit-reproducible; η_window = P.eta is already divided by the window
+/// length host-side in params_of, and the divide-by-f32(P.batch) of
+/// reduce_apply keeps effective LR independent of --batch).
+@compute @workgroup_size(64)
+fn reduce_ibias(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let g = lane0(gid);
+    if (g >= P.n_hidden_total * P.batch) {
+        return;
+    }
+    let j = g / P.batch;
+    var sum = 0.0;
+    for (var b = 0u; b < P.batch; b = b + 1u) {
+        sum = sum + DELBIAS[b * P.n_hidden_total + j];
+    }
+    sum = sum / f32(P.batch); // mean over batch: keep effective LR independent of --batch
+    let db = clamp(P.eta * sum, -CLAMP_DW, CLAMP_DW);
+    IBIAS[j] = clamp(IBIAS[j] - db, -CLAMP_W, CLAMP_W);
 }

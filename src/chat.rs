@@ -327,7 +327,15 @@ pub fn run_chat(cfg: &ChatCfg) -> Result<(), String> {
     )?;
     let topo: Topology = model.topology.clone();
     let meta = model.meta.clone();
-    let mut engine = Engine::from_model(model, 1, cfg.window).map_err(|e| e.to_string())?;
+    // P7 B2: chat/run/generate run the zero path (0.0) — the noise seed is
+    // the CLI default 42 (chat's fixed load_or_build_model seed, kept for
+    // explicit wiring; a zero payload consumes no draws, so the value is
+    // behaviourally inert).
+    // P7 B3: learn_bias = false — chat never learns the hidden bias
+    // further; IBIAS is whatever the loaded v4 model carries (zeros for
+    // legacy files) and stays frozen through the session.
+    let mut engine =
+        Engine::from_model(model, 1, cfg.window, 0.0, 42, false).map_err(|e| e.to_string())?;
     // Drift baseline for /stats: re-snapshotted by /reset.
     let mut start_model = engine.read_model().map_err(|e| e.to_string())?;
 

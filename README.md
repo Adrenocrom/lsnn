@@ -70,7 +70,7 @@ below. Accepted flag sets (exact, per the governance lists in `src/main.rs`):
 
 | mode | accepted flags |
 |---|---|
-| `train` | `--source` `--hidden` `--batch` `--window` `--steps` `--eta` `--eta-out` `--lambda-reg` `--tau-a` `--beta` `--alif-fraction` `--refrac` `--r-target` `--fb-scale` `--seed` `--load` `--save` `--allow-big` `--state` |
+| `train` | `--source` `--hidden` `--batch` `--window` `--steps` `--eta` `--eta-out` `--lambda-reg` `--tau-a` `--beta` `--alif-fraction` `--refrac` `--r-target` `--fb-scale` `--seed` `--load` `--save` `--allow-big` `--state` `--burn-in` `--reset-every` `--reset-jitter` `--noise-std` `--learn-bias` |
 | `run` | `--load` `--save` `--learn` `--autosave-k` `--window` `--state` |
 | `chat` | `--load` `--save` `--learn` `--autosave-k` `--window` `--state` (same set as `run`) |
 | `generate` | `--load` `--prompt` `--source` `--len` `--temperature` `--seed` `--state` |
@@ -116,6 +116,11 @@ drift L1 print on the first and every 25th window.
 | `--load PATH` | — | path | v2 `.lsnn` only (strict load) |
 | `--save PATH` | `model.lsnn` | path | atomic write (`.tmp` + rename) |
 | `--allow-big` | off | boolean (no value) | lifts the 2048-neuron-per-layer cap |
+| `--burn-in B` | 0 | u32, masked steps | any u32 (0 = off; B > T clamps to T) |
+| `--reset-every K` | off | u32, windows | K >= 1 |
+| `--reset-jitter J` | off | u32, windows | J < K; requires `--reset-every` |
+| `--noise-std S` | 0.0 | f32 | finite >= 0 (0 = off, an accepted no-op) |
+| `--learn-bias on\|off` | `off` | literal `on`/`off` | LEARN the per-hidden-neuron bias current I_bias (always applied; only learning is gated) |
 | `--state on\|off` | `on` | literal `on`/`off` | persist/restore the full network state with the model file |
 
 Mechanism:
@@ -159,6 +164,76 @@ Mechanism:
 - `--seed`: SplitMix64 seed. Per-buffer salted streams initialise weights /
   wout / fb (bias = zeros), so the same seed gives a bit-identical init; it
   also seeds the temperature sampler in `generate`. Not persisted.
+- `--burn-in B` / `--reset-every K` / `--reset-jitter J` (P7, all train-only):
+  **warm-up masking after periodic randomized state resets.** Training keeps
+  the network state across windows (continuous streaming context), so early
+  windows train on noise from whatever state the previous trial left behind
+  — state leakage across trials that poisons the weights. `--reset-every K`
+  (K ≥ 1) clears the FULL network state (the same `reset_state()` the run
+  REPL's `/reset` calls) every K windows, with an optional deterministic
+  ±J-window jitter (`--reset-jitter`, J < K; SplitMix64 draws from
+  `salt(--seed, 0x5EED_0005)`, so the schedule is reproducible per seed);
+  each reset is followed by exactly one re-baseline (`read_model()`, run /
+  chat `/reset` convention: the drift measures from the post-reset
+  snapshot). `--burn-in B` masks the FIRST `min(B, T)` steps of a reset
+  window as NO_TARGET: the bytes still feed the engine (the corpus ring
+  advances; eligibility traces integrate), but their loss and every e-prop
+  gradient are 0 — the cold state's noise contributes compute, not gradient
+  — while the remaining `T − B` steps train on real targets normally.
+  Defaults (0 / unset / unset) keep the trajectory bit-identical to no
+  reset/masking; `--burn-in` alone is an accepted no-op (nothing resets, so
+  no window is ever masked); `--reset-jitter` without `--reset-every` is a
+  usage error (exit 2). Fully masked reset windows (B ≥ T) print
+  `win N loss 0.000 acc 0.000` and score nowhere.
+- `--noise-std S` (P7 B2, train-only): **continuous Gaussian state noise
+  (perturbation training).** Every training window (and every burn-in
+  window — the perturbation hits the DYNAMICS regardless of target masking)
+  injects a per-step Gaussian noise current on the hidden neurons,
+  `v0 = α·v + delivered current + N(0, S)` per neuron per step (ideas.md §4:
+  noise destroys fragile state-carried memory and forces W_rec to build
+  robust attractors instead). Determinism is the P7 contract: the payload is
+  NOT sampled on the GPU — the host derives it per window from SplitMix64
+  (`salt(salt(--seed, 0x5EED_0006), window_index)` Box–Muller pairs × S), so
+  the same seed ⇒ the same noise per window index, and any window's noise is
+  reproducible in isolation. The train banner prints
+  `noise: Gaussian current std S (train+burn-in windows; 0 = off)`. Default
+  0 = off: the run then consumes no rng draws and uploads an all-zero payload
+  (`+ 0.0` identity ⇒ bit-identical to the pre-B2 engine). With B > 1 all
+  streams share the same per-(step, neuron) noise sample (the field is per
+  step, not per stream). S rides the same class as `--seed`: not persisted
+  with the model file (a resumed run uses the CLI value).
+- `--learn-bias on|off` (P7 B3, train-only): **learnable hidden bias
+  current I_bias** (ideas.md §3/§4 `Prevent Baseline Drift with Learnable
+  Neuron Biases`). On continuous streams the slow adaptive-threshold state
+  `b(t) = β·a(t)` acts as an un-reset "learned" operating point — the ALIF
+  a-values reach O(100–700), so `β·a ≈ 1.4 > v_th = 1.0`: the threshold
+  state IS the baseline excitability. That knowledge evaporates at every
+  state reset (`/reset`, `--reset-every`, or a cold boot of a
+  `--state off` file). The fix moves the baseline OUT of the volatile
+  state INTO model parameters: every hidden neuron gets a learned constant
+  current `I_bias_j` folded into the membrane update,
+  `v0 = α·v + I_t + noise + I_bias_j` — exactly ideas.md's
+  `+ I_bias_j − b_j(t)·z_j(t)` form (the subtractive `−β·a·z` reset term is
+  the existing ALIF threshold machinery; the additive learned `+ I_bias_j`
+  is the new parameter). The bias is ALWAYS applied — the buffer exists
+  from engine construction, is persisted with the model (savefile v4,
+  section 8), survives every reset and is written back on every save — so
+  a score built on it survives state resets and cold boots. Only
+  LEARNING it is gated: `--learn-bias on` lets e-prop grow it via
+  `ΔI_bias_j = −eta/T · mean over streams Σ_t C_j·ψ_j` (the bias's
+  eligibility is just the spike pseudo-derivative ψ_j — a bias has no
+  presyn trace to trace), driven by the same per-neuron learning signal
+  `C_j` (feedback broadcast + rate regulariser) the hidden weights use. A
+  fresh model starts at all zeros: with the default `--learn-bias off`
+  the trajectory is bit-identical to the pre-B3 engine (`+ 0.0`
+  identity), run/chat/generate never learn the bias further (they run
+  with the file's saved values), and the train banner prints
+  `bias: I_bias always applied (learning on|off; learn gate --learn-bias)`.
+  `--reset-every`/`--reset-jitter`/`--burn-in` compose with it: reset
+  windows clear the volatile state (the bias deliberately survives) and
+  the burn-in mask keeps the data gradient out of the re-warm-up
+  while the regularizer drift on the bias stays bounded (contract test
+  T19).
 - Fixed neuron constants (NOT flags): τ_m = 20 ms, γ_pd = 0.3, dt = 1 ms,
   v_th = 1.0, readout integrator τ_out = 20 ms, rate EMA τ_r = 100 ms.
 - `--load`: the file wins — see "Persistence & load semantics" below.
@@ -305,6 +380,14 @@ once per engine.
   (τ_a, β, alif fraction, refractory, r_target, fb_scale, and λ via meta)
   come from the file. The train-mode neuron flags configure only fresh
   `--hidden` builds.
+- NOT persisted (P7 B2): `--noise-std` (train-schedule value, `--seed`
+  class) — a resumed/reloaded run uses the CLI's current value; 0 (the
+  default) is the exact zero path.
+- NOT persisted (P7 B3): the `--learn-bias` GATE (train-schedule flag,
+  same `--noise-std` class — run/chat/generate always run with learning
+  off). The bias VALUES themselves ARE persisted (savefile v4, section 8,
+  zeros for fresh/legacy models), so a learned bias travels with the file
+  and survives every reset.
 - CLI learning rates reach a loaded model only when its meta is
   schedule-agnostic: if `meta.eta == 0.0 && meta.eta_out == 0.0`, the CLI
   `--eta`/`--eta-out`/`--lambda-reg` are stamped in (learn windows otherwise
@@ -352,7 +435,7 @@ the same network, resumed.
 
 ## Savefile format
 
-`*.lsnn` (little endian): magic `"LSNNMODL"`, u32 version = **3**, u32 JSON
+`*.lsnn` (little endian): magic `"LSNNMODL"`, u32 version = **4**, u32 JSON
 header length, then the header JSON — topology (`input/hidden[]/readout`,
 `dt_ms`, ALIF/tau/beta/gamma hyperparams, `r_target` and per-block
 `{kind,rows,cols}` list), meta (`steps_trained`, `eta`, `eta_out`,
@@ -368,40 +451,69 @@ regenerate the model), and the optional state sections `4` = `NEUR` (as
 **u32** words — the refractory counter and the pad lane are integers, so a
 float round-trip would corrupt them), `5` = `Y`, `6` = `X1IN`, `7` = `EPSA`
 (all f32). The four state sections are present **all-or-nothing** and must
-agree with the header's `state` object.
+agree with the header's `state` object. **Version 4 (P7 B3)** adds the
+learnable hidden bias: section `8` = `HBIAS` (f32, one entry per hidden
+neuron) is **always written** in v4 files (even all-zeros, appended after
+the state sections in id order) and a v4 file without it is rejected as
+corruption; version-3 files (which legitimately lack it) load with the
+hidden bias filled at **zeros** (the pre-B3 identity), and a section id 8
+inside a version < 4 file is rejected the same way v2 rejects ids 4..7.
 
 Strict loader (schema, counts, duplicates, trailing bytes, non-finite
-floats); models load onto ANY matching engine. Byte-level contract:
-`validate()` requires exactly 256 input channels and a 256-way readout.
-Version-2 files (parameters only, no state) still load — they simply carry
-no state, so such a reload stays a cold boot.
+floats incl. section 8); models load onto ANY matching engine. Byte-level
+contract: `validate()` requires exactly 256 input channels and a 256-way
+readout. Version-2 files (parameters only, no state) still load — they
+simply carry no state, so such a reload stays a cold boot; version-3 files
+load with a zero hidden bias.
 
 ## Tests
 
-`cargo test` runs four suites (**176** dev-binary tests after chat mode:
-55 unit (was 54; +`chat_flagset_matches_run`, and `run_help_contains_table`
-extended in place) + 47 CPU contract + 61 GPU contract + 13 CLI e2e =
-10 run-mode + 3 chat; plus the temporary batch-control investigation
-harness — one validation run, ~400 s on this machine. Honesty note: the
+`cargo test` runs four suites (**206** dev-binary tests after P7 B3:
+66 unit (was 58; +`p7b3_learn_bias_parse_default_and_governance`, plus the
+7 new savefile v4/section-8 tests which compile into the unit binary via
+`src/savefile.rs`'s cfg(test) mod; `defaults_match_contract` and
+`run_help_contains_table` were extended in place for `--learn-bias`)
++ 54 CPU contract (was 47; +7 savefile v4/section-8 tests)
++ 71 GPU contract (was 63; +7 savefile + `t19_learnable_hidden_bias`)
++ 15 CLI e2e = 12 run-mode (was 11; B3's `o_train_learn_bias_smoke`) + 3
+chat; plus the temporary batch-control
+investigation harness (1, re-validated on the B2 build: the zeroed noise payload is
+byte-neutral across b1/b8/b32; ~400 s on this machine; re-run green on the B3
+build). Honesty note: the
 pre-P6 headline ("219 tests, two harnesses") could not be reproduced as
-per-binary observable counts on this working copy (55+47+61+10 = 173
-dev-binary + 1 harness); a headline number that does not decompose into
+per-binary observable counts on this working copy (66+54+71+15 = 206
+dev-binary + 1 harness); a headline number that does not
+decompose into
 the harness totals was replaced by these observable ones rather than kept
 uncritically):
-CPU contract (rng streams + salts, topology packing/validate incl. 3-layer
+CPU contract (rng streams + salts incl. the P7 B2 SALT_NOISE registry note, topology
+packing/validate incl. 3-layer
 asymmetric and u32-carry guard, byte-level 256-in/256-out validation pin,
 savefile roundtrip incl. cross-topology loading and corrupt-file rejection,
 `r_target` persistence, RFC 8259 leading-zero + `f32bits:` marker strictness,
 atomic save, JSON f32 bit-exactness, flag/baseline unit tests incl. the
-chat/run flagset-equality pins), GPU contract
-T3–T16 (determinism, frozen bit-identity, learning moves weights +
+chat/run flagset-equality pins and the `--learn-bias` boolean/governance pins),
+GPU contract
+T3–T19 (determinism, frozen bit-identity, learning moves weights +
 reproduces bit-exactly, save/load identity, batch equivalence, state
 snapshot invariants incl. z∈{0,1}, ψ∈[0,γ/vth], partial windows, shader
 drift guard, batch-major LJ rows (T12), per-layer dispatch on [512,2048]
 (T13), reduce-kernel batch-mean on the real GPU rig incl. b1-vs-b4
 identity (T14), engine-level end-to-end batch invariance of the learned
 weights (T15), learned-bias-preserving reset (T8b), full-state round-trip
-as a warm start (T16)) and CLI e2e (13 tests: the 10 run-mode ones —
+as a warm start (T16), burn-in masking + in-training resets (T17), and
+T18 seeded state noise: identical noise runs byte-identical (weights +
+tapes), noise vs noise-free final W differ, finite losses with noise on,
+the noise_std = 0 zero path bit-identical to the legacy behaviour (the
+all-zero payload upload is `v0 + 0.0`), and masked burn-in windows keep
+their losses at exactly 0.0 with the noise flowing while the following
+window's W movement differs from the no-noise control; T19 learnable
+hidden bias: learn-on runs move IBIAS off zero + are bit-identical across
+W+WOUT+bias+IBIAS, learn-off runs keep IBIAS at zeros + zero-path
+byte-identity, masked windows freeze WOUT/BIAS with the bias inside the
+clamped regularizer bound, and the v4 save→load roundtrip is bit-exact
+with the spliced-v3 fixture loading zeros) and CLI e2e (15 tests: the 12 run-mode
+ones —
 train → save → run REPL with learning → generate, mode-governance exit
 codes, position-independent --help, no-model-file-without-save, ring
 streaming past the corpus end, corpus-smaller-than-one-window-span +

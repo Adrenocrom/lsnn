@@ -69,6 +69,16 @@ fn defaults_match_contract() {
     assert!(!f.allow_big);
     assert!(f.learn_runtime, "run learns by default");
     assert!(f.state_runtime, "the full network state travels with the model");
+    // P7 defaults: no burn-in masking and no in-training resets — the
+    // default flag set keeps the training trajectory bit-identical.
+    assert_eq!(f.burn_in, 0);
+    assert!(f.reset_every.is_none());
+    assert!(f.reset_jitter.is_none());
+    // P7 B2 default: state noise off (0.0 = the exact zero path).
+    assert_eq!(f.noise_std, 0.0);
+    // P7 B3 default: hidden-bias LEARNING off (the IBIAS buffer still
+    // exists + applies all-zeros ⇒ the bit-exact pre-B3 trajectory).
+    assert!(!f.learn_bias, "hidden-bias learning off by default");
 }
 
 #[test]
@@ -315,6 +325,165 @@ fn chat_flagset_matches_run() {
     .is_ok());
 }
 
+// ---- P7 B1: burn-in / reset flags (train-only) ---------------------------
+
+#[test]
+fn p7_flags_parse_defaults_and_values() {
+    // Defaults: burn-in 0 (no-op), no resets, no jitter, noise off.
+    let f = parse_ok(&[]);
+    assert_eq!(f.burn_in, 0);
+    assert!(f.reset_every.is_none());
+    assert!(f.reset_jitter.is_none());
+    assert_eq!(f.noise_std, 0.0);
+    // Values parse.
+    let f = parse_ok(&["--burn-in", "4", "--reset-every", "10", "--reset-jitter", "3"]);
+    assert_eq!(f.burn_in, 4);
+    assert_eq!(f.reset_every, Some(10));
+    assert_eq!(f.reset_jitter, Some(3));
+    // --burn-in 0 is valid (= the no-op default).
+    let f = parse_ok(&["--burn-in", "0"]);
+    assert_eq!(f.burn_in, 0);
+    // P7 B2: --noise-std parses positive floats... and FRACTIONAL values
+    // of all shapes (the noise amplitudes live at 1e-3..1 scale).
+    let f = parse_ok(&["--noise-std", "0.05"]);
+    assert_eq!(f.noise_std, 0.05);
+    let f = parse_ok(&["--noise-std", "1"]);
+    assert_eq!(f.noise_std, 1.0);
+    let f = parse_ok(&["--noise-std", "2.5e-3"]);
+    assert_eq!(f.noise_std, 2.5e-3);
+    // ... and --noise-std 0 is EXPLICITLY accepted (the no-op default is a
+    // legitimate user choice — the engine must run its zero path, never
+    // error on it).
+    let f = parse_ok(&["--noise-std", "0"]);
+    assert_eq!(f.noise_std, 0.0);
+    let f = parse_ok(&["--noise-std", "0.0"]);
+    assert_eq!(f.noise_std, 0.0);
+}
+
+#[test]
+fn p7_governance_train_only_flags() {
+    // --burn-in / --reset-every / --reset-jitter / --noise-std are
+    // train-only (P7 + B2): run/chat/generate reject all four.
+    for flag in [
+        ["--burn-in", "2"],
+        ["--reset-every", "4"],
+        ["--reset-jitter", "1"],
+        ["--noise-std", "0.1"],
+    ] {
+        let name = flag[0];
+        assert!(
+            mode_err(Mode::Run, &flag).starts_with(&format!("{name} is not valid in run mode")),
+            "{name} must be a governance error in run mode"
+        );
+        assert!(
+            mode_err(Mode::Chat, &flag).starts_with(&format!("{name} is not valid in chat mode")),
+            "{name} must be a governance error in chat mode"
+        );
+        assert!(
+            mode_err(Mode::Generate, &flag)
+                .starts_with(&format!("{name} is not valid in generate mode")),
+            "{name} must be a governance error in generate mode"
+        );
+    }
+    // The train-mode flags still parse (their values were pinned above).
+    assert!(parse_ok(&["--burn-in", "2"]).burn_in == 2);
+    assert!(parse_ok(&["--reset-every", "4"]).reset_every == Some(4));
+    assert!(parse_ok(&["--reset-jitter", "1", "--reset-every", "5"]).reset_jitter == Some(1));
+    assert!(parse_ok(&["--noise-std", "0.1"]).noise_std == 0.1);
+}
+
+#[test]
+fn p7_flag_validation_ranges() {
+    // --reset-every needs K >= 1.
+    assert_eq!(
+        parse_err(&["--reset-every", "0"]),
+        "--reset-every must be >= 1, got 0"
+    );
+    // --reset-jitter needs J < K.
+    assert_eq!(
+        parse_err(&["--reset-every", "4", "--reset-jitter", "4"]),
+        "--reset-jitter must be < --reset-every (got J 4 >= K 4)"
+    );
+    assert_eq!(
+        parse_err(&["--reset-every", "2", "--reset-jitter", "9"]),
+        "--reset-jitter must be < --reset-every (got J 9 >= K 2)"
+    );
+    // --reset-jitter requires --reset-every.
+    assert!(parse_err(&["--reset-jitter", "2"]).contains("requires --reset-every"));
+    // P7 B2: --noise-std must be finite >= 0 (0 explicitly accepted — the
+    // default is a legitimate user choice; NaN is a bare word that f32
+    // parsing rejects, but inf parses and must be a usage error).
+    assert_eq!(
+        parse_err(&["--noise-std", "-0.5"]),
+        "--noise-std must be finite >= 0, got -0.5"
+    );
+    assert!(parse_err(&["--noise-std", "inf"]).contains("must be finite >= 0"));
+    // (Rust's f32 parser ACCEPTS "NaN"/"inf" spellings, so NaN reaches the
+    // finite check instead of the parse error.)
+    assert_eq!(
+        parse_err(&["--noise-std", "NaN"]),
+        "--noise-std must be finite >= 0, got NaN"
+    );
+    assert_eq!(
+        parse_err(&["--noise-std", "-inf"]),
+        "--noise-std must be finite >= 0, got -inf"
+    );
+    // "-0" parses to NEGATIVE ZERO, which is numerically == 0.0 — the same
+    // convention as --eta's `>= 0` check accepts it, and the engine's
+    // zero-path gate (`noise_std <= 0.0` in build_noise_buffer) treats it
+    // exactly like 0.0 (no draws, all-zero payload). Pinned as accepted.
+    assert_eq!(parse_ok(&["--noise-std", "-0"]).noise_std, 0.0);
+}
+
+// ---- P7 B3: the --learn-bias flag (train-only boolean on|off) ------------
+
+#[test]
+fn p7b3_learn_bias_parse_default_and_governance() {
+    // Default: learning off (the bias buffer still exists + applies).
+    let f = parse_ok(&[]);
+    assert!(!f.learn_bias);
+    // The boolean pattern mirrors --learn / --state: literal on|off value.
+    let f = parse_ok(&["--learn-bias", "on"]);
+    assert!(f.learn_bias);
+    let f = parse_ok(&["--learn-bias", "off"]);
+    assert!(!f.learn_bias);
+    // Any other value is a usage error with the conventional message shape.
+    assert_eq!(
+        parse_err(&["--learn-bias", "maybe"]),
+        "--learn-bias expects on|off, got 'maybe'"
+    );
+    // Missing value (the flag-swallow guard reports the next flag).
+    assert!(parse_err(&["--learn-bias", "--eta"]).contains("needs a value"));
+    // Governance: train-only (run/chat/generate reject it; the message
+    // names the mode's accepted list).
+    assert!(
+        mode_err(Mode::Run, &["--learn-bias", "on"])
+            .starts_with("--learn-bias is not valid in run mode"),
+        "--learn-bias must be a governance error in run mode"
+    );
+    assert!(
+        mode_err(Mode::Chat, &["--learn-bias", "on"])
+            .starts_with("--learn-bias is not valid in chat mode"),
+        "--learn-bias must be a governance error in chat mode"
+    );
+    assert!(
+        mode_err(Mode::Generate, &["--learn-bias", "on"])
+            .starts_with("--learn-bias is not valid in generate mode"),
+        "--learn-bias must be a governance error in generate mode"
+    );
+    assert!(
+        parse_flags(
+            &["--learn-bias", "off"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>(),
+            Mode::Train,
+        )
+        .is_ok(),
+        "--learn-bias must parse in train mode"
+    );
+}
+
 #[test]
 fn hidden_list_parses() {
     // The list is parsed once in the validation pass; `Flags::hidden` now
@@ -370,6 +539,33 @@ fn run_help_contains_table() {
         crate::USAGE_SHORT.contains("modes: train, run, chat, generate"),
         "USAGE_SHORT must list chat:\n{}",
         crate::USAGE_SHORT
+    );
+    // P7: the train-only burn-in/reset flags are documented in the flag
+    // table, including the accepted no-op governance choice.
+    assert!(usage.contains("--burn-in B"));
+    assert!(usage.contains("--reset-every K"));
+    assert!(usage.contains("--reset-jitter J"));
+    assert!(
+        usage.contains("accepted no-op"),
+        "usage must document that --burn-in alone is an accepted no-op:\n{usage}"
+    );
+    // P7 B2: --noise-std documented (default off, accepted 0 no-op).
+    assert!(usage.contains("--noise-std S"));
+    assert!(
+        usage.contains("default 0.0 = off"),
+        "usage must document the --noise-std default:\n{usage}"
+    );
+    // P7 B3: --learn-bias documented (boolean on|off value style, default
+    // off, train-only, per ideas.md's parameter-vs-state rationale).
+    assert!(usage.contains("--learn-bias on|off"));
+    assert!(
+        usage.contains("default off"),
+        "usage must document the --learn-bias default:\n{usage}"
+    );
+    assert!(
+        usage.contains("learnable hidden bias")
+            || usage.contains("bias current I_bias"),
+        "usage must carry the I_bias rationale:\n{usage}"
     );
 }
 

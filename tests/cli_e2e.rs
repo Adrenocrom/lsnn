@@ -494,6 +494,225 @@ fn i_train_one_byte_corpus() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// P7 B1 e2e smoke: train with `--reset-every 2 --burn-in 4` (window 8):
+/// resets land after 1-based windows 2, 4 and 6, so windows 3 and 5 are the
+/// MASKED (burn-in) windows — their 4 masked steps score nowhere (the
+/// `train done` bytes counter drops 2·4 of 48 slots). The pinned signals:
+/// one `reset:` line per reset point, only the scheduled number of them,
+/// exit 0 and a saved model. Also pins `--burn-in` alone accepted (no-op)
+/// and `--reset-jitter` without `--reset-every` a usage error (exit 2,
+/// message names the requirement).
+#[test]
+fn n_train_reset_burnin_smoke() {
+    // Governance class (CPU-only, no GPU needed): jitter without every.
+    let dir = temp_dir("jitteronly");
+    let corpus = dir.join("corpus.txt");
+    std::fs::write(&corpus, "abcabcabc".repeat(8)).unwrap();
+    let (code, out) = run(
+        &[
+            "train",
+            "--source",
+            corpus.to_str().unwrap(),
+            "--hidden",
+            "16,16",
+            "--reset-jitter",
+            "1",
+            "--steps",
+            "2",
+        ],
+        None,
+    );
+    assert_eq!(code, 2, "jitter without every must be a usage error:\n{out}");
+    assert!(
+        out.contains("--reset-jitter requires --reset-every"),
+        "the usage error must name the missing --reset-every:\n{out}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // --burn-in alone: accepted no-op (exit 0 or a GPU-dependent runtime
+    // path — parse/validation must accept it either way, so the absence
+    // of the usage error is the pin; the run itself soft-skips without an
+    // adapter).
+    let dir = temp_dir("burninonly");
+    let corpus = dir.join("corpus.txt");
+    std::fs::write(&corpus, "abcabcabc".repeat(8)).unwrap();
+    let model = dir.join("m.lsnn");
+    let (code, out) = run(
+        &[
+            "train",
+            "--source",
+            corpus.to_str().unwrap(),
+            "--hidden",
+            "16,16",
+            "--window",
+            "8",
+            "--steps",
+            "2",
+            "--burn-in",
+            "4",
+            "--save",
+            model.to_str().unwrap(),
+            "--seed",
+            "7",
+        ],
+        None,
+    );
+    assert!(
+        !out.contains("--burn-in is not valid"),
+        "--burn-in must be accepted in train mode:\n{out}"
+    );
+    if skipped(code, &out) {
+        eprintln!("SKIP e2e n: no GPU adapter");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    assert_eq!(code, 0, "burn-in alone must run as an accepted no-op:\n{out}");
+    assert!(model.exists(), "model file not created:\n{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // The full reset + burn-in schedule on the real binary.
+    let dir = temp_dir("resetburn");
+    let corpus = dir.join("corpus.txt");
+    std::fs::write(&corpus, "abcabcabc".repeat(8)).unwrap();
+    let model = dir.join("m.lsnn");
+    let (code, out) = run(
+        &[
+            "train",
+            "--source",
+            corpus.to_str().unwrap(),
+            "--hidden",
+            "16,16",
+            "--window",
+            "8",
+            "--steps",
+            "6",
+            "--reset-every",
+            "2",
+            "--burn-in",
+            "4",
+            "--save",
+            model.to_str().unwrap(),
+            "--seed",
+            "7",
+        ],
+        None,
+    );
+    if skipped(code, &out) {
+        eprintln!("SKIP e2e n (schedule): no GPU adapter");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    assert_eq!(code, 0, "reset + burn-in training failed:\n{out}");
+    assert!(
+        out.contains("train done: windows 6"),
+        "all 6 windows must run:\n{out}"
+    );
+    // One `reset:` line per reset point: K = 2 over 6 windows resets after
+    // 1-based windows 2, 4 and 6 (= 3 resets; the masked windows are the
+    // ones AFTER a reset: windows 3 and 5 burn in with B = 4, window 1
+    // runs plain). The per-window acc/loss lines for masked windows show
+    // the 0-loss masked slots dropped from the metrics (bytes 40 =
+    // 48 − 2·4 masked slots in "train done").
+    assert_eq!(
+        out.matches("reset: network state cleared").count(),
+        3,
+        "exactly the scheduled resets must print (K=2, 6 windows):\n{out}"
+    );
+    assert!(
+        out.contains("model saved:"), "model must be saved:\n{out}"
+    );
+    assert!(model.exists(), "model file not created:\n{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// P7 B3 e2e smoke: `train --learn-bias on` → save → `run --load` consumes a
+/// line. Pins exit 0 everywhere, the banner's bias line, the model file
+/// round-trips (run exits 0 with learning on) and the run-mode banner of the
+/// loaded v4 model. Soft-skips without a GPU adapter like the other e2e
+/// tests (the bias learn itself is contract-tested on the engine by T19).
+#[test]
+fn o_train_learn_bias_smoke() {
+    let dir = temp_dir("learnbias");
+    let corpus = dir.join("corpus.txt");
+    std::fs::write(&corpus, "abcabcabc".repeat(8)).unwrap();
+    let model = dir.join("m.lsnn");
+    let (code, out) = run(
+        &[
+            "train",
+            "--source",
+            corpus.to_str().unwrap(),
+            "--hidden",
+            "16,16",
+            "--window",
+            "8",
+            "--steps",
+            "6",
+            "--learn-bias",
+            "on",
+            "--save",
+            model.to_str().unwrap(),
+            "--seed",
+            "7",
+        ],
+        None,
+    );
+    // The flag must parse/validate in train mode BEFORE any engine work.
+    assert!(
+        !out.contains("--learn-bias is not valid"),
+        "--learn-bias must be accepted in train mode:\n{out}"
+    );
+    assert!(
+        !out.contains("--learn-bias expects"),
+        "--learn-bias on must parse as the boolean value:\n{out}"
+    );
+    if skipped(code, &out) {
+        eprintln!("SKIP e2e o: no GPU adapter");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    assert_eq!(code, 0, "learn-bias training failed:\n{out}");
+    assert!(
+        out.contains("bias: I_bias always applied (learning on; learn gate \
+                      --learn-bias)"),
+        "the train banner must carry the bias line:\n{out}"
+    );
+    assert!(out.contains("train done: windows 6"), "all 6 windows must run:\n{out}");
+    assert!(out.contains("model saved:"), "model must be saved:\n{out}");
+    assert!(model.exists(), "model file not created:\n{out}");
+
+    // The saved v4 model round-trips through run mode with learning ON:
+    // run --load consumes one line, exits 0 (the IBIAS section loads into
+    // the engine; learning of the bias stays off in run mode by contract).
+    let (code, out) = run(
+        &[
+            "run",
+            "--load",
+            model.to_str().unwrap(),
+            "--window",
+            "8",
+            "--save",
+            dir.join("unused-bias.lsnn").to_str().unwrap(),
+        ],
+        Some("abc\n/quit\n"),
+    );
+    if skipped(code, &out) {
+        eprintln!("SKIP e2e o (run): no GPU adapter");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    assert_eq!(code, 0, "run --load of the learn-bias model failed:\n{out}");
+    assert!(
+        out.contains("loaded:"),
+        "run must load the v4 model:\n{out}"
+    );
+    assert!(
+        has_tape_line(&out),
+        "run must consume the line and print a tape:\n{out}"
+    );
+    assert!(out.contains("run done:"), "missing summary:\n{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Extract the "steps_trained N" counter of the LAST `/stats` line (the
 /// banner's "loaded: … (steps_trained N)" line is older, so the reverse
 /// scan finds the `/stats` line first).

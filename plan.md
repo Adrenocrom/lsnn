@@ -39,11 +39,15 @@ corpus training. `run` mode trains while running with batch size 1.
   COPY_SRC — wgpu 30 rule). (b) *stream batch* B (--batch, default 1): independent streams share
   weights; per-batch ΔW staged then reduced via sum over b (no f32 atomics in WGSL).
   `run` mode: B=1, T=line bytes (online learning). Weights updated only in the reduce/apply pass.
-- **Savefile** (`*.lsnn`): magic `LSNNMODL`, u32 version=2, u32 hdr_len, JSON header
+- **Savefile** (`*.lsnn`): magic `LSNNMODL`, u32 version=4 (P7 B3; the
+  module contract below carries the authoritative v4 section list), u32
+  hdr_len, JSON header
   `{topology:{input,hidden[],readout,dt_ms,alif_fraction,refrac_steps,tau_m_ms,tau_a_ms,beta,
   gamma_pd,fb_scale,r_target,blocks:[{kind,rows,cols}]}, meta:{steps_trained,eta,eta_out,lambda_reg,batch,
   window,created}}`, then sections `[u32 id][u32 count][f32...]`:
-  0=W(packed in block order) 1=Wout 2=bias 3=FB([readout][hidden_total] row-major). Loader rebuilds ANY topology from header.
+  0=W(packed in block order) 1=Wout 2=bias 3=FB([readout][hidden_total] row-major)
+  4=NEUR 5=Y 6=X1IN 7=EPSA (full network state, P6/v3, all-or-nothing)
+  8=HBIAS (P7 B3, always written in v4 files). Loader rebuilds ANY topology from header.
 
 ## Module contracts
 - `src/rng.rs`: `SplitMix64` seedable; `next_f32`, `gauss` (Box–Muller). No external crates.
@@ -60,18 +64,34 @@ corpus training. `run` mode trains while running with batch size 1.
     excluded from NEUR state), `layer_table() -> Vec<f32>` per hidden layer [alpha, rho, v_th, gamma_pd]
     (vec4 per layer), `beta_mask() -> Vec<f32>` per hidden neuron, `fb_offsets()`, `out_shape()`.
 - `src/savefile.rs`: `Model { topology, weights: Vec<f32> (packed, block order), wout, bias,
-  fb: Vec<f32>, meta: Meta }`; `Model::save(&Path)`, `Model::load(&Path)` + validation errors.
+  fb: Vec<f32>, hbias: Vec<f32> (P7 B3: the learnable hidden bias, zeros for fresh/legacy
+  models), meta: Meta }`; `Model::save(&Path)`, `Model::load(&Path)` + validation errors.
+  Savefile v4 (`*.lsnn`): magic `LSNNMODL`, u32 version=4, u32 hdr_len, JSON header
+  `{topology:{...}, meta:{...}, state:{...}?}` then sections `[u32 id][u32 count][f32...]`:
+  SEC_WEIGHTS=0=W(packed) 1=WOUT 2=BIAS 3=FB 4=NEUR(u32 words) 5=Y 6=X1IN 7=EPSA
+  8=HBIAS (P7 B3, len=hidden_total; the v4 writer ALWAYS writes it — even all-zeros —
+  after the state sections in id order; v2/v3 files load with hbias = zeros, section
+  id 8 in a version < 4 file is rejected); strict loader (magic/version bounds, strict
+  JSON schema+topology validate, section counts, missing/extra/duplicate/trailing
+  errors, non-finite rejection incl. section 8, all-four-state-sections-present rule
+  — section 8 deliberately NOT part of that all-four rule: it is a parameter section
+  legacy files legitimately lack; v2 files load with state=None).
   `Meta { steps_trained: u64, eta, eta_out, lambda_reg, batch, window, created: String }`.
 - `src/gpu.rs`: `GpuCtx::new()` (pollster::block_on; HighPerformance; log adapter name; limits:
   max_storage_buffers_per_shader_stage ≥ 24). `Engine::new(topology, NeuronParams-hyper, batch,
-  window)`; `Engine::upload_model(&Model)`, `read_model() -> Model`, `reset_state()`,
-  `run_window(&mut self, bytes: &[u8 /*T*B*/], targets: Option<&[u8]>, learn: bool) -> WindowOut
-  { losses: Vec<f32/*T*B*/, pred: Vec<u8/*T*B argmax*/> }`, `snapshot_state() -> Snapshot { neur,
+  window)`; `Engine::upload_model(&Model)`, `read_model() -> Model`, `reset_state()` (P7: also
+  zeroes DELTA; P7 B3: also the DELBIAS scratch, but NEVER IBIAS — a learned parameter),
+  `from_model(model, batch, window, noise_std, noise_seed, learn_bias)` (P7 B2/B3 args;
+  run/chat/generate pass 0.0 / false), `run_window(&mut self, bytes: &[u8 /*T*B*/],
+  targets: Option<&[u8]>, learn: bool)
+  -> WindowOut { losses: Vec<f32/*T*B*/, pred: Vec<u8/*T*B argmax*/> }`,
+  `run_burnin_window(bytes, targets, learn, masks)` (P7 B1: first min(masks, T) steps as
+  NO_TARGET — run.rs/reset-state callers unaffected), `snapshot_state() -> Snapshot { neur,
   delta, y, x1in }` (for tests). Errors: hand-rolled `GpuError` (no anyhow).
 - `src/shaders.wgsl` (single file, include_str!): entry points
   `zero_current, deliver_input, deliver, integrate, readout, loss_delta, learn_signal,
-  trace_input, update_input, update_eprop, update_out, traces, reduce_apply, reduce_out,
-  reduce_bias`. Workgroup 64. Details below.
+  trace_input, update_input, update_eprop, update_out, update_ibias (P7 B3), traces,
+  reduce_apply, reduce_out, reduce_bias, reduce_ibias (P7 B3)`. Workgroup 64. Details below.
 - `src/train.rs`: corpus load (read_to_string → bytes; reject invalid UTF-8), window loop
   (B streams = strided slices), learn=true, log per window: step, loss mean, byte-accuracy,
   η, W-drift L1; periodic + final `Model::save` (--save default `model.lsnn`).
@@ -97,14 +117,59 @@ target][pad]); 2 LOSS (f32, **dynamic offset**, stride 256 B: loss per batch ele
 16 CUR (per hidden neuron/batch input current); 5 W; 6 DELW (per batch × synapse, W-packed); 7 EPSA
 (per batch × synapse, W-packed); 8 LJ (per hidden neuron/batch); 9 DELTA (256/batch); 10 Y
 (256/batch persistent); 11 WOUT (out_rows×256? layout [k out][j presyn hidden-last]); 12 DELWOUT
-(batch × out-syn); 13 BIASBUF ([256 bias][256*batch delbias]); 18 X1IN (256/batch);
+(batch × out-syn); 13 BIASBUF ([256 bias][256*batch delbias]); 18 X1IN (256/batch).
+P7 B2 state noise: 21 NOISE (**read-only** storage, NOT dynamic — rows are indexed by the kernel)
+= per-window payload [window][hidden_total] f32, row t = the noise current for step t of every
+hidden neuron (one noise field per STEP; batch streams share the row). The buffer is allocated +
+queued-zero-filled in Buffers::new (never empty ⇒ naga's non-empty-storage rule holds) but its
+CONTENT is host-derived per window: `Engine::build_noise_buffer(steps, window_index)` derives
+`SplitMix64::new(salt(salt(seed, SALT_NOISE), window_index))` (SALT_NOISE = 0x5EED_0006, the next
+unused SALT_* value) and fills Box–Muller pairs × noise_std; `encode_window` uploads it once per
+window before the steps (single choke point ⇒ the noise flows through plain windows, frozen
+windows AND run_burnin_window masked windows — the perturbation hits the DYNAMICS, target masking
+only affects the loss math, which host_outputs keeps verbatim). ZERO PATH (documented choice):
+--noise-std 0 consumes no rng draws and uploads an all-zero payload (the +0.0 f32 identity) on the
+SAME code path as every other run — chosen over unbinding/no-binding so the kernel can never read
+uninitialized storage and every run traverses identical command streams (v0 + 0.0 is bit-exact for
+finite v0; the pre-B2 T3/T4/T6/T7 pins stayed green unchanged). Payload length follows the
+DISPATCHED window length (run_window_steps partial steps read only row t < steps; a full W-length
+payload would be an out-of-bounds queue write). Batching note: with B > 1 every stream reads the
+same (t, neuron) sample — the noise field is per step, not per (stream, neuron).
 3→both STEPDATA+LOSS dyn offsets = t*256 in the same set_bind_group call.
+P7 B3 learnable hidden bias (LEARNED-PARAMETER pattern, the deliberate
+opposite of the NOISE per-window-payload pattern — a per-window host-refreshed
+buffer must never hold learned state): 22 IBIAS (rw f32, n_hidden_total entries,
+ONE PER HIDDEN NEURON — the learned current I_bias_j; owned by Buffers::new,
+initial content = model.hbias, persisted in savefile section 8, NEVER zeroed by
+reset_state) and 23 DELBIAS (rw f32, n_hidden_total × batch, batch-major = the
+LJ layout; per-step gradient scratch like DELW, zeroed by reset_state).
+`integrate` reads `IBIAS[info.x + j]` on the `v0` line AFTER the noise term
+(owner-commented): `v0 = alpha·v + CUR + NOISE[...] + IBIAS[...]`. `update_ibias`
+(P5, after update_out, GATED by --learn-bias) accumulates per stream
+`DELBIAS[g] = LJ[g] · ψ_j` (g = b·hidden_total + j) — ψ from NEUR (P1), LJ from
+learn_signal (P4; includes the rate regularizer, so the bias rides the same
+legitimate masked-window path W rides). `reduce_ibias` (P8, after reduce_bias,
+same gate) applies `ΔI_bias_j = −(eta/T)·mean_b DELBIAS[:,j]` with the SAME
+clamp style as reduce_apply (±0.05 per-window update, ±8 range; fixed batch
+order, /f32(P.batch), no atomics).
+Masked-window contract (verified in the kernel + T19): on NO_TARGET steps
+loss_delta leaves DELTA untouched (δ-path gradient cold) and update_out/
+reduce_out/reduce_bias see delbias = δ = 0 ⇒ WOUT + readout BIAS bit-frozen;
+learn_signal still writes LJ = 0·FB + λ·(rate − r_target) — the rate term is
+real on masked steps (integrate ran) — so reduce_apply DOES move hidden W
+slightly on masked steps (T17 (v) comment pins the same fact) and, with
+--learn-bias on, update_ibias/reduce_ibias move IBIAS through the identical
+rate-term path (≈ 1e-9/window on the T19 fixture; exactly zero iff every
+rate == r_target). WOUT/BIAS frozen ⇒ the DATA gradient cannot leak; the
+drift is the honest target-independent regularizer prior.
 Unbound staging: STAGE_Y (MAP_READ|COPY_DST, window*batch*256 f32), STAGE_LOSS (window*batch f32) —
 sized ONCE at construction (predlm lesson: MAP_READ cannot be COPY_SRC; no regrow via migrate).
 Per-step pass order (separate compute passes ⇒ ordering):
   P0 zero_current | deliver_input (gather W_in[j*256+cur_byte]) | deliver (kinds 1..3, reads
      z^{t-1} from NEUR)
-  P1 integrate per hidden layer (writes z^t, psi^t, v, a, rate)
+  P1 integrate per hidden layer (writes z^t, psi^t, v, a, rate) — the ONLY noise touchpoint:
+     `v0 = alpha · v + CUR + NOISE[t·n_hidden_total + j]` (P7 B2; the first add beyond the
+     pre-P2 file structure — see the Phases P7 note)
   P2 readout (kinds 4/5 accumulate Σ Wout·z^t, then y = kappa*y + sum; writes Y)
   P3 loss_delta (reads STEPDATA targets dyn slot; softmax; DELTA, LOSS[slot])
   P4 learn_signal per layer (LJ = Σ_k FB[k][j]*δ + lambda_reg*(r_target - rate_j) — SIGN: store
@@ -132,7 +197,29 @@ FB gauss(0,1)*fb_scale. Init on host, uploaded once.
   T7 batch equivalence of frozen losses (B=2 elementwise == two frozen B=1 runs); T8 snapshot pins:
   z∈{0,1}, psi∈[0, gamma_pd/v_th], rate≥0, all finite; T9 e2e CLI: train tiny corpus → save →
   `run --load` consumes line with learning ON (drift>0) and prints tape; `generate --load` emits
-  len bytes.
+  len bytes; T17 burn-in masking + in-training resets: masked (NO_TARGET) step losses are exactly
+  0.0 while real-step losses are ≥ 0, weights move, the burn-in run's final W differs byte-wise
+  from a no-burn-in no-reset run with the same seed, and two identical runs are byte-identical.
+  T18 state noise (`--noise-std`, P7 B2): two identical noise runs (same seed, noise_std > 0)
+  are byte-identical in final weights AND output tapes; a noise run's final W differs byte-wise
+  from the same-seed noise-free run; all losses stay finite with noise on (learn=true); the ZERO
+  PATH is bit-identical (noise_std = 0 outputs equal the same-engine window run twice with the
+  noise machinery active-but-zeroed, plus an isolated fresh-engine window-0 comparison); masked
+  burn-in windows WITH noise keep every masked loss at exactly 0.0 (the GPU column verbatim) while
+  a following real window's W movement differs from the no-noise control (STRONG form: the noise
+  provably perturbed the masked-window dynamics and the loss math stayed intact).
+  T19 learnable hidden bias (`--learn-bias`, P7 B3): with learning ON the IBIAS moves off its
+  all-zero init over training (L1 ≫ ulp), all losses stay finite, and two identical runs are
+  bit-identical across every learned buffer (W + WOUT + readout bias + IBIAS); with the default
+  (off) the IBIAS stays exactly zeros while W still moves (a REAL learn run — not a frozen one),
+  and two identical learn-bias-off runs are bit-identical (the zero path = the pre-B3 legacy
+  trajectory, all-zeros IBIAS upload + `+ 0.0` identity); a fully masked NO_TARGET window after
+  a reset keeps WOUT + readout BIAS bit-frozen while IBIAS stays within the clamped
+  regularizer bound (T × CLAMP_DW — the rate term is the ONLY error factor a mask leaves
+  standing, verified in learn_signal) and its losses stay exactly 0.0; save→load of a
+  learn-bias model is bit-exact (v4 + section 8) and a hand-spliced v3 fixture (v4 bytes
+  minus section 8, version word 4→3) loads with hbias = all zeros (e2e mirror:
+  `o_train_learn_bias_smoke`).
 
 ## Phases
 - [x] P0 planning + contracts (this file)
@@ -152,6 +239,93 @@ FB gauss(0,1)*fb_scale. Init on host, uploaded once.
       plus the batch-control harness run (1) — see the P6 notes below for the design
       (learning on user bytes only), the no-echo/no-train-on-reply rationale, the
       MAX_REPLY_BYTES const and the seam/EOF-fragment stream semantics.
+- [ ] P7: state-independence of score — burn-in masking, training resets, noise,
+      learnable hidden bias (source of truth: ideas.md diagnosis). Sub-items
+      B1..B5; B3 bumped the savefile to v4 (see the Phases note and the
+      "Module contracts" savefile line).
+  - [x] B1 (2026-12-08): burn-in masking + in-training randomized resets — train flags
+        `--burn-in B` (default 0 = off; B without --reset-every is an ACCEPTED NO-OP)
+        and `--reset-every K`/`--reset-jitter J` (K >= 1, J < K; deterministic
+        SplitMix64 ±J interval jitter from the training rng stream, salt 0x5EED_0005).
+        CPU-side only (no shader change): each in-training reset calls the chat-/reset
+        engine API `reset_state()` (extended to also zero DELTA), re-baselines the
+        drift with a fresh `read_model()` — ordering pinned in "GPU layout" — then
+        runs the NEXT window via the new `Engine::run_burnin_window(bytes, targets,
+        learn, masks)`, whose first `min(B, T)` steps are uploaded as NO_TARGET
+        (u32::MAX; loss 0, DELTA untouched, bytes/ring cursor still advance). GPU
+        contract test `t17_burnin_masking_and_resets` ([3,6,3], W = 4, B = 2;
+        masked-step losses == 0.0, real losses >= 0, weights move, burn-in run !=
+        plain run by bytes, identical runs byte-identical).
+  - [x] B2 (2026-12-08): state noise `--noise-std` S (f32, finite >= 0; 0 = off, an
+        explicitly accepted no-op) — deterministic CPU-side per-window Gaussian current
+        noise on the hidden neurons: `build_noise_buffer(steps, window_index)` derives
+        `SplitMix64(salt(salt(seed, SALT_NOISE = 0x5EED_0006), window_index))` Box–Muller
+        pairs × S and `encode_window` uploads the [steps × hidden_total] payload into the
+        new read-only storage binding 21 (NOISE) before the steps — the buffer itself is
+        allocated + zero-filled in Buffers::new, so the default (no upload / std 0) path
+        is the bit-exact all-zeros identity (`v0 + 0.0`; first engine entry
+        `Engine::set_window_noise` at the single encode_window choke point, so plain,
+        frozen and run_burnin_window masked windows all carry the perturbation in their
+        dynamics while host_outputs stays the verbatim loss authority). FIRST NEW STORAGE
+        BINDING + FIRST CHANGE TO THE
+        `integrate` STATE EQUATION beyond P2: `integrate` gains `let t = lane0(gid)` +
+        `v0 = alpha·v + CUR + NOISE[t·n_hidden_total + j]` (one add + one binding,
+        everything else untouched; the P4/P5 review waves edited kernel formulas in place
+        — eligibility/loss/etc. — and added a uniform field, but never a new buffer
+        binding and never a term in the per-step membrane update). GPU contract test
+        `t18_state_noise_seeded_deterministic`
+        ([3,6,3], W = 4, B = 2: identical noise runs byte-identical, noise vs zero W
+        differ, finite losses, zero path bit-identical, masked windows: losses 0.0 with
+        the noise flowing and the following window's W movement noise-dependent).
+  - [ ] B3 learnable hidden bias I_bias (savefile v4, new section id 8)
+  - [x] B3 (2026-12-08): learnable hidden bias I_bias — train flag
+        `--learn-bias on|off` (boolean value style mirroring `--learn`/
+        `--state`; default off; TRAIN-ONLY governance) gates LEARNING of a
+        per-hidden-neuron learned current I_bias_j; the IBIAS buffer
+        (binding 22) always exists, is always APPLIED and is NEVER gated:
+        `integrate` gains the second (and with B2 only third) add on the
+        state line, `v0 = alpha·v + CUR + noise + IBIAS[info.x + j]`
+        (owner-commented; all-zeros IBIAS ⇒ the bit-exact pre-B3 identity,
+        so default flags keep every pre-B3 pin byte-identical). e-prop
+        eligibility of the bias is ψ_j ONLY (a bias has no presyn trace /
+        ε_a multiplier: ∂v0/∂I_bias = 1, the tent factor is the same ψ the
+        DELW kernels multiply), so `update_ibias` (new, after update_out,
+        P5 span = n_hidden_total × batch lanes, gated by --learn-bias)
+        writes `DELBIAS[j,b] = LJ[j,b]·ψ_j` (binding 23 scratch, batch-major
+        LJ layout) and `reduce_ibias` (new, P8 after reduce_bias — the same
+        pass-order place the readout bias learn runs) applies
+        `IBIAS[j] -= clamp((meta.eta/T)·mean_b(DELBIAS), ±0.05)` (reduce_apply's
+        exact coefficient style: the η field the hidden-side learned
+        params use, already divided by T in params_of, and the /f32(batch)
+        mean — masked NO_TARGET steps: LJ's rate-regularizer term
+        λ(rate − r_target) legitimately survives there (δ-path cold), so W
+        AND IBIAS float slightly on masked steps while WOUT/readout BIAS
+        stay bit-frozen — T19 pins the frozen readout pair and the
+        clamped bound on the bias move; T17 (v) already pinned the same
+        regularizer path for W). reset_state() zeroes DELBIAS in the
+        scratch chunk but NEVER IBIAS (a parameter, like the weights).
+        Buffers::new owns both (IBIAS uploaded from model.hbias, DELBIAS
+        zero-filled); upload_model/read_model carry hbias; savefile
+        VERSION 4 (MIN_VERSION/STATE_VERSION stay 2/3, HBIAS_VERSION = 4):
+        the writer ALWAYS appends `SEC_HBIAS: u32 = 8` (even all-zeros, id
+        order 0..3 < 4..7 < 8), the loader rejects a missing section 8 in
+        v4 files, fills zeros for v2/v3 files and rejects section ids > 7
+        in v3 / > 3 in v2 ("section id {id} is not valid in version
+        {version}"); section 8 does NOT join the all-four-state-sections
+        rule (it is a PARAMETER section that legacy files legitimately
+        lack — documented in the layout comment). run/chat/generate
+        construct with learn_bias = false (hbias = the model's saved
+        values or zeros, never learned further). GPU contract test
+        `t19_learnable_hidden_bias` ([3,6,3], W = 4, B = 2: learn-bias on
+        moves IBIAS off zero + identical runs bit-identical across
+        W+WOUT+bias+IBIAS; off: IBIAS stays zeros + zero-path
+        byte-identity; masked window: WOUT/BIAS frozen + IBIAS within the
+        clamped regularizer bound; v4 save→load bit-exact + spliced v3
+        fixture loads zeros; e2e `o_train_learn_bias_smoke`).
+  - [ ] B4 readout dominance instrumentation (||W_rec − W_rec_init|| drift metric vs
+        pinned init)
+  - [ ] B5 ideas.md probe tests (reset→frozen firing-rate check; reset→re-convergence
+        speed)
 
 ## Risks / gotchas (read before coding)- wgpu 30 API: entry_point Some("..."); get_mapped_range returns Result; PipelineLayoutDescriptor
   bind_group_layouts is bare slice of Options + immediate_size field use ..Default::default();
@@ -189,6 +363,35 @@ FB gauss(0,1)*fb_scale. Init on host, uploaded once.
   invariant is psi ∈ [0, 0.3+1e-6] or == 0. `loss_delta` treats targets ≥ n_out (NO_TARGET =
   0xFFFF_FFFF) as no-target (LOSS = 0, DELTA untouched) and the dynamic-offset 256 B slot carries
   DELTA for batch B ≤ 64.
+- P7 burn-in semantics (GPU-layout of B1): a RESET window's first `min(B, T)` steps are NO_TARGET
+  steps — run_burnin_window uploads 0xFFFF_FFFF into their STEPDATA target columns at host-upload
+  time (the bytes feed the engine normally; the ring cursor advances through burn-in) so
+  `loss_delta`'s existing no-target branch zeroes their LOSS and leaves DELTA untouched; every
+  e-prop gradient of the masked steps is therefore 0 (eligibilities still integrate). RE-BASELINE
+  ORDER (fixed): (1) `reset_state()` (the chat-/reset API; since P7 it also zero-fills DELTA so
+  the masked prefix's update_out → reduce_out/reduce_bias cannot re-teach a stale pre-reset DELTA),
+  (2) fresh `read_model()` drift baseline (exactly as train startup does before its first window
+  and run.rs/chat.rs /reset do after their reset), (3) the burn-in-masked window. Exactly ONE
+  baseline per reset, before the window steps. `run_window`/`run_window_steps` NEVER mask — the
+  mask is per-call (the caller chooses the reset window), so a configured engine without resets is
+  behaviourally identical to the pre-P7 engine.
+- P7 B2 noise interaction with masking and streaming (GPU-layout of B2): the noise payload rides
+  the SAME per-window upload choke point as the STEPDATA encoding (`encode_window`), so a
+  run_burnin_window masked window's dynamics are perturbed while its targets stay NO_TARGET (the
+  noise flow is INDEPENDENT of the target masking — exactly the ideas.md point: perturb the
+  dynamics, never the loss math; host_outputs stays verbatim and masked losses stay exactly 0.0).
+  The payload length FOLLOWS the DISPATCHED window length (`steps`, not the engine window) because
+  run_window_steps partial windows read only row t < steps. The per-window substream is keyed by
+  the ENGINE-LEVEL window ordinal (`noise_window_index`, advanced once per encode_window call —
+  the same ordinal train.rs and the tests count), so a `--state`-resumed run reproduces each
+  window's payload exactly (with B > 1 every stream reads the same per-(step, neuron) sample; the
+  noise field is per STEP, not per batch element).
+- P7 B3 gating semantics (GPU-layout of B3): the LEARN gate (--learn-bias) switches ONLY the
+  dispatches of update_ibias/reduce_ibias — never the IBIAS read in integrate (always applied)
+  and never the buffer construction (Buffers::new uploads model.hbias unconditionally). Both
+  gated dispatches switch TOGETHER: applying without accumulating would read a stale DELBIAS,
+  accumulating without applying would silently drop the window's gradient. reset_state() zeroes
+  DELBIAS in the same scratch chunk as DELW/DELWOUT/DELTA but NEVER IBIAS (parameter).
 - P2 deviation (WGSL): `traces` seeds the kind-0 EPSA slot (`EPSA[b*syn_total()] = 0.0`, lane
   (0,0,b)) so EPSA's input-block entry stays 0.0 and frozen windows are stateless across previous
   learn windows (`update_input`'s eps term is identically zero anyway).

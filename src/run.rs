@@ -272,7 +272,8 @@ pub fn run_repl(cfg: &RunCfg) -> Result<(), String> {
     )?;
     let topo: Topology = model.topology.clone();
     let meta = model.meta.clone();
-    let mut engine = Engine::from_model(model, 1, cfg.window).map_err(|e| e.to_string())?;
+    let mut engine =
+        Engine::from_model(model, 1, cfg.window, 0.0, cfg.seed, false).map_err(|e| e.to_string())?;
     // Drift baseline for /stats: re-snapshotted by /reset.
     let mut start_model = engine.read_model().map_err(|e| e.to_string())?;
 

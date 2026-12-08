@@ -83,6 +83,28 @@ accepted set is a usage error, exit 2):
                          run, chat)
   --autosave-k N         autosave every N learned lines (default 0 = off;
                          run, chat)
+  --burn-in B            NO_TARGET-mask the first min(B, T) STEPS of reset
+                         windows (loss/gradient stay 0; bytes still feed the
+                         engine) (default 0 = off; B without --reset-every is
+                         an accepted no-op) (train only)
+  --reset-every K        randomized in-training state RESET every K windows
+                         (K >= 1; each reset clears the network state and
+                         re-baselines the drift) (train only)
+  --reset-jitter J       deterministic +/-J-window jitter on the reset
+                         interval, J < K, from the training rng stream
+                         (default 0; requires --reset-every) (train only)
+  --noise-std S          per-step Gaussian current noise on the hidden
+                         neurons (perturbation training; hit states during
+                         train AND burn-in windows regardless of target
+                         masking; deterministic per --seed + window index)
+                         (default 0.0 = off; --noise-std 0 is an accepted
+                         no-op) (train only)
+  --learn-bias on|off    LEARN the per-hidden-neuron bias current I_bias
+                         (ideas.md: move the baseline excitability OUT of
+                         the volatile adaptive-threshold state into model
+                         parameters; the bias is ALWAYS applied — its
+                         saved values — even when learning is off)
+                         (default off; train only)
   --len N                bytes to generate 1..=1000000 (generate; default 64)
   --temperature F        0 = argmax, > 0 = softmax sampling (default 0.0;
                          generate only)
@@ -151,7 +173,8 @@ const TRAIN_FLAGS: &[&str] = &[
     "--source", "--hidden", "--batch", "--window", "--steps", "--eta",
     "--eta-out", "--lambda-reg", "--tau-a", "--beta", "--alif-fraction",
     "--refrac", "--r-target", "--fb-scale", "--seed", "--load", "--save",
-    "--allow-big", "--state",
+    "--allow-big", "--state", "--burn-in", "--reset-every", "--reset-jitter",
+    "--noise-std", "--learn-bias",
 ];
 const RUN_FLAGS: &[&str] = &[
     "--load", "--save", "--learn", "--autosave-k", "--window", "--state",
@@ -169,7 +192,8 @@ const KNOWN_FLAGS: &[&str] = &[
     "--eta", "--eta-out", "--lambda-reg", "--tau-a", "--beta",
     "--alif-fraction", "--refrac", "--r-target", "--fb-scale", "--seed",
     "--load", "--save", "--autosave-k", "--len", "--temperature", "--prompt",
-    "--learn", "--state",
+    "--learn", "--state", "--burn-in", "--reset-every", "--reset-jitter",
+    "--noise-std", "--learn-bias",
 ];
 
 /// Upper bounds enforced by the single validation pass (clear ranges in the
@@ -362,6 +386,11 @@ fn dispatch(cfg: Cfg) -> Result<(), String> {
                 seed: f.seed,
                 autosave_k: f.autosave_k,
                 state: f.state_runtime,
+                burn_in: f.burn_in,
+                reset_every: f.reset_every,
+                reset_jitter: f.reset_jitter,
+                noise_std: f.noise_std,
+                learn_bias: f.learn_bias,
             };
             train::run_train(&cfg)
         }
@@ -482,6 +511,28 @@ struct Flags {
     /// written to / read from the model file. Default ON: a reload that
     /// drops the state is a cold boot, which regresses training.
     state_runtime: bool,
+    /// P7 `--burn-in B` (train): NO_TARGET-mask the first `min(B, T)` steps
+    /// of reset windows (windows that follow an in-training state reset).
+    /// Default 0 = no masking.
+    burn_in: u32,
+    /// P7 `--reset-every K` (train): reset the engine state every K
+    /// windows. Default None = never reset.
+    reset_every: Option<u32>,
+    /// P7 `--reset-jitter J` (train): ±J window jitter on the reset
+    /// interval (J < K). Default None = 0 (no jitter).
+    reset_jitter: Option<u32>,
+    /// P7 B2 `--noise-std S` (train): per-step Gaussian current noise std on
+    /// the hidden neurons (train AND burn-in windows). Default 0.0 = off —
+    /// the exact zero path, bit-identical to the pre-B2 engine. Validation:
+    /// finite >= 0 (0 explicitly accepted as a no-op).
+    noise_std: f32,
+    /// P7 B3 `--learn-bias on|off` (train): LEARN the per-hidden-neuron
+    /// bias current I_bias (ideas.md: baseline excitability lives in
+    /// parameters, not in the volatile adaptive-threshold state — the
+    /// score then survives state resets/cold boots). The IBIAS buffer
+    /// ALWAYS exists and is ALWAYS applied (zeros ⇒ the bit-exact pre-B3
+    /// run); only LEARNING it is gated. Default off (bit-identical legacy).
+    learn_bias: bool,
 }
 
 impl Default for Flags {
@@ -515,6 +566,18 @@ impl Default for Flags {
             // The full network state travels with the model file by
             // default (a state-less reload is a cold boot).
             state_runtime: true,
+            // P7: no burn-in masking, no in-training resets by default —
+            // the default flag set keeps the training trajectory
+            // bit-identical to the pre-P7 engine.
+            burn_in: 0,
+            reset_every: None,
+            reset_jitter: None,
+            // P7 B2: state noise off by default (the exact zero path).
+            noise_std: 0.0,
+            // P7 B3: hidden-bias LEARNING off by default (the buffer still
+            // exists + applies; zeros keep the trajectory bit-identical to
+            // the pre-B3 engine).
+            learn_bias: false,
         }
     }
 }
@@ -598,6 +661,26 @@ fn parse_flags(argv: &[String], mode: Mode) -> Result<Flags, FlagError> {
             "--load" => f.load = Some(PathBuf::from(take_val(&mut i, key)?)),
             "--save" => f.save = Some(PathBuf::from(take_val(&mut i, key)?)),
             "--autosave-k" => f.autosave_k = num_u32(key, &take_val(&mut i, key)?)?,
+            "--burn-in" => f.burn_in = num_u32(key, &take_val(&mut i, key)?)?,
+            "--reset-every" => {
+                f.reset_every = Some(num_u32(key, &take_val(&mut i, key)?)?)
+            }
+            "--reset-jitter" => {
+                f.reset_jitter = Some(num_u32(key, &take_val(&mut i, key)?)?)
+            }
+            "--noise-std" => f.noise_std = num_f32(key, &take_val(&mut i, key)?)?,
+            "--learn-bias" => {
+                let v = take_val(&mut i, key)?;
+                match v.as_str() {
+                    "on" => f.learn_bias = true,
+                    "off" => f.learn_bias = false,
+                    other => {
+                        return Err(
+                            format!("--learn-bias expects on|off, got '{other}'").into()
+                        )
+                    }
+                }
+            }
             "--len" => f.len = num_u32(key, &take_val(&mut i, key)?)?,
             "--temperature" => f.temperature = num_f32(key, &take_val(&mut i, key)?)?,
             "--prompt" => f.prompt = Some(take_val(&mut i, key)?),
@@ -710,12 +793,44 @@ fn validate_flags(f: &mut Flags) -> Result<(), String> {
             return Err(format!("{name} must be finite >= 0, got {v}"));
         }
     }
+    // P7 B2: --noise-std must be finite >= 0 (0 explicitly ACCEPTED as the
+    // no-op default; NaN/inf/ negatives are usage errors — they would be
+    // rejected by the engine guard too, but the flag layer fails cheaper
+    // and with the conventional message shape).
+    if !f.noise_std.is_finite() || f.noise_std < 0.0 {
+        return Err(format!("--noise-std must be finite >= 0, got {}", f.noise_std));
+    }
     // An explicitly empty --prompt is a usage error in generate mode (its
     // only valid mode): fail here (exit 2) instead of reaching the
     // frozen-argmax dead end inside generation. --prompt "" never reaches
     // validation in train/run — governance rejects the flag first.
     if f.prompt_explicitly_empty() {
         return Err("--prompt must be non-empty (or omit it)".to_string());
+    }
+    // P7 (train-only flags; governance rejects them elsewhere before this
+    // pass): --reset-every needs K >= 1 (a "reset every 0 windows" would
+    // fire every window/never — ill-defined), and --reset-jitter needs
+    // J < K (an interval that never stays >= 1) so the drawn interval
+    // K ± J in train.rs's schedule is always >= 1 window. --burn-in has no
+    // range constraint beyond its type (0 = no-op; B > T is clamped to T
+    // by the engine, mirroring min(B, window)).
+    if let Some(k) = f.reset_every {
+        if k == 0 {
+            return Err("--reset-every must be >= 1, got 0".to_string());
+        }
+        if let Some(j) = f.reset_jitter {
+            if j >= k {
+                return Err(format!(
+                    "--reset-jitter must be < --reset-every (got J {j} >= K {k})"
+                ));
+            }
+        }
+    } else if f.reset_jitter.is_some() {
+        return Err(
+            "--reset-jitter requires --reset-every (it jitters the reset \
+             interval, which must exist)"
+                .to_string(),
+        );
     }
     Ok(())
 }
