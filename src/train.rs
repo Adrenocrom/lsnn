@@ -74,6 +74,23 @@
 //! in-training reset; every other window keeps the plain full-target
 //! behaviour, so default flags keep the training trajectory bit-identical
 //! to the pre-P7 engine.
+//!
+//! P7 B4 — READOUT DOMINANCE INSTRUMENTATION (always on, no flag): the
+//! end-of-run summary gains an init-relative drift block answering
+//! ideas.md's "Weight Change (ΔW)" diagnostic row — how far each learned
+//! parameter family (packed W, readout WOUT, readout BIAS, hidden HBIAS)
+//! moved from the model AS LOADED/BUILT at startup, as
+//! `rel_L1 = L1(cur − init) / L1(init)` (plus the absolute L1). A W-family
+//! rel_L1 < 1% (ideas.md: "< 1–5% change") means the recurrent weights
+//! barely moved and the readout is likely doing all the work ("reservoir
+//! regime") — a DIAGNOSTIC verdict, never an error (exit code stays 0).
+//! The metric is deliberately separate from the `win N ... drift L1`
+//! RECENT-drift print above: that one is re-baselined after every
+//! in-training state reset (`--reset-every`, the run/chat /reset
+//! convention) and answers "how much moved recently", while the B4 pin
+//! never moves during the run (see `init_snapshot` in `run_train`, the
+//! `drift_stats` / `reservoir_verdict` helpers below `param_drift_l1` and
+//! the in-run_train summary block before the final `Model::save`).
 
 use crate::gpu::Engine;
 use crate::rng::{salt, SplitMix64};
@@ -133,6 +150,30 @@ pub struct TrainCfg {
     pub learn_bias: bool,
 }
 
+/// P7 B4: the PINNED INIT parameter snapshot — the learned-parameter
+/// families of the model AS LOADED/BUILT at train startup, cloned once
+/// before the model is moved into the engine (`Model` cannot be cheaply
+/// cloned whole: the state blob can be tens of MB, so the four small f32
+/// vectors the drift summary needs are cloned instead). Fields:
+///
+/// * `w` — the PACKED block-order weight buffer exactly as `read_model`
+///   returns it: blocks in canonical order (Input, Recurrent, FF, FB,
+///   ReadoutMain, ReadoutSkip). All of it is compared (the readout blocks'
+///   entries receive no DELW writes during learning, so they sit at init —
+///   a property of the current engine, not of this struct; see the
+///   update_input/update_eprop kind gates 0..3 in the WGSL).
+/// * `wout` — the dense readout weights (ReadoutMain + ReadoutSkip
+///   columns jointly).
+/// * `bias` — the readout bias (readout entries; starts at all zeros).
+/// * `hbias` — the P7 B3 learnable hidden bias (hidden_total entries;
+///   starts at all zeros for fresh/legacy models).
+struct InitSnapshot {
+    w: Vec<f32>,
+    wout: Vec<f32>,
+    bias: Vec<f32>,
+    hbias: Vec<f32>,
+}
+
 /// Train the network on the corpus file, logging/saving per cfg.
 pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
     // read_to_string enforces UTF-8 — the model is byte-level but the corpus
@@ -165,6 +206,31 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
         cfg.window,
         cfg.state,
     )?;
+    // ── P7 B4: the PINNED INIT snapshot ─────────────────────────────────
+    //
+    // Everything B4 measures is CPU side: the model AS LOADED/BUILT at
+    // startup (before any training step) is the init reference of the
+    // whole run. A single f32-clone of the model's learned parameter
+    // families; the engine never sees or resets it. A fresh build's
+    // weights come from `Model::new_random`'s per-buffer salted
+    // `SplitMix64` streams (`SALT_WEIGHTS`/`SALT_WOUT`/`SALT_FB`,
+    // `0x5EED_0001..0004`): init is DETERMINISTIC per `--seed`, and no
+    // init draw or noise draw happens at build time — the B2 noise
+    // payload is a per-WINDOW host upload (never touches the model).
+    // The readout BIAS and the hidden HBIAS start at all zeros (determin-
+    // istic zeros, no draws): for both families the relative measure is
+    // undefined and their stats report the absolute norms (rel "n/a").
+    //
+    // INDEPENDENCE FROM THE B1 RESET RE-BASELINING (the two metrics
+    // coexist): the in-training resets re-baseline only the RECENT-drift
+    // baseline `drift_baseline` below (the `win N ... drift L1` metric).
+    // This pin is captured ONCE and never overwritten for the whole run.
+    let init_snapshot = InitSnapshot {
+        w: model.weights.clone(),
+        wout: model.wout.clone(),
+        bias: model.bias.clone(),
+        hbias: model.hbias.clone(),
+    };
     let topo = model.topology.clone();
     let meta0 = model.meta.clone();
     let base_steps = meta0.steps_trained;
@@ -360,7 +426,13 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
     // |Δ| over the windows since the previous logged line (for the FIRST
     // logged window, its own single-window drift) — not the drift of that
     // window alone. Unlogged windows are simply never read back.
-    let mut drift_before: Option<Model> = None;
+    // P7 B1 (reset re-baselining, unchanged): an in-training reset stores a
+    // fresh post-reset snapshot HERE, so the `win N ... drift L1` metric
+    // measures movement since the LAST RESET or logged window. The B4 INIT
+    // pin above is a different, run-long metric — reset_state() moves no
+    // weights, so a per-reset re-baseline only shifts the recent window,
+    // never the init reference (the pin is not re-baselined by design).
+    let mut drift_baseline: Option<Model> = None;
 
     for i in 0..steps {
         // ── P7 B1 reset point ────────────────────────────────────────────
@@ -388,7 +460,7 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
         if reset_at.binary_search(&i).is_ok() {
             engine.reset_state();
             match engine.read_model() {
-                Ok(m) => drift_before = Some(m),
+                Ok(m) => drift_baseline = Some(m),
                 Err(e) => println!("drift baseline unavailable: {e}"),
             }
             println!("reset: network state cleared (after window {} of {})", i + 1, steps);
@@ -406,13 +478,13 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
             }
         }
         // Readbacks happen ONLY on logged windows (first + every 25th):
-        // `drift_before` carries the previous logged window's after-model.
-        // P7: a reset just re-established `drift_before` (ordering step 2),
+        // `drift_baseline` carries the previous logged window's after-model.
+        // P7: a reset just re-established `drift_baseline` (ordering step 2),
         // so a logged reset window keeps that fresh baseline and skips its
         // own extra pre-window readback — one baseline per reset exactly.
         let logged = i == 0 || (i + 1) % 25 == 0;
-        if logged && drift_before.is_none() {
-            drift_before = Some(engine.read_model().map_err(|e| e.to_string())?);
+        if logged && drift_baseline.is_none() {
+            drift_baseline = Some(engine.read_model().map_err(|e| e.to_string())?);
         }
         // The window itself: burn-in masking applies ONLY to the reset
         // window — the RESET (engine state clearing) happens after window
@@ -437,16 +509,16 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
         };
         // Drift meaning (see the throttle comment above the loop): the mean
         // |Δ| between this logged window's after-model and the baseline in
-        // `drift_before` (the previous logged window's after-model, or the
-        // fresh post-reset snapshot). Computed BEFORE `drift_before` is
+        // `drift_baseline` (the previous logged window's after-model, or the
+        // fresh post-reset snapshot). Computed BEFORE `drift_baseline` is
         // overwritten below.
         let mut drift = 0.0f32;
         if logged {
             let after = engine.read_model().map_err(|e| e.to_string())?;
-            if let Some(prev) = &drift_before {
+            if let Some(prev) = &drift_baseline {
                 drift = param_drift_l1(prev, &after);
             }
-            drift_before = Some(after);
+            drift_baseline = Some(after);
         }
 
         let n_slots = out.losses.len();
@@ -601,6 +673,43 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
         "repeat-baseline acc {:.3} (always predicting the corpus majority byte)",
         repeat_baseline(&corpus)
     );
+    // ── P7 B4: the end-of-run init-relative drift summary ───────────────
+    //
+    // Compact per-family block AFTER the summary lines, always printed for
+    // a run with ≥ 1 training window (a steps-0 run would read all-zero
+    // movement — nothing can have moved — so the block is skipped with the
+    // plain "nothing trained" line instead). Readback count: ONE extra
+    // `read_model()` per run (the final snapshot). Every family is
+    // reported ABSOLUTE L1 plus the ideas.md RELATIVE measure
+    // `rel_L1 = L1(cur − init) / L1(init)`; a family whose init is all
+    // zeros (bias/hbias without learning) prints rel "n/a". NOT A LOG
+    // SPAM: the per-window lines are unchanged; this block exists only in
+    // the final summary. Diagnostic only — the verdict never fails the
+    // run (exit code stays 0).
+    if windows > 0 {
+        let final_model = engine.read_model().map_err(|e| e.to_string())?;
+        println!("init drift (vs pinned init, ideas.md readout-dominance check):");
+        for (label, init, cur) in [
+            ("W", &init_snapshot.w, &final_model.weights),
+            ("WOUT", &init_snapshot.wout, &final_model.wout),
+            ("BIAS", &init_snapshot.bias, &final_model.bias),
+            ("HBIAS", &init_snapshot.hbias, &final_model.hbias),
+        ] {
+            let st = drift_stats(init, cur);
+            let rel = match st.rel_l1 {
+                Some(r) => format!("{r:.4}"),
+                None => "n/a".to_string(),
+            };
+            println!(
+                "init drift {label}: l1 {:.4} rel_l1 {rel}",
+                st.l1
+            );
+        }
+        println!(
+            "verdict: {}",
+            reservoir_verdict(drift_stats(&init_snapshot.w, &final_model.weights).rel_l1)
+        );
+    }
     if windows == 0 {
         println!("nothing trained -- model not saved");
         return Ok(());
@@ -693,6 +802,107 @@ pub fn param_drift_l1(before: &Model, after: &Model) -> f32 {
         0.0
     } else {
         (sum / n as f64) as f32
+    }
+}
+
+// ── P7 B4: readout dominance instrumentation (drift vs the PINNED INIT) ────
+//
+// ideas.md's diagnosis: a training score can live in the recurrent/adaptive
+// STATE (v, b/a potentials) rather than in the weights, which makes the score
+// collapse on state resets/cold boots. Its diagnostic checklist contains the
+// "Weight Change (ΔW)" test row: measure
+// `‖W_rec_final − W_rec_init‖ / ‖W_rec_init‖`; if the recurrent weights
+// "barely moved (< 1–5% change) while W^out changed a lot, W^out solved the
+// task as a reservoir" (readout dominance; ideas.md fix #5's instrumentation
+// half). train.rs already prints a RECENT drift (see `param_drift_l1`): it is
+// re-baselined after every in-training state reset (P7 B1), so it answers
+// "how much did the weights move since the last reset/logged window". B4 adds
+// the drift-vs-INIT metric: every end-of-run summary compares each learned
+// parameter family against the model AS LOADED/BUILT at startup — answering
+// "did the recurrent weights move at all across the whole run, relative to
+// their own initial scale". Both metrics coexist deliberately; the init pin
+// never moves (see `init_snapshot` in `run_train` and the helpers below
+// `param_drift_l1`).
+
+/// ideas.md reservoir-regime threshold for the W family: rel_L1
+/// (`‖cur − init‖₁ / ‖init‖₁`) below this value counts as "barely moved"
+/// (the strict 1% end of ideas.md's "<1–5%" rule of thumb). Diagnostic
+/// only: the verdict never changes the exit code.
+pub const RESERVOIR_REL_L1: f32 = 0.01;
+/// Upper end of ideas.md's "<1–5%" reservoir band: a W rel_L1 in
+/// `[RESERVOIR_REL_L1, RESERVOIR_REL_L1_UPPER)` is reported as the softer
+/// "inside ideas.md's 1–5% reservoir band" note instead of the verdict.
+pub const RESERVOIR_REL_L1_UPPER: f32 = 0.05;
+
+/// Per-family drift of the CURRENT parameters away from the PINNED INIT
+/// (P7 B4; pure CPU math on host-side `Vec<f32>`s, testable without a GPU).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DriftStats {
+    /// L1 norm `Σ|cur − init|` over the family's values (f64 accumulation,
+    /// f32 result like every other train.rs metric).
+    pub l1: f32,
+    /// L2 norm `sqrt(Σ (cur − init)²)` (the ideas.md double-bar norm).
+    pub l2: f32,
+    /// The ideas.md-interpretable RELATIVE measure
+    /// `rel_L1 = L1(cur − init) / L1(init)` — how much of the family's own
+    /// initial L1 mass moved. `None` iff `L1(init) == 0.0`: the relative
+    /// measure is undefined there (a fresh readout BIAS and a never-learned
+    /// HBIAS start at all zeros — deterministic zeros, no init draws), so
+    /// such a family reports the absolute norms with rel_l1 marked "n/a".
+    pub rel_l1: Option<f32>,
+}
+
+/// Compute [`DriftStats`] between the `init` and `cur` family slices.
+///
+/// Lengths are truncated to the shorter slice defensively: both call sites
+/// pass same-length buffers (readback of one topology), so a mismatch can
+/// only be a programming error and is never silently widened.
+pub fn drift_stats(init: &[f32], cur: &[f32]) -> DriftStats {
+    let n = init.len().min(cur.len());
+    let mut l1 = 0.0f64;
+    let mut l2 = 0.0f64;
+    let mut init_l1 = 0.0f64;
+    for i in 0..n {
+        let d = (cur[i] - init[i]) as f64;
+        l1 += d.abs();
+        l2 += d * d;
+        init_l1 += (init[i] as f64).abs();
+    }
+    let l1 = l1 as f32;
+    let l2 = l2.sqrt() as f32;
+    let rel_l1 = if init_l1 > 0.0 {
+        Some(l1 / init_l1 as f32)
+    } else {
+        None
+    };
+    DriftStats { l1, l2, rel_l1 }
+}
+
+/// The one-line end-of-run verdict for the W family (readout-dominance
+/// diagnostic per ideas.md, see the module-level B4 comment above):
+///
+/// * `rel_L1 < RESERVOIR_REL_L1` (0.01): the ideas.md rule of thumb fires —
+///   "reservoir regime (score likely carried by readout)".
+/// * `[0.01, 0.05)` (ideas.md's softer "<1–5%" band): weak-to-moderate
+///   recurrent drift, reported as such (no verdict claim).
+/// * `≥ 0.05`: the recurrent weights moved substantially off init.
+/// * `None` (all-zero W init): the relative check is undefined — n/a.
+///
+/// DIAGNOSTIC, NOT AN ERROR: in every branch the caller keeps exit 0.
+pub fn reservoir_verdict(w_rel_l1: Option<f32>) -> String {
+    match w_rel_l1 {
+        None => "reservoir check n/a (all-zero W init)".to_string(),
+        Some(r) if r < RESERVOIR_REL_L1 => format!(
+            "reservoir regime (score likely carried by readout; W rel_l1 {r:.4} \
+             < {RESERVOIR_REL_L1:.2})"
+        ),
+        Some(r) if r < RESERVOIR_REL_L1_UPPER => format!(
+            "weak-to-moderate recurrent drift (W rel_l1 {r:.4}, inside ideas.md's \
+             1-5% reservoir band)"
+        ),
+        Some(r) => format!(
+            "recurrent W moved substantially off init (W rel_l1 {r:.4})"
+        ),
     }
 }
 

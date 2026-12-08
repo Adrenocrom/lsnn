@@ -569,6 +569,83 @@ fn run_help_contains_table() {
     );
 }
 
+// ---- P7 B4: init-relative drift stats (pure CPU math) ---------------------
+
+/// Exact L1/L2/rel maths on known small vectors, plus the zero-init guard
+/// and the truncation behaviour of `drift_stats` (train.rs B4 helpers).
+#[test]
+fn p7b4_drift_stats_exact_values() {
+    use crate::train::drift_stats;
+
+    // Known small vectors: init = [1, -2, 3], cur = [2, -2.5, 3.5].
+    // d = [+1, -0.5, +0.5]: l1 = 2.0, l2 = sqrt(1 + 0.25 + 0.25) = sqrt(1.5),
+    // init_l1 = 6 ⇒ rel_l1 = 2/6 = 1/3.
+    let st = drift_stats(&[1.0, -2.0, 3.0], &[2.0, -2.5, 3.5]);
+    assert_eq!(st.l1, 2.0);
+    assert!((st.l2 - 1.5f32.sqrt()).abs() < 1e-6, "l2 {}", st.l2);
+    assert!((st.rel_l1.unwrap() - 2.0 / 6.0).abs() < 1e-6);
+
+    // No movement at all: every norm is 0 and rel_l1 == 0 (Some, not n/a —
+    // the init has mass; "no movement" is a meaningful relative statement).
+    let st = drift_stats(&[1.5, -0.5], &[1.5, -0.5]);
+    assert_eq!(st.l1, 0.0);
+    assert_eq!(st.l2, 0.0);
+    assert_eq!(st.rel_l1, Some(0.0));
+
+    // ZERO-INIT guard (the fresh readout BIAS / never-learned HBIAS shape):
+    // init all zeros ⇒ rel_l1 is None (n/a) while the absolute norms still
+    // measure the movement.
+    let st = drift_stats(&[0.0, 0.0, 0.0], &[0.25, -0.25, 0.5]);
+    assert_eq!(st.l1, 1.0);
+    // l2 = sqrt(0.25² + 0.25² + 0.5²) = sqrt(0.375) ≈ 0.6124
+    assert!((st.l2 - 0.375f32.sqrt()).abs() < 1e-6, "l2 {}", st.l2);
+    assert_eq!(st.rel_l1, None, "L1(init) == 0 ⇒ relative measure n/a");
+
+    // Sign-symmetric movement: equal +/− moves must not cancel in L1
+    // (cur − init = [+1, −1] ⇒ l1 = 2, l2 = sqrt(2)).
+    let st = drift_stats(&[0.5, 0.5], &[1.5, -0.5]);
+    assert_eq!(st.l1, 2.0);
+    assert!((st.l2 - 2.0f32.sqrt()).abs() < 1e-6);
+
+    // Empty families: no movement, no n/a (a zero-length family never
+    // occurs in the real callers, but must not panic).
+    let st = drift_stats(&[], &[]);
+    assert_eq!(st.l1, 0.0);
+    assert_eq!(st.l2, 0.0);
+    assert_eq!(st.rel_l1, None);
+
+    // Length-truncation tolerance (both real callers pass same-length
+    // buffers; a mismatched call compares the common prefix, never panics).
+    let st = drift_stats(&[1.0, 1.0, 1.0], &[2.0, 2.0]);
+    assert_eq!(st.l1, 2.0);
+}
+
+/// The end-of-run verdict text for the W family (all three branches + the
+/// n/a branch; diagnostic only — it is pure display text and can never
+/// influence the exit code, which the e2e smoke pins from the binary side).
+#[test]
+fn p7b4_reservoir_verdict_branches() {
+    use crate::train::{reservoir_verdict, RESERVOIR_REL_L1, RESERVOIR_REL_L1_UPPER};
+
+    assert_eq!(RESERVOIR_REL_L1, 0.01);
+    assert_eq!(RESERVOIR_REL_L1_UPPER, 0.05);
+    // Below the 1% threshold: the ideas.md reservoir-regime verdict.
+    let v = reservoir_verdict(Some(0.006));
+    assert!(v.contains("reservoir regime"), "{v}");
+    assert!(v.contains("readout"), "{v}");
+    // The boundary itself (exactly 1%) is NOT below the strict threshold.
+    assert!(!reservoir_verdict(Some(RESERVOIR_REL_L1)).contains("reservoir regime"));
+    // Inside the softer 1–5% band: weak-to-moderate drift (no verdict claim).
+    let v = reservoir_verdict(Some(0.03));
+    assert!(v.contains("weak-to-moderate"), "{v}");
+    assert!(!v.contains("reservoir regime"), "{v}");
+    // ≥ 5%: the weights moved substantially (no verdict claim).
+    let v = reservoir_verdict(Some(0.12));
+    assert!(v.contains("substantially"), "{v}");
+    // All-zero init: the relative check is undefined (n/a, not a verdict).
+    assert!(reservoir_verdict(None).contains("n/a"));
+}
+
 // ---- train.rs helpers mirroring the e2e corpus ---------------------------
 
 /// Corpus "abcabc..." ×40 (360 bytes) used by the e2e tests.

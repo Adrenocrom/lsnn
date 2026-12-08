@@ -94,7 +94,13 @@ repeats, and the loss/byte-accuracy metrics count each corpus position once
 per window (first presentation; the network still learns from every
 presentation).
 `steps_trained` accumulates `T` per window; loss / byte-accuracy / weight
-drift L1 print on the first and every 25th window.
+drift L1 print on the first and every 25th window. At the end of the run the
+summary additionally prints an ALWAYS-ON **init-relative drift block** (`init
+drift (vs pinned init, ideas.md readout-dominance check)` with the per-family
+`init drift W|WOUT|BIAS|HBIAS: l1 X rel_l1 Y|n/a` lines and a final
+`verdict:` line) — see the B4 bullet under Mechanism below: it answers how
+far the recurrent weights moved from the model AS LOADED, distinct from the
+per-window RECENT drift line that re-baselines after every state reset.
 
 | flag | default | type & unit | valid range |
 |---|---|---|---|
@@ -234,6 +240,30 @@ Mechanism:
   the burn-in mask keeps the data gradient out of the re-warm-up
   while the regularizer drift on the bias stays bounded (contract test
   T19).
+- Readout-dominance instrumentation (P7 B4, always on — no flag): the
+  end-of-run summary prints an **init-relative drift block** answering
+  ideas.md's diagnostic "Weight Change (ΔW)" row (`‖W_rec_final −
+  W_rec_init‖ / ‖W_rec_init‖`; "if W_rec barely moved (< 1–5% change)
+  while W^out changed a lot, W^out solved the task as a reservoir"). Each
+  learned parameter family — packed recurrent+input W, readout WOUT,
+  readout BIAS, hidden HBIAS — is compared against the model AS
+  LOADED/BUILT at train startup (the "pinned init"; deterministic per
+  `--seed` for a fresh build) with
+  `rel_l1 = L1(current − init) / L1(init)` plus the absolute L1; a family
+  whose init is all zeros (fresh readout BIAS, a never-learned HBIAS)
+  prints `rel_l1 n/a` (the relative measure is undefined there). The W
+  family drives the verdict line: `rel_l1 < 0.01` ⇒
+  `reservoir regime (score likely carried by readout)` (the strict end of
+  ideas.md's <1–5% rule of thumb), `[0.01, 0.05)` ⇒ a weak-to-moderate
+  drift note (inside ideas.md's reservoir band), `≥ 0.05` ⇒ the weights
+  moved substantially off init. **Diagnostic, not an error** — the verdict
+  never changes the exit code, and the block costs one extra weight
+  readback per run. Two distinct drift metrics coexist by design: the
+  per-window `drift L1` line measures movement since the LAST RESET or
+  logged window (re-baselined by every `--reset-every` reset), while the
+  init-drift block is pinned for the whole run and therefore answers
+  "did the recurrent weights consolidate anything across the entire run"
+  — the ideas.md question about score living in state vs weights.
 - Fixed neuron constants (NOT flags): τ_m = 20 ms, γ_pd = 0.3, dt = 1 ms,
   v_th = 1.0, readout integrator τ_out = 20 ms, rate EMA τ_r = 100 ms.
 - `--load`: the file wins — see "Persistence & load semantics" below.
@@ -468,20 +498,21 @@ load with a zero hidden bias.
 
 ## Tests
 
-`cargo test` runs four suites (**206** dev-binary tests after P7 B3:
+`cargo test` runs four suites (**208** dev-binary tests after P7 B5:
 66 unit (was 58; +`p7b3_learn_bias_parse_default_and_governance`, plus the
 7 new savefile v4/section-8 tests which compile into the unit binary via
 `src/savefile.rs`'s cfg(test) mod; `defaults_match_contract` and
 `run_help_contains_table` were extended in place for `--learn-bias`)
 + 54 CPU contract (was 47; +7 savefile v4/section-8 tests)
-+ 71 GPU contract (was 63; +7 savefile + `t19_learnable_hidden_bias`)
++ 73 GPU contract (was 71; +B5's probe tests
+`t20_reset_frozen_firing_probe` + `t21_reset_reconvergence_probe`)
 + 15 CLI e2e = 12 run-mode (was 11; B3's `o_train_learn_bias_smoke`) + 3
 chat; plus the temporary batch-control
 investigation harness (1, re-validated on the B2 build: the zeroed noise payload is
 byte-neutral across b1/b8/b32; ~400 s on this machine; re-run green on the B3
-build). Honesty note: the
+and B5 builds). Honesty note: the
 pre-P6 headline ("219 tests, two harnesses") could not be reproduced as
-per-binary observable counts on this working copy (66+54+71+15 = 206
+per-binary observable counts on this working copy (66+54+73+15 = 208
 dev-binary + 1 harness); a headline number that does not
 decompose into
 the harness totals was replaced by these observable ones rather than kept
@@ -512,7 +543,21 @@ hidden bias: learn-on runs move IBIAS off zero + are bit-identical across
 W+WOUT+bias+IBIAS, learn-off runs keep IBIAS at zeros + zero-path
 byte-identity, masked windows freeze WOUT/BIAS with the bias inside the
 clamped regularizer bound, and the v4 save→load roundtrip is bit-exact
-with the spliced-v3 fixture loading zeros) and CLI e2e (15 tests: the 12 run-mode
+with the spliced-v3 fixture loading zeros; T20/T21 the P7 B5 ideas.md
+probe tests: T20 (reset→frozen firing-rate check) verifies the network
+fires SANELY from an explicitly zeroed state (finite lanes, z∈{0,1},
+rate≥0 per step over a 32-step frozen ring walk), conditional pin that a
+fired control keeps firing after the reset (an I_bias-equipped net
+recovers firing without a warm reload), and that IBIAS + W + WOUT + BIAS
++ FB survive reset_state bit-identically (with the frozen sweep as the
+non-vacuity control; measured: control sweep 38 spikes / rate EMA 1.811e-2
+vs the post-reset cold sweep 43 / 9.050e-3 in the composed
+hot-start + noise_std 0.5 regime — the noise-free trained equilibrium is
+silent on this fixture, a documented design choice); T21 (reset→re-convergence
+speed, T11's rig
+verbatim) pins that after a full state reset re-training re-crosses the
+T11 threshold FAST (measured n2 = 38 < n1 = 57 windows, ratio 0.67) —
+the ideas.md fast-recovery reading: the knowledge lives in the weights) and CLI e2e (15 tests: the 12 run-mode
 ones —
 train → save → run REPL with learning → generate, mode-governance exit
 codes, position-independent --help, no-model-file-without-save, ring

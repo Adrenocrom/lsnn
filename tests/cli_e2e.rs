@@ -713,6 +713,103 @@ fn o_train_learn_bias_smoke() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// P7 B4 e2e smoke: the end-of-run init-relative drift summary. A tiny
+/// train run must print the `init drift (vs pinned init, ...)` block with
+/// the four family labels (W / WOUT / BIAS / HBIAS), each line carrying a
+/// finite `l1` and a `rel_l1` value-or-"n/a", plus the one-line verdict,
+/// and must still exit 0 with a saved model (the verdict is diagnostic,
+/// never an error). No numeric values are pinned — only presence, format
+/// and finiteness (the numbers move with the seed/driver). The GPU-drift
+/// math itself is CPU-side; the engine/shaders are untouched by B4.
+#[test]
+fn p_train_drift_summary_smoke() {
+    let dir = temp_dir("drift");
+    let corpus = dir.join("corpus.txt");
+    std::fs::write(&corpus, "abcabcabc".repeat(8)).unwrap();
+    let model = dir.join("m.lsnn");
+    let (code, out) = run(
+        &[
+            "train",
+            "--source",
+            corpus.to_str().unwrap(),
+            "--hidden",
+            "16,16",
+            "--window",
+            "8",
+            "--steps",
+            "3",
+            "--save",
+            model.to_str().unwrap(),
+            "--seed",
+            "7",
+        ],
+        None,
+    );
+    if skipped(code, &out) {
+        eprintln!("SKIP e2e p: no GPU adapter");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    assert_eq!(code, 0, "drift-summary training failed:\n{out}");
+    // The block header + every family line, in the exact train.rs format.
+    assert!(
+        out.contains("init drift (vs pinned init, ideas.md readout-dominance check):"),
+        "missing the init-drift block header:\n{out}"
+    );
+    let find_family = |label: &str| -> Option<Option<f32>> {
+        out.lines().find_map(|l| {
+            if !l.starts_with(&format!("init drift {label}:")) {
+                return None;
+            }
+            // rel_l1 is the LAST token: "init drift {label}: l1 X rel_l1 Y|n/a".
+            let tail = l.split_whitespace().last()?;
+            // "n/a" (an all-zero init family) is a legitimate shape: report
+            // it as Some(None); a numeric token parses to Some(Some(v)).
+            if tail == "n/a" {
+                Some(None)
+            } else {
+                tail.parse::<f32>().ok().map(Some)
+            }
+        })
+    };
+    for label in ["W", "WOUT", "BIAS", "HBIAS"] {
+        match find_family(label)
+            .unwrap_or_else(|| panic!("missing 'init drift {label}:' line:\n{out}"))
+        {
+            None => {} // n/a: an all-zero init family (fresh BIAS/HBIAS)
+            Some(rel) => assert!(
+                rel.is_finite() && rel >= 0.0,
+                "init drift {label}: rel_l1 must be finite >= 0, got {rel}:\n{out}"
+            ),
+        }
+    }
+    // The verdict line exists (its branch depends on the measured W drift —
+    // NOT pinned numerically; the text is unit-tested in src/tests.rs).
+    assert!(
+        out.contains("verdict: "),
+        "missing the drift verdict line:\n{out}"
+    );
+    // The verdict must name the exact ideas.md branch it took (one of the
+    // three wording families of reservoir_verdict).
+    let verdict = out
+        .lines()
+        .find(|l| l.starts_with("verdict: "))
+        .expect("verdict line present");
+    assert!(
+        verdict.contains("reservoir")
+            || verdict.contains("weak-to-moderate")
+            || verdict.contains("substantially")
+            || verdict.contains("n/a"),
+        "verdict must name an ideas.md branch: {verdict}"
+    );
+    // Normal completion still holds (diagnostic instrumentation must not
+    // disturb the run): the model is saved, exit code stays 0.
+    assert!(out.contains("train done: windows 3"), "all windows must run:\n{out}");
+    assert!(out.contains("model saved:"), "model must be saved:\n{out}");
+    assert!(model.exists(), "model file not created:\n{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Extract the "steps_trained N" counter of the LAST `/stats` line (the
 /// banner's "loaded: … (steps_trained N)" line is older, so the reverse
 /// scan finds the `/stats` line first).

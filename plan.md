@@ -95,6 +95,13 @@ corpus training. `run` mode trains while running with batch size 1.
 - `src/train.rs`: corpus load (read_to_string → bytes; reject invalid UTF-8), window loop
   (B streams = strided slices), learn=true, log per window: step, loss mean, byte-accuracy,
   η, W-drift L1; periodic + final `Model::save` (--save default `model.lsnn`).
+  P7 B4: the end-of-run summary also prints the ALWAYS-ON init-relative drift
+  block vs the PINNED INIT (the model as loaded/built at startup; pure-CPU
+  helpers `drift_stats`/`reservoir_verdict`, families W/WOUT/BIAS/HBIAS,
+  rel_l1 = L1(cur − init)/L1(init) with the L1(init)==0 ⇒ n/a guard, the
+  ideas.md <1% reservoir-regime verdict on the W family — diagnostic, exit 0
+  always; the win-line RECENT drift is re-baselined per reset (B1) and stays
+  unchanged).
 - `src/run.rs`: line REPL (stdin): per line feed bytes as ONE window, B=1, learn=true (targets =
   next byte in line; last byte's target = b'\n'), print `byte-prediction tape` summary: per-byte
   ✓/✗ compact string, window loss, running accuracy; commands `/save /stats /reset /learn on|off
@@ -220,6 +227,49 @@ FB gauss(0,1)*fb_scale. Init on host, uploaded once.
   learn-bias model is bit-exact (v4 + section 8) and a hand-spliced v3 fixture (v4 bytes
   minus section 8, version word 4→3) loads with hbias = all zeros (e2e mirror:
   `o_train_learn_bias_smoke`).
+  P7 B4 readout-dominance instrumentation (NO new GPU test — the drift math is CPU-side
+  pure functions in train.rs; the GPU suites run unchanged in the sweep): unit
+  `p7b4_drift_stats_exact_values` (exact L1/L2/rel_L1 values on known small vectors, the
+  L1(init) == 0 ⇒ rel n/a zero-init guard — the fresh readout BIAS / never-learned HBIAS
+  shape —, sign symmetry against L1 cancellation and the length-truncation tolerance) and
+  `p7b4_reservoir_verdict_branches` (all three verbal branches + the n/a branch + the
+  1%/5% constant pins); e2e `p_train_drift_summary_smoke` (a tiny 3-window train run
+  prints the `init drift (vs pinned init, ideas.md readout-dominance check):` block with
+  all four family lines `init drift W|WOUT|BIAS|HBIAS: l1 X rel_l1 Y|n/a`, finite
+  non-negative rel values, the `verdict: ` line naming one of the ideas.md branches, and
+  still exits 0 with the model saved — the verdict never changes the exit code; no
+  numeric pins, the values move with seed/driver).
+  P7 B5 ideas.md probe tests ("reset→frozen firing-rate check" +
+  "reset→re-convergence speed"; tests-only):
+  `t20_reset_frozen_firing_probe` — the ZEROED-POTENTIAL firing-rate arm of
+  ideas.md's "Sanity test 2" on the production Engine; 12 learn warm-up
+  windows with --learn-bias on move hbias off zero (the probe's engine is an
+  I_bias-equipped net), then a 32 × 1-step frozen ring walk before AND after
+  an explicit reset_state(): every step's snapshot lanes stay finite with
+  z ∈ {0,1} and rate ≥ 0 (the cold-boot sanity), the CONTROL sweep's spike
+  count > 0 ⇒ the POST-RESET sweep's spike count > 0 (the CONDITIONAL FIRING
+  pin: an I_bias-equipped net recovers firing from the zeroed state; the
+  noise-free trained equilibrium on this fixture is silent — 0 spikes,
+  rate_max 5.975e-3 — so the probe runs the composed hot-start + noise_std 0.5
+  regime, a documented one-time design choice), IBIAS survives reset_state
+  BIT-IDENTICALLY (T8b shape extended to W + WOUT + BIAS + FB, with the
+  frozen-window byte-neutrality as the non-vacuity control) and the
+  bias-stripped control (hbias zeroed via the EXISTING upload_model API) is
+  a report-only diagnostic (measured: control sweep 38 spikes / rate EMA
+  1.811e-2 vs post-reset sweep 43 / 9.050e-3; B = 1-shape stripped control
+  18 / 8.823e-3 — firing survives the stripping at this fixture scale, the
+  cold firing is noise-driven there);
+  `t21_reset_reconvergence_probe` — the "re-convergence after state reset"
+  probe on T11's abcabc rig VERBATIM ([64,64], window 32, batch 1, seed 11,
+  T11's metric): Phase 1 trains to n1 = 57 windows (first trailing-30 acc
+  mean > 0.5; budget 240 = 2× T11's pinned 120), reset_state() + re-baseline
+  (W/WOUT/BIAS/IBIAS bit-identical across the reset), Phase 2 re-crosses at
+  n2 = 38 windows from the COLD state (n2/n1 = 0.67 — RE-CONVERGENCE IS
+  FASTER THAN PHASE 1; pins: the weak direction (Phase-2 losses finite,
+  trailing-30 acc crosses the threshold, W-family L1 > 0) and the generous
+  bound n2 ≤ max(n1, 240), with n2/n1 reported rather than pinned exactly —
+  the ideas.md fast-recovery reading (knowledge in weights, not state)
+  SUPPORTED on the reference rig).
 
 ## Phases
 - [x] P0 planning + contracts (this file)
@@ -239,9 +289,12 @@ FB gauss(0,1)*fb_scale. Init on host, uploaded once.
       plus the batch-control harness run (1) — see the P6 notes below for the design
       (learning on user bytes only), the no-echo/no-train-on-reply rationale, the
       MAX_REPLY_BYTES const and the seam/EOF-fragment stream semantics.
-- [ ] P7: state-independence of score — burn-in masking, training resets, noise,
+- [x] P7: state-independence of score — burn-in masking, training resets, noise,
       learnable hidden bias (source of truth: ideas.md diagnosis). Sub-items
-      B1..B5; B3 bumped the savefile to v4 (see the Phases note and the
+      B1..B5 — ✴️ COMPLETE (2026-12-08, B5 closed with the ideas.md probe
+      tests; sweep 212 tests = 68 unit + 1 batch-control + 3 chat-e2e +
+      13 cli-e2e + 54 cpu-contract + 73 gpu-contract); B3 bumped the
+      savefile to v4 (see the Phases note and the
       "Module contracts" savefile line).
   - [x] B1 (2026-12-08): burn-in masking + in-training randomized resets — train flags
         `--burn-in B` (default 0 = off; B without --reset-every is an ACCEPTED NO-OP)
@@ -277,7 +330,6 @@ FB gauss(0,1)*fb_scale. Init on host, uploaded once.
         ([3,6,3], W = 4, B = 2: identical noise runs byte-identical, noise vs zero W
         differ, finite losses, zero path bit-identical, masked windows: losses 0.0 with
         the noise flowing and the following window's W movement noise-dependent).
-  - [ ] B3 learnable hidden bias I_bias (savefile v4, new section id 8)
   - [x] B3 (2026-12-08): learnable hidden bias I_bias — train flag
         `--learn-bias on|off` (boolean value style mirroring `--learn`/
         `--state`; default off; TRAIN-ONLY governance) gates LEARNING of a
@@ -322,10 +374,95 @@ FB gauss(0,1)*fb_scale. Init on host, uploaded once.
         byte-identity; masked window: WOUT/BIAS frozen + IBIAS within the
         clamped regularizer bound; v4 save→load bit-exact + spliced v3
         fixture loads zeros; e2e `o_train_learn_bias_smoke`).
-  - [ ] B4 readout dominance instrumentation (||W_rec − W_rec_init|| drift metric vs
-        pinned init)
-  - [ ] B5 ideas.md probe tests (reset→frozen firing-rate check; reset→re-convergence
-        speed)
+  - [x] B4 (2026-12-08): readout dominance instrumentation (||W_rec −
+        W_rec_init|| drift metric vs pinned init) — ALWAYS ON (no flag;
+        zero governance surface, deliberate choice over a switchable
+        --drift-stats): the train end-of-run summary gains, after the
+        `repeat-baseline` line, a compact init-relative drift block that
+        answers ideas.md's "Weight Change (ΔW)" diagnostic row ("if W_rec
+        barely moved (< 1–5% change) while W^out changed a lot, W^out
+        solved the task as a reservoir"). The PINNED INIT is the model AS
+        LOADED/BUILT at startup, captured in `run_train` immediately after
+        `load_or_build_model(...)` and BEFORE the model is moved into
+        `Engine::from_model` (four f32-vector clones into the
+        `InitSnapshot` struct: w/wout/bias/hbias — the whole-Model clone
+        is avoided deliberately because the state blob can be tens of MB).
+        The pin NEVER moves during the run: the in-training reset
+        re-baselining (B1) re-snapshots only the RECENT-drift baseline
+        (`drift_baseline`, the `win N ... drift L1` metric; renamed from
+        `drift_before` — pure host-side rename, readback throttle and
+        one-baseline-per-reset order unchanged), so both metrics coexist.
+        Pure-CPU helpers in train.rs (testable without a GPU):
+        `drift_stats(init, cur) -> DriftStats { l1, l2, rel_l1: Option }`
+        with `rel_l1 = L1(cur − init) / L1(init)` per family and the guard
+        `L1(init) == 0 ⇒ rel_l1 = None` (printed "n/a"; the fresh readout
+        BIAS and a never-learned HBIAS start at deterministic zeros), and
+        `reservoir_verdict(w_rel_l1)`: W rel_l1 < 0.01 ⇒ "reservoir regime
+        (score likely carried by readout ...)", [0.01, 0.05) ⇒ the softer
+        "inside ideas.md's 1-5% reservoir band" note, ≥ 0.05 ⇒ "moved
+        substantially off init", None ⇒ "n/a (all-zero W init)" — the
+        verdict is DIAGNOSTIC only and never changes the exit code.
+        The per-window log lines are unchanged; the block prints once per
+        run (skipped entirely for a zero-window run) at a cost of ONE
+        extra `read_model()` snapshot. NO engine/shader change and no new
+        GPU test (the drift math is CPU-side; the GPU suites run unchanged
+        in the sweep). run/chat `/stats` (`param_drift_l1`) stays
+        UNTOUCHED — B4 is train-only instrumentation. Unit tests
+        `p7b4_drift_stats_exact_values` (exact l1/l2/rel values + the
+        zero-init guard + sign symmetry + truncation) and
+        `p7b4_reservoir_verdict_branches` (all three verdict branches +
+        n/a + the 1% boundary pin); e2e `p_train_drift_summary_smoke`
+        (presence/format/finiteness of the four family lines, the verdict
+        line, exit 0, saved model — no numeric pins). Sweep on the dev box
+        (RTX 5060 Ti, no skip): 210 tests = 68 unit (66 kept + 2 new) + 1
+        batch-control + 3 chat-e2e + 14 cli-e2e (13 kept + 1 new) +
+        54 cpu-contract + 71 gpu-contract.
+  - [x] B5 (2026-12-08): ideas.md probe tests — the two frozen-weight probes
+        ideas.md's closing diagnostic checklist prescribes on a
+        score-that-looks-good model, as automated GPU contract tests
+        (tests-only; NO engine/shader/main.rs/train.rs change):
+        `t20_reset_frozen_firing_probe` ("Sanity test 2 — firing-rate check",
+        the ZEROED-potential arm; the warm-reload arm is T16's pinned
+        machinery) and `t21_reset_reconvergence_probe` (the
+        "re-convergence after state reset" probe, T11's abcabc rig verbatim).
+        T20 ([3,6,3], W = 4, B = 2, seed 0xB17, the T19 meta; 12 learn
+        warm-up windows with learn_bias=true ⇒ hbias off zero; pins:
+        swept-state sanity (every NEUR lane finite incl. z ∈ {0,1} and rate
+        ≥ 0 per step over a 32 × 1-step frozen ring walk), the CONDITIONAL
+        FIRING pin (a fired control ⇒ the same frozen regime fires > 0 from
+        the explicitly reset_state()-zeroed state), the B3-mandated IBIAS
+        bit-identity across reset_state (T8b shape extended to W + WOUT +
+        BIAS + FB) with the frozen-window byte-neutrality as the
+        non-vacuity control) runs in the P7-COMPOSED regime
+        (Input block ×16 hot start + P7 B2 noise_std 0.5) because the
+        noise-free trained equilibrium is SILENT on the 4-step/12-neuron
+        fixture (0 z-lanes, rate_max 5.975e-3 — a documented design choice,
+        with the noise-free reference measurement preserved; not a retry);
+        measured: control sweep 38 z-lanes (mean rate EMA 1.811e-2) vs
+        post-reset sweep 43 z-lanes (mean rate EMA 9.050e-3) — the
+        I_bias-carrying net fires SANELY from zeroed state (firing
+        recovered); the report-only bias-stripped control
+        (hbias zeroed via the EXISTING `upload_model` API — no engine API
+        added) fired 18 z-lanes (rate EMA 8.823e-3, B = 1 engine shape)
+        vs the I_bias-equipped cold arm's 43 — firing survives the
+        stripping in the noise regime (at this fixture scale the cold
+        firing is noise-driven; the I_bias's distinct contribution needs a
+        larger rig; recorded as telemetry, no pass/fail pin). T21 ([64,64], window 32,
+        batch 1, seed 11, the T11 meta; learn_bias=true): Phase 1 n1 = 57
+        windows to the first trailing-30 acc mean > 0.5 (T21_N_TOTAL = 240 =
+        2× T11's 120-window pinned budget per phase), reset_state() +
+        re-baseline (W/WOUT/BIAS/IBIAS bit-identical across the reset,
+        re-asserted), Phase 2 n2 = 38 windows from the COLD state
+        (n2/n1 = 0.67 — re-convergence FASTER than Phase 1; pins: the
+        weak direction (Phase-2 losses finite per window, trailing-30 acc
+        crosses the threshold, W-family L1 > 0) and the generous n2 bound
+        n2 ≤ max(n1, 240) reported, never pinned as an exact value —
+        the ideas.md fast-recovery reading SUPPORTED on the reference rig:
+        the knowledge lives in the weights, not in the state.
+        GPU contract tests: `t20_reset_frozen_firing_probe`,
+        `t21_reset_reconvergence_probe`. Sweep on the reference box:
+        212 tests = 68 unit + 1 batch-control + 3 chat-e2e + 13 cli-e2e
+        + 54 cpu-contract + 73 gpu-contract (71 kept + 2 new).
 
 ## Risks / gotchas (read before coding)- wgpu 30 API: entry_point Some("..."); get_mapped_range returns Result; PipelineLayoutDescriptor
   bind_group_layouts is bare slice of Options + immediate_size field use ..Default::default();
@@ -392,6 +529,15 @@ FB gauss(0,1)*fb_scale. Init on host, uploaded once.
   gated dispatches switch TOGETHER: applying without accumulating would read a stale DELBIAS,
   accumulating without applying would silently drop the window's gradient. reset_state() zeroes
   DELBIAS in the same scratch chunk as DELW/DELWOUT/DELTA but NEVER IBIAS (parameter).
+- P7 B4 init-relative drift metric (GPU-layout of B4): pure HOST-side instrumentation — the
+  engine and shaders are UNCHANGED. The pinned init is the host `Model` as returned by
+  `load_or_build_model` in `run_train` (four f32-family clones into `InitSnapshot`, captured
+  BEFORE the model moves into `Engine::from_model`); the end-of-run summary reads the final
+  parameters back with ONE extra `read_model()` and compares families host-side
+  (`drift_stats`). The B1 per-reset re-baseline (`drift_baseline`, host-side rename of
+  `drift_before`) is untouched and deliberately INDEPENDENT of the init pin: reset_state()
+  moves no weights, so re-baselining the recent drift never re-baselines the run-long init
+  drift. Diagnostic only — the reservoir verdict never affects the exit code.
 - P2 deviation (WGSL): `traces` seeds the kind-0 EPSA slot (`EPSA[b*syn_total()] = 0.0`, lane
   (0,0,b)) so EPSA's input-block entry stays 0.0 and frozen windows are stateless across previous
   learn windows (`update_input`'s eps term is identically zero anyway).
