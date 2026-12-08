@@ -1717,3 +1717,227 @@ fn t8b_reset_state_preserves_learned_bias() {
     eprintln!("T8b ok (learned bias preserved across reset_state)");
 }
 
+// ---- T16: full-network-state roundtrip is a WARM start -------------------
+//
+// The engine keeps its context in PERSISTENT recurrent/adaptive buffers
+// (NEUR / Y / X1IN / EPSA). Before the v3 state sections a save/reload
+// dropped all of them — a COLD BOOT that silently regressed training.
+//
+// T16 pins the warm-start contract end to end:
+//   (1) a learn window produces the state,
+//   (2) read_state captures it,
+//   (3) the model is saved WITH the state and reloaded from disk,
+//   (4) from_model restores it BIT-EXACTLY (warm engine) — and the same
+//       model with the state STRIPPED yields a cold engine,
+//   (5) the warm engine's NEXT window is identical (predictions, losses
+//       and learned weights) to the engine that never stopped running,
+//   (6) the cold engine's state after the same window DIFFERS from the
+//       warm one — a cold boot must not be silently identical, otherwise
+//       the restore would be a no-op that merely looks right.
+#[test]
+fn t16_full_state_roundtrip_is_a_warm_start() {
+    let _g = gpu_lock("t16");
+    // eta/eta_out > 0 are required by run_window's learn=true guard.
+    let mut model = model_with(0.005);
+    // Scale the Input block ×16 (T8's hot-start trick) so the hidden
+    // neurons actually spike: with the default init nothing fires within
+    // 8 steps, the recurrent state stays trivially zero and the
+    // warm/cold contrast below would be vacuous.
+    let in_syn = topo().hidden[0] as usize * 256;
+    for w in model.weights[..in_syn].iter_mut() {
+        *w *= 16.0;
+    }
+    let Some(mut e) = from_result(Engine::from_model(model, 1, 8)) else {
+        return;
+    };
+    // Bit-exact float comparison helper (f32's PartialEq would treat -0.0
+    // and 0.0 as equal and NaN as unequal — neither is what we want here).
+    let bits_eq = |a: &[f32], b: &[f32], tag: &str| {
+        assert_eq!(a.len(), b.len(), "T16: {tag} length");
+        for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
+            assert_eq!(
+                x.to_bits(),
+                y.to_bits(),
+                "T16: {tag}[{i}] differs bitwise ({x:e} vs {y:e})"
+            );
+        }
+    };
+
+    // ---- (1) one learn window: this is what produces the state ----------
+    let bytes1 = window_bytes(8, 1);
+    let targets1 = window_targets(8, 1, 3);
+    e.run_window(&bytes1, Some(&targets1), true)
+        .unwrap_or_else(|err| panic!("T16 learn window 1: {err:?}"));
+    // ---- (2) capture the FULL state -------------------------------------
+    let st = e
+        .read_state()
+        .unwrap_or_else(|err| panic!("T16 read_state: {err:?}"));
+    assert_eq!(st.batch, 1, "T16: state batch must be the engine batch");
+    assert_eq!(st.cursor, 0, "T16: the engine does not know the corpus cursor");
+    assert_eq!(
+        st.corpus_len, 0,
+        "T16: the engine does not know the corpus length"
+    );
+    // ---- (3) save the model WITH the state, reload it from disk --------
+    let mut m = e
+        .read_model()
+        .unwrap_or_else(|err| panic!("T16 read_model: {err:?}"));
+    m.state = Some(st.clone());
+    let path = std::env::temp_dir().join(format!(
+        "lsnn_t16_{}_{}.lsnn",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    m.save(&path).unwrap_or_else(|err| panic!("T16 save: {err}"));
+    let loaded = Model::load(&path).unwrap_or_else(|err| panic!("T16 load: {err}"));
+    let _ = std::fs::remove_file(&path);
+    // The file must have carried the state through the roundtrip
+    // bit-exactly (the NEUR words are raw u32 — the refractory counter is
+    // NOT a float and must survive as an integer).
+    let lstate = loaded
+        .state
+        .as_ref()
+        .unwrap_or_else(|| panic!("T16: the loaded model carries no state"));
+    assert_eq!(lstate.batch, st.batch, "T16: state batch changed in the file");
+    assert_eq!(
+        lstate.neur, st.neur,
+        "T16: the NEUR words changed in the file roundtrip"
+    );
+    bits_eq(&lstate.y, &st.y, "file y");
+    bits_eq(&lstate.x1in, &st.x1in, "file x1in");
+    bits_eq(&lstate.epsa, &st.epsa, "file epsa");
+
+    // ---- (4) the warm engine (state restored) and the cold one ---------
+    let Some(mut warm) = from_result(Engine::from_model(loaded.clone(), 1, 8)) else {
+        return;
+    };
+    let mut cold_model = loaded.clone();
+    cold_model.state = None;
+    let Some(mut cold) = from_result(Engine::from_model(cold_model, 1, 8)) else {
+        return;
+    };
+    assert_eq!(
+        warm.restored_streams(),
+        1,
+        "T16: the warm engine must report one restored stream"
+    );
+    assert_eq!(
+        cold.restored_streams(),
+        0,
+        "T16: the cold engine must report zero restored streams"
+    );
+    // ---- (5) the restored state must be BIT-IDENTICAL to the blob ------
+    let wst = warm
+        .read_state()
+        .unwrap_or_else(|err| panic!("T16 warm read_state: {err:?}"));
+    assert_eq!(
+        wst.neur, st.neur,
+        "T16: the restored NEUR is not bit-identical to the saved blob"
+    );
+    bits_eq(&wst.y, &st.y, "warm y");
+    bits_eq(&wst.x1in, &st.x1in, "warm x1in");
+    bits_eq(&wst.epsa, &st.epsa, "warm epsa");
+    // The COLD engine (state stripped) must start from an all-zero state —
+    // that is the cold boot this feature replaces.
+    let cst0 = cold
+        .read_state()
+        .unwrap_or_else(|err| panic!("T16 cold read_state: {err:?}"));
+    assert!(
+        cst0.neur.iter().all(|&w| w == 0),
+        "T16: the cold engine's NEUR is not zeroed at construction"
+    );
+    assert!(
+        cst0.y.iter().all(|&v| v == 0.0) && cst0.x1in.iter().all(|&v| v == 0.0),
+        "T16: the cold engine's Y/X1IN are not zeroed at construction"
+    );
+
+    // ---- (6) the SAME next window on the original and the warm engine --
+    let bytes2 = [11u8, 22, 33, 44, 55, 66, 77, 88];
+    let targets2 = [200u8, 100, 50, 25, 12, 6, 3, 1];
+    let o_orig = e
+        .run_window(&bytes2, Some(&targets2), true)
+        .unwrap_or_else(|err| panic!("T16 original window 2: {err:?}"));
+    let o_warm = warm
+        .run_window(&bytes2, Some(&targets2), true)
+        .unwrap_or_else(|err| panic!("T16 warm window 2: {err:?}"));
+    assert_eq!(
+        o_orig.pred, o_warm.pred,
+        "T16: the warm-restored predictions differ from the original engine"
+    );
+    for (i, (a, b)) in o_orig.losses.iter().zip(o_warm.losses.iter()).enumerate() {
+        assert_eq!(
+            a.to_bits(),
+            b.to_bits(),
+            "T16: the warm-restored loss[{i}] differs bitwise ({a:e} vs {b:e})"
+        );
+    }
+    // The learned weights must match bit-for-bit too — the e-prop
+    // gradients are computed FROM the restored state, so a state that was
+    // restored approximately would move the weights differently.
+    let m_orig = e
+        .read_model()
+        .unwrap_or_else(|err| panic!("T16 read_model orig: {err:?}"));
+    let m_warm = warm
+        .read_model()
+        .unwrap_or_else(|err| panic!("T16 read_model warm: {err:?}"));
+    bits_eq(&m_orig.weights, &m_warm.weights, "W");
+    bits_eq(&m_orig.wout, &m_warm.wout, "WOUT");
+    bits_eq(&m_orig.bias, &m_warm.bias, "bias");
+
+    // ---- (7) the cold-boot contrast ------------------------------------
+    // The cold engine runs the SAME window from a zeroed state; the warm
+    // one continues from the restored state. Their states MUST differ —
+    // otherwise the restore would be a no-op that merely looks right.
+    let o_cold = cold
+        .run_window(&bytes2, Some(&targets2), true)
+        .unwrap_or_else(|err| panic!("T16 cold window 2: {err:?}"));
+    let cst = cold
+        .read_state()
+        .unwrap_or_else(|err| panic!("T16 cold read_state: {err:?}"));
+    let wst2 = warm
+        .read_state()
+        .unwrap_or_else(|err| panic!("T16 warm read_state 2: {err:?}"));
+    // First differing NEUR word (compact report instead of dumping two
+    // 640-word vectors into the panic message).
+    let first_diff = |a: &[u32], b: &[u32]| -> Option<usize> {
+        a.iter().zip(b.iter()).position(|(x, y)| x != y)
+    };
+    // The saved state must be non-trivial for the contrast to mean
+    // anything: a network that produced no activity at all has an
+    // all-zero NEUR, and a cold boot would then be indistinguishable from
+    // a warm one. That case is skipped with a note instead of failing.
+    if st.neur.iter().any(|&w| w != 0) {
+        assert!(
+            first_diff(&cst.neur, &wst2.neur).is_some(),
+            "T16: the cold engine's NEUR equals the warm engine's — the state \
+             restore is a no-op (a cold boot must not be silently identical)"
+        );
+        assert!(
+            first_diff(&cst.neur, &st.neur).is_some(),
+            "T16: the cold engine's NEUR equals the saved blob's NEUR — the \
+             cold boot did not actually start from zeros"
+        );
+        eprintln!(
+            "T16: the cold and warm NEUR differ (first differing word: {:?})",
+            first_diff(&cst.neur, &wst2.neur)
+        );
+    } else {
+        eprintln!(
+            "T16: the saved NEUR was all zeros (no network activity) — the \
+             cold/warm NEUR contrast is skipped"
+        );
+    }
+    if o_cold.pred == o_warm.pred {
+        eprintln!(
+            "T16: the cold and warm engines happened to predict the same \
+             bytes on this window (the NEUR contrast above is the discriminator)"
+        );
+    } else {
+        eprintln!("T16: the cold and warm engines predict different bytes");
+    }
+    eprintln!("T16 ok");
+}
+

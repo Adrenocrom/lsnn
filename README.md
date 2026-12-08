@@ -44,7 +44,8 @@ cargo build --release        # stable Rust; wgpu 30, pollster, bytemuck only
 Useful flags: `--batch B` (1–32 independent streams sharing weights),
 `--window T` (timesteps per GPU submission), `--alif-fraction`, `--beta`,
 `--tau-a`, `--refrac`, `--r-target`, `--fb-scale`, `--lambda-reg`,
-`--autosave-k`, `--allow-big` (layers > 2048), `--load`/`--save`.
+`--autosave-k`, `--allow-big` (layers > 2048), `--load`/`--save`,
+`--state on|off` (persist/restore the full network state — default on).
 
 **Learning-rate scale**: the engine applies `ΔW = −eta/T · Σ_t L·e` once per
 window (e-prop Alg. 1 episode form), so `--eta`/`--eta-out` are window-MEAN
@@ -65,9 +66,9 @@ below. Accepted flag sets (exact, per the governance lists in `src/main.rs`):
 
 | mode | accepted flags |
 |---|---|
-| `train` | `--source` `--hidden` `--batch` `--window` `--steps` `--eta` `--eta-out` `--lambda-reg` `--tau-a` `--beta` `--alif-fraction` `--refrac` `--r-target` `--fb-scale` `--seed` `--load` `--save` `--allow-big` |
-| `run` | `--load` `--save` `--learn` `--autosave-k` `--window` |
-| `generate` | `--load` `--prompt` `--source` `--len` `--temperature` `--seed` |
+| `train` | `--source` `--hidden` `--batch` `--window` `--steps` `--eta` `--eta-out` `--lambda-reg` `--tau-a` `--beta` `--alif-fraction` `--refrac` `--r-target` `--fb-scale` `--seed` `--load` `--save` `--allow-big` `--state` |
+| `run` | `--load` `--save` `--learn` `--autosave-k` `--window` `--state` |
+| `generate` | `--load` `--prompt` `--source` `--len` `--temperature` `--seed` `--state` |
 
 ### `lsnn train`
 
@@ -110,6 +111,7 @@ drift L1 print on the first and every 25th window.
 | `--load PATH` | — | path | v2 `.lsnn` only (strict load) |
 | `--save PATH` | `model.lsnn` | path | atomic write (`.tmp` + rename) |
 | `--allow-big` | off | boolean (no value) | lifts the 2048-neuron-per-layer cap |
+| `--state on\|off` | `on` | literal `on`/`off` | persist/restore the full network state with the model file |
 
 Mechanism:
 
@@ -155,6 +157,10 @@ Mechanism:
 - Fixed neuron constants (NOT flags): τ_m = 20 ms, γ_pd = 0.3, dt = 1 ms,
   v_th = 1.0, readout integrator τ_out = 20 ms, rate EMA τ_r = 100 ms.
 - `--load`: the file wins — see "Persistence & load semantics" below.
+- `--state on|off`: persist/restore the full network state (the recurrent +
+  adaptive buffers) with the model file — see "Full network state (warm
+  reload)" below. `off` forces a cold boot on load and omits the state on
+  save.
 
 ### `lsnn run`
 
@@ -171,6 +177,7 @@ mean window loss) runs regardless of the learn gate.
 | `--learn on\|off` | `on` | literal `on`/`off` | startup learn gate; runtime `/learn on\|off` |
 | `--autosave-k N` | 0 = off | u32, counted learned lines | save every Nth learned line |
 | `--window T` | 32 | 1..=4096 | line-chunk length (steps per feed) |
+| `--state on\|off` | `on` | literal `on`/`off` | restore/persist the full network state with the model file |
 
 `/reset` clears state + counters and re-baselines the `/stats` drift
 measurement; `/save` writes atomically like a final save.
@@ -189,6 +196,7 @@ prints as one LOSSY UTF-8 line — multibyte characters may split at the
 | `--len N` | 64 | u32 bytes, 1..=1,000,000 | number of bytes to generate |
 | `--temperature F` | 0.0 | f32, finite ≥ 0 | 0 = engine argmax; > 0 = softmax sampling |
 | `--seed N` | 42 | u64 | seeds the temperature sampler |
+| `--state on\|off` | `on` | literal `on`/`off` | restore/persist the full network state with the model file |
 
 Prompt precedence: `--prompt` string > `--source` head > a deterministic
 1-byte default context (`a`). With `--temperature T > 0` each byte is drawn
@@ -258,43 +266,93 @@ once per engine.
   fail the engine guard "learn=true requires eta/eta_out > 0 in the model
   meta"). A model saved with non-zero rates keeps them on reload.
 
+### Full network state (warm reload)
+
+The `.lsnn` file persists the **whole network state**, not just the learned
+parameters: the recurrent/adaptive buffers that carry the network's context
+across steps — the neuron state `NEUR` (membrane `v`, ALIF adaptation `a`,
+presyn spike trace `x1`, spike `z`, pseudo-derivative `psi`, rate EMA `rate`,
+refractory counter `refr`), the readout integrator `Y`, the input trace
+`X1IN`, and the slow adaptive eligibility `EPSA` (τ_a = 2000 ms).
+
+**Why**: without them a reload is a COLD BOOT. The trained score is carried
+by the *state*, not only by the weights — the ALIF adaptation `a` in
+particular reaches O(100–700) after training and is gone after a cold boot,
+so the network's firing thresholds reset and the score collapses. Measured
+on the `abcabc` fixture (400 train windows, then one reload):
+
+| after the reload | trained (never reloaded) | warm restore | cold boot |
+|---|---|---|---|
+| score on the next window | 32/32 | **32/32** | 9/32 |
+| accuracy over the next 100 windows | 1.000 | **1.000** | 0.900 |
+
+A restored engine is **bit-identical** to the original: continuing both for
+50 windows produces the same predictions, the same losses and the same
+weights (same digest). The restore is therefore not an approximation — it is
+the same network, resumed.
+
+- `--state on|off` (default **on**) controls this in all three modes. `off`
+  strips the state on load (a deliberate cold boot) and omits it on save.
+  The banner prints `state: warm (restored N stream(s))` or `state: cold`.
+- `train` additionally persists the **corpus cursor** (the ring position),
+  so a resumed run continues where it stopped instead of re-reading the
+  corpus from the start. The cursor is trusted only when the corpus length
+  still matches the saved one; otherwise the run starts at offset 0 with a
+  notice.
+- The state layout is batch-major, so a state captured with a different
+  batch is restored stream-wise (the first `min(blob, engine)` streams are
+  restored, the rest stay cold).
+- `run`'s `/reset` still clears the state (that is the cold-start
+  operation); `/save` writes the current state back.
+
 ## Savefile format
 
-`*.lsnn` (little endian): magic `"LSNNMODL"`, u32 version = **2**, u32 JSON
+`*.lsnn` (little endian): magic `"LSNNMODL"`, u32 version = **3**, u32 JSON
 header length, then the header JSON — topology (`input/hidden[]/readout`,
 `dt_ms`, ALIF/tau/beta/gamma hyperparams, `r_target` and per-block
-`{kind,rows,cols}` list) and meta (`steps_trained`, `eta`, `eta_out`,
-`lambda_reg`, `batch`, `window`, `created`) — followed by four sections, each
-`[u32 id][u32 count][f32…]`: `0` = packed weights in canonical block order
-(input, per-layer recurrent/FF/FB, readout main + skip), `1` = dense readout
-`Wout[k][j]` over all hidden neurons, `2` = readout bias, `3` = the fixed
-random feedback matrix, row-major `[k][j]` with **`[readout][hidden_total]`**
-shape (v2; version 1 stored it square in the hidden neurons and files of that
-old format are rejected — retrain or regenerate the model). Strict loader
-(schema, counts, duplicates, trailing bytes, non-finite floats); models load
-onto ANY matching engine. Byte-level contract: `validate()` requires exactly
-256 input channels and a 256-way readout.
+`{kind,rows,cols}` list), meta (`steps_trained`, `eta`, `eta_out`,
+`lambda_reg`, `batch`, `window`, `created`) and, when the model carries a
+state, an optional `state` object (`batch`, `cursor`, `corpus_len`) —
+followed by sections, each `[u32 id][u32 count][…]`: `0` = packed weights in
+canonical block order (input, per-layer recurrent/FF/FB, readout main +
+skip), `1` = dense readout `Wout[k][j]` over all hidden neurons, `2` =
+readout bias, `3` = the fixed random feedback matrix, row-major `[k][j]`
+with **`[readout][hidden_total]`** shape (v2; version 1 stored it square in
+the hidden neurons and files of that old format are rejected — retrain or
+regenerate the model), and the optional state sections `4` = `NEUR` (as
+**u32** words — the refractory counter and the pad lane are integers, so a
+float round-trip would corrupt them), `5` = `Y`, `6` = `X1IN`, `7` = `EPSA`
+(all f32). The four state sections are present **all-or-nothing** and must
+agree with the header's `state` object.
+
+Strict loader (schema, counts, duplicates, trailing bytes, non-finite
+floats); models load onto ANY matching engine. Byte-level contract:
+`validate()` requires exactly 256 input channels and a 256-way readout.
+Version-2 files (parameters only, no state) still load — they simply carry
+no state, so such a reload stays a cold boot.
 
 ## Tests
 
-`cargo test` runs four suites (**143** tests after the P5 review wave + ring
-streaming: 45 unit + 38 CPU contract + 51 GPU contract + 9 CLI e2e):
+`cargo test` runs four suites (**219** tests after the full-state feature:
+54 unit + 47 CPU contract + 61 GPU contract + 10 CLI e2e, plus the two
+temporary investigation harnesses):
 CPU contract (rng streams + salts, topology packing/validate incl. 3-layer
 asymmetric and u32-carry guard, byte-level 256-in/256-out validation pin,
 savefile roundtrip incl. cross-topology loading and corrupt-file rejection,
 `r_target` persistence, RFC 8259 leading-zero + `f32bits:` marker strictness,
 atomic save, JSON f32 bit-exactness, flag/baseline unit tests), GPU contract
-T3–T15 (determinism, frozen bit-identity, learning moves weights +
+T3–T16 (determinism, frozen bit-identity, learning moves weights +
 reproduces bit-exactly, save/load identity, batch equivalence, state
 snapshot invariants incl. z∈{0,1}, ψ∈[0,γ/vth], partial windows, shader
 drift guard, batch-major LJ rows (T12), per-layer dispatch on [512,2048]
 (T13), reduce-kernel batch-mean on the real GPU rig incl. b1-vs-b4
 identity (T14), engine-level end-to-end batch invariance of the learned
-weights (T15), learned-bias-preserving reset (T8b)) and CLI e2e (9 tests: train →
+weights (T15), learned-bias-preserving reset (T8b), full-state round-trip
+as a warm start (T16)) and CLI e2e (10 tests: train →
 save → run REPL with learning → generate, mode-governance exit codes,
 position-independent --help, no-model-file-without-save, ring streaming
 past the corpus end, corpus-smaller-than-one-window-span + 1-byte-corpus
-ring training). Every GPU-touching test **soft-skips when no
+ring training, state-survives-save-load). Every GPU-touching test **soft-skips when no
 adapter is present**; all tests serialize on a process mutex to keep driver
 crashes attributable. `t11_learning_sanity` is a permanent learning pin
 added in P4: 120 learn windows of an abcabc… rotation on a [64,64] engine
@@ -330,6 +388,16 @@ repeat-prior ceiling 1.0).
   savefile bumped to version 2, `r_target` persisted + dt-correct
   conversion, stricter JSON/float parsing with atomic saves, and
   map/poll error capture with staging-unmap guards.
+- **The full network state is persisted (savefile v3)**: a reload is now a
+  WARM start, not a cold boot. The recurrent/adaptive buffers (`NEUR`,
+  `Y`, `X1IN`, `EPSA`) travel with the model file, and the training corpus
+  cursor with them. Measured on the abcabc fixture: the score on the first
+  window after a reload goes from **9/32 (cold boot) to 32/32 (warm
+  restore)** — equal to the never-reloaded engine — and the accuracy over
+  the next 100 windows from 0.900 to 1.000. The restore is bit-exact: the
+  original and the restored engine produce identical predictions, losses
+  and weights over 50 continued windows. `--state off` restores the old
+  cold-boot behaviour on demand.
 - **Caveats**: byte-level only (no tokenisation/BPE); learning is
   demonstrated on small synthetic fixtures, not on large natural corpora;
   generated text may split multibyte characters at `--len` boundaries

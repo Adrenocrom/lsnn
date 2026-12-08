@@ -10,8 +10,8 @@
 //! std::env::temp_dir().
 //!
 //! Run-mode flag governance (review fix): run accepts only --load / --save /
-//! --learn / --autosave-k / --window, so the REPL tests first TRAIN a tiny
-//! fixture model (train mode) and then `run --load` it.
+//! --learn / --autosave-k / --window / --state, so the REPL tests first
+//! TRAIN a tiny fixture model (train mode) and then `run --load` it.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -491,5 +491,281 @@ fn i_train_one_byte_corpus() {
     );
     assert!(out.contains("model saved:"), "model must be saved:\n{out}");
     assert!(model.exists(), "model file not created:\n{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Extract the "steps_trained N" counter of the LAST `/stats` line (the
+/// banner's "loaded: … (steps_trained N)" line is older, so the reverse
+/// scan finds the `/stats` line first).
+fn stats_steps_trained(out: &str) -> Option<u64> {
+    out.lines()
+        .rev()
+        .find_map(|l| {
+            let idx = l.find("steps_trained ")?;
+            l[idx + "steps_trained ".len()..]
+                .split_whitespace()
+                .next()?
+                .parse()
+                .ok()
+        })
+}
+
+/// Extract the "acc X" of the LAST `/stats` line (the session accuracy the
+/// warm/cold comparison is made on). Only the `stats:` line is scanned — the
+/// per-line tape lines carry their own "acc h/n" text.
+fn stats_acc(out: &str) -> Option<f32> {
+    let line = out.lines().rev().find(|l| l.starts_with("stats: "))?;
+    let idx = line.find("acc ")?;
+    line[idx + "acc ".len()..]
+        .split_whitespace()
+        .next()?
+        .parse::<f32>()
+        .ok()
+}
+
+/// The training cursor stored in a saved `.lsnn` file's header (the corpus
+/// position the state was captured at). `None` when the file carries no
+/// state header. The e2e test uses it to pin that the training position
+/// travels with the model file.
+fn state_cursor(path: &Path) -> Option<u64> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() < 16 || &bytes[0..8] != b"LSNNMODL" {
+        return None;
+    }
+    let json_len = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
+    if bytes.len() < 16 + json_len {
+        return None;
+    }
+    let header = std::str::from_utf8(&bytes[16..16 + json_len]).ok()?;
+    let key = "\"cursor\":";
+    let idx = header.find(key)?;
+    let tail = &header[idx + key.len()..];
+    let num: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+    num.parse().ok()
+}
+
+/// `n` corpus bytes starting at the ring position `cursor` — the byte the
+/// restored network expects NEXT is the corpus byte at the cursor, so a
+/// probe taken from there continues the stream the warm state was trained
+/// on. An unaligned probe would penalise the warm run for a reason that
+/// has nothing to do with the state.
+fn corpus_slice_at(corpus: &[u8], cursor: u64, n: usize) -> String {
+    if corpus.is_empty() {
+        return String::new();
+    }
+    let start = (cursor as usize) % corpus.len();
+    let bytes: Vec<u8> = (0..n)
+        .map(|i| corpus[(start + i) % corpus.len()])
+        .collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[test]
+fn j_state_survives_save_load() {
+    // The full network state (NEUR / Y / X1IN / EPSA) must travel with the
+    // model file: a reload is a WARM start, not a cold boot. The pin is
+    // that a warm-started run is NOT WORSE than a cold-started run on the
+    // SAME input — a cold boot drops the recurrent context and regresses.
+    let dir = temp_dir("state");
+    let Some(model) = train_fixture(&dir, "state") else {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+    // The fixture's OWN corpus file (the same bytes the fixture trained
+    // on): the resumed run must see the SAME corpus length for the saved
+    // training cursor to be trusted.
+    let corpus = dir.join("corpus-state.txt");
+    assert!(corpus.exists(), "the fixture corpus is missing:\n{dir:?}");
+    let corpus_bytes = std::fs::read(&corpus).expect("the fixture corpus must be readable");
+
+    // (1) Resume the training from the fixture model: the loaded state
+    // carries the corpus cursor, so the run continues where the fixture
+    // stopped and the saved model keeps the full state.
+    let warm_model = dir.join("m-state-warm.lsnn");
+    let (code, out) = run(
+        &[
+            "train",
+            "--load",
+            model.to_str().unwrap(),
+            "--source",
+            corpus.to_str().unwrap(),
+            "--window",
+            "8",
+            "--steps",
+            "600",
+            "--save",
+            warm_model.to_str().unwrap(),
+            "--seed",
+            "7",
+        ],
+        None,
+    );
+    if skipped(code, &out) {
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!("SKIP e2e state: no GPU adapter");
+        return;
+    }
+    assert_eq!(code, 0, "resumed train failed:\n{out}");
+    assert!(
+        out.contains("state: warm"),
+        "the resumed train must report a warm start:\n{out}"
+    );
+    assert!(
+        out.contains("train: resuming at corpus offset"),
+        "the resumed train must continue at the saved cursor:\n{out}"
+    );
+    assert!(warm_model.exists(), "the resumed model file is missing:\n{out}");
+    // The training position travels with the model file (the cursor is the
+    // corpus offset of the NEXT window).
+    let cursor = state_cursor(&warm_model).expect("the saved model must carry a state cursor");
+    assert!(cursor > 0, "the saved cursor must be a real position, got {cursor}");
+
+    // (2) Score the SAME input against the COLD model (the fixture output,
+    // loaded with `--state off` ⇒ a genuine cold boot) and against the
+    // WARM model (the resumed training output, which carries the full
+    // state and the additional training). The warm run must not be WORSE.
+    let probe = corpus_slice_at(&corpus_bytes, cursor, 24);
+    let stdin = format!("{probe}\n/stats\n/quit\n");
+    let (code, cold_out) = run(
+        &[
+            "run",
+            "--load",
+            model.to_str().unwrap(),
+            "--state",
+            "off",
+            "--window",
+            "8",
+            "--learn",
+            "off",
+        ],
+        Some(&stdin),
+    );
+    if skipped(code, &cold_out) {
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!("SKIP e2e state: no GPU adapter");
+        return;
+    }
+    assert_eq!(code, 0, "cold run failed:\n{cold_out}");
+    assert!(
+        cold_out.contains("state: cold"),
+        "--state off must start the engine cold:\n{cold_out}"
+    );
+    let (code, warm_out) = run(
+        &[
+            "run",
+            "--load",
+            warm_model.to_str().unwrap(),
+            "--window",
+            "8",
+            "--learn",
+            "off",
+        ],
+        Some(&stdin),
+    );
+    assert_eq!(code, 0, "warm run failed:\n{warm_out}");
+    assert!(
+        warm_out.contains("state: warm"),
+        "the warm run must report the restored state:\n{warm_out}"
+    );
+    let cold_acc = stats_acc(&cold_out).expect("cold run must report an accuracy");
+    let warm_acc = stats_acc(&warm_out).expect("warm run must report an accuracy");
+    assert!(
+        warm_acc >= cold_acc,
+        "the warm-started run must not regress: warm {warm_acc} < cold {cold_acc}\n\
+         cold:\n{cold_out}\nwarm:\n{warm_out}"
+    );
+
+    // (3) run → /save → run: the state must survive the SAVE too (the
+    // second run starts warm from the first run's state), the accuracy
+    // must not regress and the steps_trained counter must CONTINUE.
+    // The stdin here MUST carry the `/save` command (the bare `/save`
+    // writes to the `--save` path, i.e. `out2`) — without it the run
+    // never writes the file and the round-trip cannot be observed.
+    let out2 = dir.join("m-state-out2.lsnn");
+    let save_stdin = format!("{probe}\n/save\n/stats\n/quit\n");
+    let (code, first_out) = run(
+        &[
+            "run",
+            "--load",
+            warm_model.to_str().unwrap(),
+            "--window",
+            "8",
+            "--save",
+            out2.to_str().unwrap(),
+        ],
+        Some(&save_stdin),
+    );
+    assert_eq!(code, 0, "first run failed:\n{first_out}");
+    assert!(
+        first_out.contains("state: warm"),
+        "the first run must report the restored state:\n{first_out}"
+    );
+    assert!(out2.exists(), "the saved model is missing:\n{first_out}");
+    let first_acc = stats_acc(&first_out).expect("first run must report an accuracy");
+    let first_steps =
+        stats_steps_trained(&first_out).expect("first run must report steps_trained");
+    let (code, second_out) = run(
+        &[
+            "run",
+            "--load",
+            out2.to_str().unwrap(),
+            "--window",
+            "8",
+        ],
+        Some(&stdin),
+    );
+    assert_eq!(code, 0, "second run failed:\n{second_out}");
+    assert!(
+        second_out.contains("state: warm"),
+        "the second run must restore the state saved by the first:\n{second_out}"
+    );
+    let second_acc = stats_acc(&second_out).expect("second run must report an accuracy");
+    let second_steps =
+        stats_steps_trained(&second_out).expect("second run must report steps_trained");
+    assert!(
+        second_acc >= first_acc,
+        "the second (warm) run must not regress: second {second_acc} < first {first_acc}\n\
+         first:\n{first_out}\nsecond:\n{second_out}"
+    );
+    assert!(
+        second_steps >= first_steps,
+        "the second run must continue the trained-step counter: \
+         second {second_steps} < first {first_steps}"
+    );
+
+    // (4) `--state off` must strip the state again: the reload is a cold
+    // boot and the saved file carries no state.
+    let cold_again = dir.join("m-state-cold.lsnn");
+    let (code, out) = run(
+        &[
+            "run",
+            "--load",
+            warm_model.to_str().unwrap(),
+            "--state",
+            "off",
+            "--window",
+            "8",
+            "--learn",
+            "off",
+            "--save",
+            cold_again.to_str().unwrap(),
+        ],
+        Some("abcabcabc\n/save\n/quit\n"),
+    );
+    if skipped(code, &out) {
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!("SKIP e2e state: no GPU adapter");
+        return;
+    }
+    assert_eq!(code, 0, "--state off run failed:\n{out}");
+    assert!(
+        out.contains("state: cold"),
+        "--state off must start the engine cold:\n{out}"
+    );
+    assert!(cold_again.exists(), "the --state off model is missing:\n{out}");
+    assert!(
+        state_cursor(&cold_again).is_none(),
+        "a --state off save must carry NO state:\n{out}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

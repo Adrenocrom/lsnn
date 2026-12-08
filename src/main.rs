@@ -70,6 +70,9 @@ accepted set is a usage error, exit 2):
   --seed N               init/sampling seed u64 (default 42)
   --load PATH            load a previously saved .lsnn model
   --save PATH            save target (default \"model.lsnn\"; train, run)
+  --state on|off         save/restore the full network state (recurrent +
+                         adaptive buffers) with the model file (default on;
+                         train, run, generate)
   --learn on|off         start the REPL learning on/off (default on; run only)
   --autosave-k N         autosave every N learned lines (default 0 = off;
                          run only)
@@ -126,11 +129,14 @@ const TRAIN_FLAGS: &[&str] = &[
     "--source", "--hidden", "--batch", "--window", "--steps", "--eta",
     "--eta-out", "--lambda-reg", "--tau-a", "--beta", "--alif-fraction",
     "--refrac", "--r-target", "--fb-scale", "--seed", "--load", "--save",
-    "--allow-big",
+    "--allow-big", "--state",
 ];
-const RUN_FLAGS: &[&str] = &["--load", "--save", "--learn", "--autosave-k", "--window"];
+const RUN_FLAGS: &[&str] = &[
+    "--load", "--save", "--learn", "--autosave-k", "--window", "--state",
+];
 const GEN_FLAGS: &[&str] = &[
     "--load", "--prompt", "--source", "--len", "--temperature", "--seed",
+    "--state",
 ];
 /// Every flag this parser knows (anything else is "unknown flag").
 const KNOWN_FLAGS: &[&str] = &[
@@ -138,7 +144,7 @@ const KNOWN_FLAGS: &[&str] = &[
     "--eta", "--eta-out", "--lambda-reg", "--tau-a", "--beta",
     "--alif-fraction", "--refrac", "--r-target", "--fb-scale", "--seed",
     "--load", "--save", "--autosave-k", "--len", "--temperature", "--prompt",
-    "--learn",
+    "--learn", "--state",
 ];
 
 /// Upper bounds enforced by the single validation pass (clear ranges in the
@@ -299,6 +305,7 @@ fn dispatch(cfg: Cfg) -> Result<(), String> {
                 lambda_reg: f.lambda_reg,
                 seed: f.seed,
                 autosave_k: f.autosave_k,
+                state: f.state_runtime,
             };
             train::run_train(&cfg)
         }
@@ -324,6 +331,7 @@ fn dispatch(cfg: Cfg) -> Result<(), String> {
                 seed: f.seed,
                 learn: f.learn_runtime,
                 autosave_k: f.autosave_k,
+                state: f.state_runtime,
             };
             run::run_repl(&cfg)
         }
@@ -354,6 +362,7 @@ fn dispatch(cfg: Cfg) -> Result<(), String> {
                 seed: f.seed,
                 len: f.len,
                 temperature: f.temperature,
+                state: f.state_runtime,
             };
             textgen::run_generate(&cfg)
         }
@@ -387,6 +396,10 @@ struct Flags {
     temperature: f32,
     prompt: Option<String>,
     learn_runtime: bool,
+    /// Whether the FULL network state (recurrent + adaptive buffers) is
+    /// written to / read from the model file. Default ON: a reload that
+    /// drops the state is a cold boot, which regresses training.
+    state_runtime: bool,
 }
 
 impl Default for Flags {
@@ -417,6 +430,9 @@ impl Default for Flags {
             prompt: None,
             // run mode default: learning ON (plan.md run.rs contract).
             learn_runtime: true,
+            // The full network state travels with the model file by
+            // default (a state-less reload is a cold boot).
+            state_runtime: true,
         }
     }
 }
@@ -509,6 +525,14 @@ fn parse_flags(argv: &[String], mode: Mode) -> Result<Flags, FlagError> {
                     "on" => f.learn_runtime = true,
                     "off" => f.learn_runtime = false,
                     other => return Err(format!("--learn expects on|off, got '{other}'").into()),
+                }
+            }
+            "--state" => {
+                let v = take_val(&mut i, key)?;
+                match v.as_str() {
+                    "on" => f.state_runtime = true,
+                    "off" => f.state_runtime = false,
+                    other => return Err(format!("--state expects on|off, got '{other}'").into()),
                 }
             }
             // Governance + KNOWN_FLAGS make every other key unreachable.

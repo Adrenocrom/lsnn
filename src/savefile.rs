@@ -1,12 +1,13 @@
 //! Savefile (`*.lsnn`) for lsnn models + hand-rolled JSON header (P1).
 //!
-//! Binary layout (VERSION = 2, v2 review wave; version-1 files are rejected:
-//! their section 3 was a square hidden_total² feedback matrix, which the
-//! engine cannot consume, and their header lacked the now-required
-//! `topology.r_target` key):
+//! Binary layout (VERSION = 3; version-2 files — parameters only — still
+//! LOAD, they simply carry no state, so a v2 reload stays a cold boot;
+//! version-1 files are rejected: their section 3 was a square hidden_total²
+//! feedback matrix, which the engine cannot consume, and their header
+//! lacked the now-required `topology.r_target` key):
 //! ```text
 //! MAGIC "LSNNMODL" (8 bytes)
-//! u32le VERSION (=2)
+//! u32le VERSION (=3)
 //! u32le json_len
 //! json_len bytes: UTF-8 JSON header (schema below)
 //! sections, each: u32le id | u32le count | count × f32le
@@ -15,12 +16,32 @@
 //!   2 = bias    (len = readout)
 //!   3 = fb      (row-major [k post][j presyn], len = readout*hidden_total)
 //! ```
+//! v3 adds the FULL NETWORK STATE sections — the recurrent/adaptive buffers
+//! that carry the network's context across steps. Without them a reload is
+//! a COLD BOOT (membrane, adaptation, spike trace, refractory counter,
+//! readout integrator and the slow adaptive eligibility are dropped) and
+//! training regresses; with them a reload is a WARM start.
+//! ```text
+//!   4 = neur    (u32 WORDS, len = batch*hidden_total*8 — the WGSL
+//!                `struct Neur` record: v,a,x1,z,psi,rate as f32 bits,
+//!                then refr (u32) and pad (u32))
+//!   5 = y       (f32, len = batch*readout — the readout integrator)
+//!   6 = x1in    (f32, len = batch*input — the input trace)
+//!   7 = epsa    (f32, len = batch*synapse_count — the slow adaptive
+//!                eligibility)
+//! ```
+//! Section 4 keeps the two u32 lanes (refr, pad) as raw words — a float
+//! round-trip would corrupt the refractory counter.
+//!
 //! Header JSON schema (exactly, unknown/duplicate keys rejected):
 //! `{"topology":{"input","hidden":[u32..],"readout","dt_ms","alif_fraction",
 //!  "refrac_steps","tau_m_ms","tau_a_ms","beta","gamma_pd","fb_scale",
 //!  "r_target","blocks":[{"kind","rows","cols"}..]},
 //!  "meta":{"steps_trained","eta","eta_out","lambda_reg","batch","window",
-//!  "created"}}`
+//!  "created"},
+//!  "state":{"batch","cursor","corpus_len"}}`
+//! The `"state"` object is OPTIONAL: it is present iff the file carries the
+//! state sections 4..7 (all four present or all four absent).
 //!
 //! Float roundtrip: numbers are written with `{:e}` (shortest roundtrip
 //! digits); the writer verifies the string parses back bit-exactly as f32 and
@@ -32,10 +53,31 @@ use crate::topology::{BlockKind, NeuronParams, Topology};
 use std::path::Path;
 
 pub const MAGIC: &[u8; 8] = b"LSNNMODL";
-/// v2 (v2 review wave): section 3 fb is [readout × hidden_total] (was square
-/// hidden_total²) and the header gains the required `r_target` topology key;
-/// version-1 files error out with a retrain/regenerate hint.
-pub const VERSION: u32 = 2;
+/// v3: adds the full-network-state sections (4..7) and the optional
+/// `"state"` header object. v2 files (parameters only, no state) still
+/// LOAD — they simply carry no state, so a v2 reload stays a cold boot.
+pub const VERSION: u32 = 3;
+/// Oldest file version this loader still accepts (v2 = parameters only).
+pub const MIN_VERSION: u32 = 2;
+/// First file version that carries the full-network-state sections (4..7).
+/// Files older than this may not contain them.
+pub const STATE_VERSION: u32 = 3;
+
+/// Section ids in the `.lsnn` file.
+pub const SEC_WEIGHTS: u32 = 0;
+pub const SEC_WOUT: u32 = 1;
+pub const SEC_BIAS: u32 = 2;
+pub const SEC_FB: u32 = 3;
+/// Full network state: NEUR records (u32 words).
+pub const SEC_NEUR: u32 = 4;
+/// Full network state: readout integrator Y (f32).
+pub const SEC_Y: u32 = 5;
+/// Full network state: input trace X1IN (f32).
+pub const SEC_X1IN: u32 = 6;
+/// Full network state: adaptive eligibility EPSA (f32).
+pub const SEC_EPSA: u32 = 7;
+/// Number of section ids the v3 format defines.
+pub const SEC_COUNT: usize = 8;
 
 /// Per-buffer PRNG salts (see `rng::salt`). Each buffer gets its own stream
 /// `SplitMix64::new(salt(seed, SALT_*))` so buffers are independent for a
@@ -100,6 +142,96 @@ impl Meta {
     }
 }
 
+/// Full persistent network state — the recurrent/adaptive buffers that
+/// carry the network's context across steps. Persisting them turns a
+/// reload into a WARM start (the network continues exactly where it left
+/// off) instead of a cold boot.
+///
+/// All buffers are BATCH-major (`idx = b * n + i`), so a blob is only
+/// meaningful for the batch it was captured with; [`StateBlob::validate`]
+/// checks the shapes against a topology.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StateBlob {
+    /// Batch the state was captured with (the state layout is batch-major).
+    pub batch: u32,
+    /// Training cursor: how many corpus bytes had been fed to the network
+    /// when the state was captured. 0 = unset (run/generate modes).
+    pub cursor: u64,
+    /// Length of the corpus the cursor refers to; 0 = unset. A resume only
+    /// trusts the cursor when the corpus length still matches.
+    pub corpus_len: u64,
+    /// NEUR records: [`StateBlob::NEUR_WORDS`] u32 words per
+    /// (neuron, batch) element, batch-major. Word layout (the WGSL
+    /// `struct Neur`): 0=v(f32 bits), 1=a(f32 bits), 2=x1(f32 bits),
+    /// 3=z(f32 bits), 4=psi(f32 bits), 5=rate(f32 bits), 6=refr(u32),
+    /// 7=pad(u32). The two u32 lanes are why NEUR is stored as raw u32
+    /// words and not as f32 (a float round-trip would corrupt the
+    /// refractory counter).
+    pub neur: Vec<u32>,
+    /// Readout integrator Y: batch × readout f32, batch-major.
+    pub y: Vec<f32>,
+    /// Input trace X1IN: batch × input f32, batch-major.
+    pub x1in: Vec<f32>,
+    /// Adaptive eligibility EPSA: batch × synapse_count f32, batch-major.
+    pub epsa: Vec<f32>,
+}
+
+impl StateBlob {
+    /// u32 words per NEUR record (the WGSL `struct Neur` is 32 B).
+    pub const NEUR_WORDS: usize = 8;
+    /// Number of NEUR float lanes (the last two words are u32: refr, pad).
+    pub const NEUR_F32_LANES: usize = 6;
+
+    /// Expected element counts `(neur_words, y, x1in, epsa)` for a topology
+    /// and batch size.
+    pub fn expected_len(topo: &Topology, batch: u32) -> (usize, usize, usize, usize) {
+        let b = batch as usize;
+        let ht = topo.hidden_total() as usize;
+        (
+            b * ht * Self::NEUR_WORDS,
+            b * topo.readout as usize,
+            b * topo.input as usize,
+            b * topo.synapse_count() as usize,
+        )
+    }
+
+    /// Validate the blob's shapes against a topology. Returns a clear
+    /// message naming the offending buffer and the expected count.
+    pub fn validate(&self, topo: &Topology) -> Result<(), String> {
+        if self.batch == 0 {
+            return Err("state: batch must be >= 1".to_string());
+        }
+        let (n_neur, n_y, n_x1in, n_epsa) = Self::expected_len(topo, self.batch);
+        for (what, got, want) in [
+            ("neur", self.neur.len(), n_neur),
+            ("y", self.y.len(), n_y),
+            ("x1in", self.x1in.len(), n_x1in),
+            ("epsa", self.epsa.len(), n_epsa),
+        ] {
+            if got != want {
+                return Err(format!(
+                    "state: {what} length {got} != expected {want} for batch {} \
+                     and this topology",
+                    self.batch
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// f32 view of NEUR lane `lane` (0..NEUR_F32_LANES) of element `idx`.
+    #[allow(dead_code)] // contract API: exercised only by the test targets
+    pub fn neur_lane(&self, idx: usize, lane: usize) -> f32 {
+        f32::from_bits(self.neur[idx * Self::NEUR_WORDS + lane])
+    }
+
+    /// Refractory counter (steps remaining) of NEUR element `idx`.
+    #[allow(dead_code)] // contract API: exercised only by the test targets
+    pub fn neur_refr(&self, idx: usize) -> u32 {
+        self.neur[idx * Self::NEUR_WORDS + 6]
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Model {
     pub topology: Topology,
@@ -112,6 +244,10 @@ pub struct Model {
     /// Fixed random feedback `[k post][j presyn]`, readout × hidden_total.
     pub fb: Vec<f32>,
     pub meta: Meta,
+    /// Full network state (recurrent + adaptive buffers). `None` = the
+    /// model carries no state (a fresh model, or a v2 file): loading it
+    /// yields a COLD start.
+    pub state: Option<StateBlob>,
 }
 
 impl Model {
@@ -182,6 +318,10 @@ impl Model {
             bias,
             fb,
             meta,
+            // A freshly built model carries NO engine state: the engine
+            // zeroes NEUR/Y/X1IN/EPSA at construction, so persisting an
+            // empty blob here would only bloat the file.
+            state: None,
         }
     }
 
@@ -190,6 +330,11 @@ impl Model {
     /// first, then a single POSIX `rename` — an interrupted save can no
     /// longer leave a truncated `.lsnn` at `path`. On rename failure the
     /// `.tmp` is removed and the error returned; `load` is unchanged.
+    ///
+    /// v3: when the model carries a [`StateBlob`], the full-network-state
+    /// sections (4..7) are appended after the parameter sections and the
+    /// header gains the `"state"` object; a state-less model produces the
+    /// v2-shaped file (two header keys, four parameter sections).
     pub fn save(&self, path: &Path) -> Result<(), String> {
         self.topology.validate()?;
         let sc = self.topology.synapse_count();
@@ -226,15 +371,48 @@ impl Model {
         // loader rejects them, so a NaN that slipped through a hostile model
         // would produce an unloadable file; fail HERE with a clear message.
         for (id, data, what) in [
-            (0u32, &self.weights, "weights"),
-            (1u32, &self.wout, "wout"),
-            (2u32, &self.bias, "bias"),
-            (3u32, &self.fb, "fb"),
+            (SEC_WEIGHTS, &self.weights, "weights"),
+            (SEC_WOUT, &self.wout, "wout"),
+            (SEC_BIAS, &self.bias, "bias"),
+            (SEC_FB, &self.fb, "fb"),
         ] {
             if let Some(i) = data.iter().position(|f| !f.is_finite()) {
                 return Err(format!(
                     "save: non-finite float in section {id} ({what}) at index {i}"
                 ));
+            }
+        }
+        // v3: the full-network-state sections are written ONLY when the
+        // model carries a blob — a state-less model keeps the v2-shaped
+        // file (two header keys, four parameter sections) so old readers
+        // and old fixtures keep working.
+        if let Some(st) = &self.state {
+            st.validate(&self.topology)
+                .map_err(|e| format!("save: {e}"))?;
+            for (id, data, what) in [
+                (SEC_Y, &st.y, "y"),
+                (SEC_X1IN, &st.x1in, "x1in"),
+                (SEC_EPSA, &st.epsa, "epsa"),
+            ] {
+                if let Some(i) = data.iter().position(|f| !f.is_finite()) {
+                    return Err(format!(
+                        "save: non-finite float in section {id} ({what}) at index {i}"
+                    ));
+                }
+            }
+            // NEUR holds six f32 lanes per record; the last two words are
+            // u32 (refr, pad) and must NOT be float-checked (a refractory
+            // counter of 3 is a perfectly legal u32).
+            for r in 0..st.neur.len() / StateBlob::NEUR_WORDS {
+                for lane in 0..StateBlob::NEUR_F32_LANES {
+                    let word = st.neur[r * StateBlob::NEUR_WORDS + lane];
+                    if !f32::from_bits(word).is_finite() {
+                        return Err(format!(
+                            "save: non-finite float in section {SEC_NEUR} (neur) at \
+                             index {r} (lane {lane})"
+                        ));
+                    }
+                }
             }
         }
         let json = self.header_json();
@@ -246,10 +424,17 @@ impl Model {
         buf.extend_from_slice(&VERSION.to_le_bytes());
         buf.extend_from_slice(&(json.len() as u32).to_le_bytes());
         buf.extend_from_slice(json.as_bytes());
-        write_section(&mut buf, 0, &self.weights)?;
-        write_section(&mut buf, 1, &self.wout)?;
-        write_section(&mut buf, 2, &self.bias)?;
-        write_section(&mut buf, 3, &self.fb)?;
+        write_section(&mut buf, SEC_WEIGHTS, &self.weights)?;
+        write_section(&mut buf, SEC_WOUT, &self.wout)?;
+        write_section(&mut buf, SEC_BIAS, &self.bias)?;
+        write_section(&mut buf, SEC_FB, &self.fb)?;
+        // v3: state sections follow the parameter sections in id order.
+        if let Some(st) = &self.state {
+            write_section_u32(&mut buf, SEC_NEUR, &st.neur)?;
+            write_section(&mut buf, SEC_Y, &st.y)?;
+            write_section(&mut buf, SEC_X1IN, &st.x1in)?;
+            write_section(&mut buf, SEC_EPSA, &st.epsa)?;
+        }
         // Atomic publish: write the .tmp sibling, then rename over `path`.
         let tmp = {
             let mut name = path.as_os_str().to_os_string();
@@ -275,6 +460,11 @@ impl Model {
     /// schema, topology rebuilt + `validate()`d, section counts vs expected
     /// lengths, missing/extra/duplicate sections, trailing bytes, non-finite
     /// floats, bad UTF-8 JSON.
+    ///
+    /// v3: version-2 files (parameters only) still load and yield
+    /// `state == None` (a cold boot); a v3 file carries the state sections
+    /// 4..7 and the optional `"state"` header object, and the two must
+    /// agree (all four sections present or all four absent).
     pub fn load(path: &Path) -> Result<Model, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("load {}: {e}", path.display()))?;
         if bytes.len() < 16 {
@@ -284,7 +474,7 @@ impl Model {
             return Err("load: bad magic (expected LSNNMODL)".to_string());
         }
         let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-        if version != VERSION {
+        if version < MIN_VERSION || version > VERSION {
             if version == 1 {
                 // v2 format bump: version-1 files carry the old square
                 // hidden_total² feedback matrix AND a header without the
@@ -307,12 +497,18 @@ impl Model {
         let fields = j
             .as_obj()
             .map_err(|e| format!("load: header JSON: {e}"))?;
-        check_keys(fields, &["topology", "meta"], "header")?;
+        // v3: "state" is optional (present iff the file carries the state
+        // sections); "topology" and "meta" stay mandatory.
+        check_keys_opt(fields, &["topology", "meta"], &["state"], "header")?;
         let (input, readout, hidden, dt_ms, neuron, raw_blocks) = parse_topology_header(&j)?;
         let meta = parse_meta_header(&j)?;
+        let state_header = parse_state_header(&j)?;
         let topology =
             Topology::rebuild(input, readout, hidden, dt_ms, neuron, raw_blocks)?;
-        let mut sections: [Option<Vec<f32>>; 4] = [None, None, None, None];
+        // Sections are read as RAW u32 words: the f32 sections are decoded
+        // afterwards, and section 4 (NEUR) keeps its words verbatim (its
+        // refractory counter is a u32, not a float).
+        let mut sections: [Option<Vec<u32>>; SEC_COUNT] = std::array::from_fn(|_| None);
         let mut pos = 16 + json_len;
         while pos < bytes.len() {
             if bytes.len() - pos < 8 {
@@ -321,7 +517,14 @@ impl Model {
             let id = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
             let count = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap());
             pos += 8;
-            if id >= 4 {
+            if version < STATE_VERSION && id >= SEC_NEUR {
+                // v2 files have no state sections — their ids 4.. are a
+                // format error, not a silently ignored extension.
+                return Err(format!(
+                    "load: section id {id} is not valid in version {version}"
+                ));
+            }
+            if id as usize >= SEC_COUNT {
                 return Err(format!("load: unknown section id {id}"));
             }
             if sections[id as usize].is_some() {
@@ -331,24 +534,62 @@ impl Model {
                 .checked_mul(4)
                 .ok_or_else(|| "load: section size overflow".to_string())?;
             if bytes.len() - pos < need {
+                let unit = if id == SEC_NEUR { "words" } else { "floats" };
                 return Err(format!(
-                    "load: truncated section {id} payload ({count} floats)"
+                    "load: truncated section {id} payload ({count} {unit})"
                 ));
             }
             let mut data = Vec::with_capacity(count as usize);
             for k in 0..count {
-                let f = f32::from_le_bytes(
-                    bytes[pos..pos + 4].try_into().expect("section float"),
+                let word = u32::from_le_bytes(
+                    bytes[pos..pos + 4].try_into().expect("section word"),
                 );
                 pos += 4;
-                if !f.is_finite() {
-                    return Err(format!(
-                        "load: non-finite float in section {id} at index {k}"
-                    ));
+                if id != SEC_NEUR {
+                    let f = f32::from_bits(word);
+                    if !f.is_finite() {
+                        return Err(format!(
+                            "load: non-finite float in section {id} at index {k}"
+                        ));
+                    }
                 }
-                data.push(f);
+                data.push(word);
             }
             sections[id as usize] = Some(data);
+        }
+        // NEUR: the six float lanes of every record must be finite (the
+        // u32 lanes refr/pad are integers and are NOT float-checked).
+        if let Some(words) = &sections[SEC_NEUR as usize] {
+            for r in 0..words.len() / StateBlob::NEUR_WORDS {
+                for lane in 0..StateBlob::NEUR_F32_LANES {
+                    let w = words[r * StateBlob::NEUR_WORDS + lane];
+                    if !f32::from_bits(w).is_finite() {
+                        return Err(format!(
+                            "load: non-finite float in section {SEC_NEUR} (neur) \
+                             at record {r} lane {lane}"
+                        ));
+                    }
+                }
+            }
+        }
+        // v3: the optional header "state" object and the state sections must
+        // agree — all four sections present or all four absent.
+        for id in SEC_NEUR..=SEC_EPSA {
+            let present = sections[id as usize].is_some();
+            match state_header {
+                Some(_) if !present => {
+                    return Err(format!(
+                        "load: state header present but section {id} is missing"
+                    ));
+                }
+                None if present => {
+                    return Err(format!(
+                        "load: state section {id} present but the header has no \
+                         state object"
+                    ));
+                }
+                _ => {}
+            }
         }
         let expected = [
             topology.synapse_count(),
@@ -369,9 +610,63 @@ impl Model {
                     expected[id]
                 ));
             }
-            out[id] = data;
+            out[id] = data.iter().map(|w| f32::from_bits(*w)).collect();
         }
         let [weights, wout, bias, fb] = out;
+        // v3: rebuild the state blob (all four sections are present here —
+        // the consistency check above guaranteed it).
+        let state = match state_header {
+            Some((batch, cursor, corpus_len)) => {
+                let (n_neur, n_y, n_x1in, n_epsa) =
+                    StateBlob::expected_len(&topology, batch);
+                let neur = sections[SEC_NEUR as usize]
+                    .take()
+                    .ok_or_else(|| format!("load: missing section {SEC_NEUR}"))?;
+                let y = sections[SEC_Y as usize]
+                    .take()
+                    .ok_or_else(|| format!("load: missing section {SEC_Y}"))?;
+                let x1in = sections[SEC_X1IN as usize]
+                    .take()
+                    .ok_or_else(|| format!("load: missing section {SEC_X1IN}"))?;
+                let epsa = sections[SEC_EPSA as usize]
+                    .take()
+                    .ok_or_else(|| format!("load: missing section {SEC_EPSA}"))?;
+                if neur.len() != n_neur {
+                    return Err(format!(
+                        "load: section {SEC_NEUR} count {} != expected {n_neur}",
+                        neur.len()
+                    ));
+                }
+                if y.len() != n_y {
+                    return Err(format!(
+                        "load: section {SEC_Y} count {} != expected {n_y}",
+                        y.len()
+                    ));
+                }
+                if x1in.len() != n_x1in {
+                    return Err(format!(
+                        "load: section {SEC_X1IN} count {} != expected {n_x1in}",
+                        x1in.len()
+                    ));
+                }
+                if epsa.len() != n_epsa {
+                    return Err(format!(
+                        "load: section {SEC_EPSA} count {} != expected {n_epsa}",
+                        epsa.len()
+                    ));
+                }
+                Some(StateBlob {
+                    batch,
+                    cursor,
+                    corpus_len,
+                    neur,
+                    y: y.iter().map(|w| f32::from_bits(*w)).collect(),
+                    x1in: x1in.iter().map(|w| f32::from_bits(*w)).collect(),
+                    epsa: epsa.iter().map(|w| f32::from_bits(*w)).collect(),
+                })
+            }
+            None => None,
+        };
         // v2 review fix: lambda_reg stays persisted in Meta (train schedule),
         // but NeuronParams.lambda_reg (learn_signal's rate-regulariser
         // weight) must MATCH it or a re-annotated meta.lambda_reg would be
@@ -386,6 +681,7 @@ impl Model {
             bias,
             fb,
             meta,
+            state,
         })
     }
 
@@ -412,6 +708,8 @@ impl Model {
     }
 
     /// Hand-rolled header JSON — exactly the schema in the module docs.
+    /// The optional `"state"` object is emitted only when the model carries
+    /// a state blob (it must agree with the state sections in the file).
     fn header_json(&self) -> String {
         let t = &self.topology;
         let n = &t.neuron;
@@ -449,9 +747,13 @@ impl Model {
             ));
         }
         s.push_str("]},");
-        s.push_str(&format!(
+        // The meta object is assembled on its own so the optional state
+        // object can be appended as a THIRD top-level key without
+        // disturbing the v2-shaped two-key header.
+        let mut meta_part = String::with_capacity(256);
+        meta_part.push_str(&format!(
             "\"meta\":{{\"steps_trained\":{},\"eta\":{},\"eta_out\":{},\"lambda_reg\":{},\
-             \"batch\":{},\"window\":{},\"created\":\"{}\"}}}}",
+             \"batch\":{},\"window\":{},\"created\":\"{}\"}}",
             m.steps_trained,
             json_f32(m.eta),
             json_f32(m.eta_out),
@@ -460,6 +762,16 @@ impl Model {
             m.window,
             json_escape(&m.created)
         ));
+        s.push_str(&meta_part);
+        // v3: the optional "state" object — present iff the file carries the
+        // state sections 4..7.
+        if let Some(st) = &self.state {
+            s.push_str(&format!(
+                ",\"state\":{{\"batch\":{},\"cursor\":{},\"corpus_len\":{}}}",
+                st.batch, st.cursor, st.corpus_len
+            ));
+        }
+        s.push('}');
         s
     }
 }
@@ -472,6 +784,22 @@ fn write_section(buf: &mut Vec<u8>, id: u32, data: &[f32]) -> Result<(), String>
     buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
     for f in data {
         buf.extend_from_slice(&f.to_le_bytes());
+    }
+    Ok(())
+}
+
+/// Raw u32 section payload — the same `[u32 id][u32 count][count × u32le]`
+/// layout as [`write_section`], but with the words stored verbatim. Needed
+/// for the NEUR section, whose refractory counter is a u32 (a float
+/// round-trip would mangle it).
+fn write_section_u32(buf: &mut Vec<u8>, id: u32, data: &[u32]) -> Result<(), String> {
+    if data.len() > u32::MAX as usize {
+        return Err(format!("save: section {id} exceeds u32 count"));
+    }
+    buf.extend_from_slice(&id.to_le_bytes());
+    buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    for w in data {
+        buf.extend_from_slice(&w.to_le_bytes());
     }
     Ok(())
 }
@@ -580,14 +908,32 @@ const META_KEYS: &[&str] = &[
 
 /// Strict object schema: every schema key exactly once, no unknown keys.
 fn check_keys(obj: &[(String, json::Json)], schema: &[&str], what: &str) -> Result<(), String> {
+    check_keys_opt(obj, schema, &[], what)
+}
+
+/// Strict object schema with OPTIONAL keys: every `required` key exactly
+/// once, every `optional` key at most once, no unknown keys. The optional
+/// set exists because the v3 header's `"state"` object is present only in
+/// files that carry the state sections.
+fn check_keys_opt(
+    obj: &[(String, json::Json)],
+    required: &[&str],
+    optional: &[&str],
+    what: &str,
+) -> Result<(), String> {
     for (k, _) in obj {
-        if !schema.contains(&k.as_str()) {
+        if !required.contains(&k.as_str()) && !optional.contains(&k.as_str()) {
             return Err(format!("{what}: unknown key '{k}'"));
         }
     }
-    for req in schema {
+    for req in required {
         if obj.iter().filter(|(k, _)| k == req).count() != 1 {
             return Err(format!("{what}: key '{req}' missing or duplicated"));
+        }
+    }
+    for opt in optional {
+        if obj.iter().filter(|(k, _)| k == opt).count() > 1 {
+            return Err(format!("{what}: key '{opt}' duplicated"));
         }
     }
     Ok(())
@@ -745,6 +1091,31 @@ fn parse_meta_header(j: &json::Json) -> Result<Meta, String> {
         window,
         created,
     })
+}
+
+/// Optional v3 header object `"state"`: `{"batch":N,"cursor":U,"corpus_len":U}`.
+/// Returns `None` when the key is absent (a v2-shaped header, i.e. a file
+/// without state sections), else the `(batch, cursor, corpus_len)` triple.
+fn parse_state_header(j: &json::Json) -> Result<Option<(u32, u64, u64)>, String> {
+    let Some(obj) = j.get("state") else {
+        return Ok(None);
+    };
+    let fields = obj
+        .as_obj()
+        .map_err(|e| format!("header state: {e}"))?;
+    check_keys(fields, &["batch", "cursor", "corpus_len"], "state")?;
+    let g = |k: &str| -> Result<&json::Json, String> {
+        j.get("state")
+            .and_then(|s| s.get(k))
+            .ok_or_else(|| format!("state: missing '{k}'"))
+    };
+    let batch = g("batch")?.as_u32()?;
+    if batch == 0 {
+        return Err("state: batch must be >= 1".to_string());
+    }
+    let cursor = g("cursor")?.as_u64()?;
+    let corpus_len = g("corpus_len")?.as_u64()?;
+    Ok(Some((batch, cursor, corpus_len)))
 }
 
 /// Minimal strict JSON (RFC 8259 subset) recursive-descent parser used for
@@ -1661,5 +2032,299 @@ mod tests {
         assert!(!sibling.exists(), "tmp must be renamed away");
         Model::load(&p).unwrap();
         std::fs::remove_file(&p).unwrap();
+    }
+
+    // ---------- v3: full network state ----------
+
+    /// A recognisable state blob for `topo` at `batch`: the NEUR records
+    /// carry distinct float bits per lane plus a refractory counter of 2 and
+    /// a zero pad word, the float buffers carry recognisable values.
+    fn state_blob(topo: &Topology, batch: u32) -> StateBlob {
+        let (n_neur, n_y, n_x1in, n_epsa) = StateBlob::expected_len(topo, batch);
+        let mut neur = Vec::with_capacity(n_neur);
+        for r in 0..n_neur / StateBlob::NEUR_WORDS {
+            for lane in 0..StateBlob::NEUR_F32_LANES {
+                // Distinct, finite, non-zero values per (record, lane).
+                let v = (r as f32) * 0.5 + (lane as f32) * 0.125 + 0.25;
+                neur.push(v.to_bits());
+            }
+            neur.push(2); // refr (u32 lane)
+            neur.push(0); // pad (u32 lane)
+        }
+        let y: Vec<f32> = (0..n_y).map(|i| i as f32 * 0.25 - 1.0).collect();
+        let x1in: Vec<f32> = (0..n_x1in).map(|i| -(i as f32) * 0.5).collect();
+        let epsa: Vec<f32> = (0..n_epsa).map(|i| i as f32 * 1e-3).collect();
+        StateBlob {
+            batch,
+            cursor: 1234,
+            corpus_len: 5678,
+            neur,
+            y,
+            x1in,
+            epsa,
+        }
+    }
+
+    #[test]
+    fn state_blob_roundtrip_bit_exact() {
+        let topo = small_topo();
+        let mut model = Model::new_random(topo.clone(), 21, Meta::default());
+        let st = state_blob(&topo, 2);
+        model.state = Some(st.clone());
+        let p = tmp_path("state_rt");
+        model.save(&p).unwrap();
+        let back = Model::load(&p).unwrap_or_else(|e| panic!("load: {e}"));
+        std::fs::remove_file(&p).unwrap();
+
+        // The parameters still round-trip unchanged.
+        assert_eq!(back.topology, model.topology);
+        assert_eq!(back.meta, model.meta);
+        assert_bits_eq(&model.weights, &back.weights);
+        assert_bits_eq(&model.wout, &back.wout);
+        assert_bits_eq(&model.bias, &back.bias);
+        assert_bits_eq(&model.fb, &back.fb);
+
+        // The state round-trips BIT-EXACTLY: the NEUR words are compared as
+        // raw u32 (the refractory counter is not a float!), the float
+        // buffers by their bit patterns.
+        let got = back.state.expect("state must survive the roundtrip");
+        assert_eq!(got.batch, st.batch);
+        assert_eq!(got.cursor, st.cursor);
+        assert_eq!(got.corpus_len, st.corpus_len);
+        assert_eq!(got.neur.len(), st.neur.len());
+        for (i, (a, b)) in st.neur.iter().zip(got.neur.iter()).enumerate() {
+            assert_eq!(a, b, "neur word {i}");
+        }
+        assert_bits_eq(&st.y, &got.y);
+        assert_bits_eq(&st.x1in, &got.x1in);
+        assert_bits_eq(&st.epsa, &got.epsa);
+    }
+
+    #[test]
+    fn state_blob_rejects_wrong_shapes() {
+        let topo = small_topo();
+        // (buffer name, which buffer to mangle)
+        let cases: [(&str, u8); 4] = [("neur", 0), ("y", 1), ("x1in", 2), ("epsa", 3)];
+        for (what, which) in cases {
+            let mut model = Model::new_random(topo.clone(), 22, Meta::default());
+            let mut st = state_blob(&topo, 1);
+            match which {
+                0 => {
+                    st.neur.pop();
+                }
+                1 => {
+                    st.y.pop();
+                }
+                2 => {
+                    st.x1in.pop();
+                }
+                _ => {
+                    st.epsa.pop();
+                }
+            }
+            model.state = Some(st);
+            let p = tmp_path("state_shape");
+            let r = model.save(&p);
+            assert!(r.is_err(), "{what}: expected save error");
+            let msg = r.err().unwrap();
+            assert!(msg.contains(what), "{what}: message must name the buffer: {msg}");
+            assert!(!p.exists(), "{what}: nothing must be written");
+        }
+    }
+
+    #[test]
+    fn state_header_absent_when_no_state() {
+        let topo = small_topo();
+        let model = Model::new_random(topo.clone(), 23, Meta::default());
+        assert!(model.state.is_none(), "a fresh model carries no state");
+        let p = tmp_path("state_none");
+        model.save(&p).unwrap();
+        let bytes = std::fs::read(&p).unwrap();
+        let json_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let header = std::str::from_utf8(&bytes[16..16 + json_len]).unwrap();
+        let j = json::Json::parse(header).unwrap();
+        let fields = j.as_obj().unwrap();
+        let keys: Vec<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, vec!["topology", "meta"], "header keys: {keys:?}");
+        assert!(j.get("state").is_none(), "no state key expected");
+        let back = Model::load(&p).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        assert!(back.state.is_none(), "a state-less file loads without state");
+    }
+
+    /// Byte offsets + element counts of the section headers in a saved file
+    /// (the layout is documented at the top of the module).
+    fn section_offsets(bytes: &[u8]) -> Vec<(u32, usize, u32)> {
+        let json_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let mut pos = 16 + json_len;
+        let mut out = Vec::new();
+        while pos < bytes.len() {
+            let id = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
+            let count = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap());
+            out.push((id, pos, count));
+            pos += 8 + count as usize * 4;
+        }
+        out
+    }
+
+    #[test]
+    fn state_sections_require_all_four() {
+        let topo = small_topo();
+        let mut model = Model::new_random(topo.clone(), 24, Meta::default());
+        model.state = Some(state_blob(&topo, 1));
+        let p = tmp_path("state_drop");
+        model.save(&p).unwrap();
+        let bytes = std::fs::read(&p).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        let offs = section_offsets(&bytes);
+        assert_eq!(offs.len(), 8, "four parameter + four state sections");
+        // Splice section 5 (y) out of the file: the remaining sections 4, 6
+        // and 7 are still there, so the loader must notice that the state
+        // set is incomplete.
+        let (_, off5, cnt5) = *offs
+            .iter()
+            .find(|(id, _, _)| *id == SEC_Y)
+            .expect("section 5 present");
+        let end5 = off5 + 8 + cnt5 as usize * 4;
+        let mut corrupt = bytes[..off5].to_vec();
+        corrupt.extend_from_slice(&bytes[end5..]);
+        let cp = tmp_path("state_drop_corrupt");
+        std::fs::write(&cp, &corrupt).unwrap();
+        let r = Model::load(&cp);
+        let _ = std::fs::remove_file(&cp);
+        let msg = r.err().expect("a missing state section must be rejected");
+        assert!(msg.contains("state header present"), "{msg}");
+        assert!(msg.contains("section 5"), "{msg}");
+    }
+
+    #[test]
+    fn state_sections_without_header_are_rejected() {
+        let topo = small_topo();
+        let mut model = Model::new_random(topo.clone(), 29, Meta::default());
+        model.state = Some(state_blob(&topo, 1));
+        let p = tmp_path("state_nohdr");
+        model.save(&p).unwrap();
+        let bytes = std::fs::read(&p).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        // Rewrite the header WITHOUT the "state" object but keep the four
+        // state sections: the file must be rejected.
+        let json_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let header = std::str::from_utf8(&bytes[16..16 + json_len]).unwrap().to_string();
+        let state_key = ",\"state\":{\"batch\":1,\"cursor\":1234,\"corpus_len\":5678}";
+        let stripped = header.replace(state_key, "");
+        assert!(stripped.len() < header.len(), "the state object must be present");
+        let mut corrupt = Vec::new();
+        corrupt.extend_from_slice(MAGIC);
+        corrupt.extend_from_slice(&VERSION.to_le_bytes());
+        corrupt.extend_from_slice(&(stripped.len() as u32).to_le_bytes());
+        corrupt.extend_from_slice(stripped.as_bytes());
+        corrupt.extend_from_slice(&bytes[16 + json_len..]);
+        let cp = tmp_path("state_nohdr_corrupt");
+        std::fs::write(&cp, &corrupt).unwrap();
+        let r = Model::load(&cp);
+        let _ = std::fs::remove_file(&cp);
+        let msg = r.err().expect("state sections without a state header must be rejected");
+        assert!(msg.contains("no state object"), "{msg}");
+        assert!(msg.contains("section 4"), "{msg}");
+    }
+
+    #[test]
+    fn state_header_without_sections_is_rejected() {
+        let topo = small_topo();
+        let mut model = Model::new_random(topo.clone(), 25, Meta::default());
+        model.state = Some(state_blob(&topo, 1));
+        let p = tmp_path("state_hdr");
+        model.save(&p).unwrap();
+        let bytes = std::fs::read(&p).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        // Keep the header (it carries the "state" object) but strip the four
+        // state sections: the file must be rejected.
+        let offs = section_offsets(&bytes);
+        let first_state = offs
+            .iter()
+            .find(|(id, _, _)| *id == SEC_NEUR)
+            .expect("section 4 present")
+            .1;
+        let corrupt = &bytes[..first_state];
+        let cp = tmp_path("state_hdr_corrupt");
+        std::fs::write(&cp, corrupt).unwrap();
+        let r = Model::load(&cp);
+        let _ = std::fs::remove_file(&cp);
+        let msg = r.err().expect("a state header without sections must be rejected");
+        assert!(msg.contains("state header present"), "{msg}");
+        assert!(msg.contains("section 4"), "{msg}");
+    }
+
+    #[test]
+    fn v2_file_still_loads_without_state() {
+        // Hand-build a v2 file (parameters only, no "state" header key) and
+        // assert it loads with state == None. The header is the model's own
+        // v2-shaped header (a state-less model emits exactly the two
+        // top-level keys "topology" and "meta").
+        let topo = small_topo();
+        let model = Model::new_random(topo.clone(), 26, Meta::default());
+        let header = model.header_json();
+        assert!(!header.contains("\"state\""), "no state key expected");
+        let mut buf = Vec::new();
+        buf.extend_from_slice(MAGIC);
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        buf.extend_from_slice(header.as_bytes());
+        write_section(&mut buf, SEC_WEIGHTS, &model.weights).unwrap();
+        write_section(&mut buf, SEC_WOUT, &model.wout).unwrap();
+        write_section(&mut buf, SEC_BIAS, &model.bias).unwrap();
+        write_section(&mut buf, SEC_FB, &model.fb).unwrap();
+        let p = tmp_path("v2");
+        std::fs::write(&p, &buf).unwrap();
+        let back = Model::load(&p);
+        let _ = std::fs::remove_file(&p);
+        let back = back.unwrap_or_else(|e| panic!("a v2 file must still load: {e}"));
+        assert!(back.state.is_none(), "a v2 file carries no state");
+        assert_eq!(back.topology, model.topology);
+        assert_bits_eq(&model.weights, &back.weights);
+        assert_bits_eq(&model.wout, &back.wout);
+        assert_bits_eq(&model.bias, &back.bias);
+        assert_bits_eq(&model.fb, &back.fb);
+    }
+
+    #[test]
+    fn v2_file_rejects_state_sections() {
+        // A v2 file may not carry the v3 state sections.
+        let topo = small_topo();
+        let model = Model::new_random(topo.clone(), 27, Meta::default());
+        let header = model.header_json();
+        let mut buf = Vec::new();
+        buf.extend_from_slice(MAGIC);
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        buf.extend_from_slice(header.as_bytes());
+        buf.extend_from_slice(&SEC_NEUR.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        let p = tmp_path("v2_state");
+        std::fs::write(&p, &buf).unwrap();
+        let r = Model::load(&p);
+        let _ = std::fs::remove_file(&p);
+        let msg = r.err().expect("a v2 file with a state section must be rejected");
+        assert!(msg.contains("not valid in version 2"), "{msg}");
+    }
+
+    #[test]
+    fn neur_u32_lanes_survive_roundtrip() {
+        let topo = small_topo();
+        let mut model = Model::new_random(topo.clone(), 28, Meta::default());
+        let mut st = state_blob(&topo, 1);
+        // Refractory counter 3 must NOT be mangled into a float denormal.
+        st.neur[6] = 3;
+        model.state = Some(st);
+        let p = tmp_path("neur_u32");
+        model.save(&p).unwrap();
+        let back = Model::load(&p).unwrap_or_else(|e| panic!("load: {e}"));
+        std::fs::remove_file(&p).unwrap();
+        let got = back.state.expect("state present");
+        assert_eq!(got.neur_refr(0), 3, "refr must survive as a u32");
+        assert_eq!(got.neur[7], 0, "pad must survive as a u32");
+        // The float lanes are still readable as floats.
+        assert_eq!(got.neur_lane(0, 0).to_bits(), 0.25f32.to_bits());
+        assert_eq!(got.neur_lane(0, 1).to_bits(), 0.375f32.to_bits());
     }
 }

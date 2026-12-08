@@ -32,6 +32,14 @@
 //! shared with `run.rs` / `gen.rs` so all three modes emit identical header
 //! lines and identical `--load`/`--hidden` wiring (plan.md main.rs contract:
 //! `--load` → `Model::load`, else `Model::new_random(topology, seed, meta)`).
+//!
+//! FULL NETWORK STATE: the engine's persistent recurrent/adaptive buffers
+//! (NEUR membrane/adaptation/trace/refractory, the readout integrator, the
+//! input trace and the slow adaptive eligibility) travel with the model
+//! file (`--state on`, the default). A reload is then a WARM start instead
+//! of a cold boot. The train mode also persists the CORPUS CURSOR (the ring
+//! position of the next window) with the state, so a resumed training run
+//! continues at the same corpus position instead of restarting at 0.
 
 use crate::gpu::Engine;
 use crate::savefile::{Meta, Model};
@@ -56,6 +64,10 @@ pub struct TrainCfg {
     pub seed: u64,
     /// Autosave interval in windows (0 = off).
     pub autosave_k: u32,
+    /// Whether the FULL network state (recurrent + adaptive buffers) is
+    /// written to the model file and restored from it. Off ⇒ the saved
+    /// model carries no state and a reload is a cold boot.
+    pub state: bool,
 }
 
 /// Train the network on the corpus file, logging/saving per cfg.
@@ -88,10 +100,17 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
         cfg.lambda_reg,
         cfg.batch,
         cfg.window,
+        cfg.state,
     )?;
     let topo = model.topology.clone();
     let meta0 = model.meta.clone();
     let base_steps = meta0.steps_trained;
+    // The training cursor of the loaded model (how many corpus bytes had
+    // been fed when the state was captured) — read BEFORE the model is
+    // consumed by the engine, because the engine takes the state blob out
+    // of the model. `None` = the loaded model carries no state (a fresh
+    // model, a v2 file, or `--state off`).
+    let loaded_cursor = model.state.as_ref().map(|st| (st.cursor, st.corpus_len));
     let mut engine =
         Engine::from_model(model, cfg.batch, cfg.window).map_err(|e| e.to_string())?;
 
@@ -103,12 +122,15 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
         cfg.window,
         cfg.batch,
         cfg.seed,
-        &[format!(
-            "source: {} ({} bytes) save: {}",
-            cfg.source.display(),
-            corpus.len(),
-            cfg.save.display()
-        )],
+        &[
+            format!(
+                "source: {} ({} bytes) save: {}",
+                cfg.source.display(),
+                corpus.len(),
+                cfg.save.display()
+            ),
+            state_line(engine.restored_streams()),
+        ],
     );
 
     let t = cfg.window as usize;
@@ -154,7 +176,36 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
         (Vec::new(), Vec::new())
     };
 
+    // Resume position: a loaded model that carries a training cursor
+    // continues the corpus ring where the previous run stopped (the cursor
+    // is the corpus position AFTER the last trained window). The cursor is
+    // only trusted when it refers to the SAME corpus — a different corpus
+    // length means the offset means nothing, so training restarts at 0.
     let mut pos0: u64 = 0;
+    match loaded_cursor {
+        Some((cursor, clen)) if cursor > 0 && clen == corpus_len => {
+            pos0 = cursor;
+            println!("train: resuming at corpus offset {cursor} (warm start)");
+        }
+        Some((cursor, clen)) if cursor > 0 => {
+            // The saved cursor refers to a DIFFERENT corpus — the offset
+            // means nothing here, so the run starts from the beginning.
+            println!(
+                "train: corpus changed (state cursor ignored — saved corpus \
+                 {clen} bytes, current {corpus_len} bytes) — starting from \
+                 offset 0"
+            );
+        }
+        Some(_) => {
+            // A state without a cursor (e.g. a model saved by run mode):
+            // nothing to resume from, start at the beginning.
+            println!("train: no training cursor in the loaded state — starting from offset 0");
+        }
+        None => {
+            // No state at all (fresh model, v2 file, `--state off`): the run
+            // starts cold at offset 0 — no notice needed.
+        }
+    }
     let mut tot_loss = 0.0f64;
     let mut tot_slots: u64 = 0;
     let mut tot_hits: u64 = 0;
@@ -299,7 +350,19 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
             );
         }
         if cfg.autosave_k > 0 && (i + 1) % cfg.autosave_k as u64 == 0 {
-            let total = save_fresh(&engine, base_steps, trained_added, &cfg.save)?;
+            // The autosave happens BEFORE the `pos0` increment below, so the
+            // cursor stored with the state is the position AFTER the window
+            // that just trained (the next window's start).
+            let cursor = pos0 + (t * b) as u64;
+            let total = save_fresh(
+                &engine,
+                base_steps,
+                trained_added,
+                &cfg.save,
+                cfg.state,
+                cursor,
+                corpus_len,
+            )?;
             println!("autosave: {} (win {}, steps_trained {})", cfg.save.display(), i + 1, total);
         }
         // Reset ONLY the entries `seen` in this window (never
@@ -337,7 +400,15 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
         println!("nothing trained -- model not saved");
         return Ok(());
     }
-    let total = save_fresh(&engine, base_steps, trained_added, &cfg.save)?;
+    let total = save_fresh(
+        &engine,
+        base_steps,
+        trained_added,
+        &cfg.save,
+        cfg.state,
+        pos0,
+        corpus_len,
+    )?;
     println!(
         "model saved: {} (steps_trained {total})",
         cfg.save.display()
@@ -347,9 +418,38 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
 
 /// Read the model fresh from the engine and save it with the cumulative
 /// `steps_trained` (loaded base + temporal steps added in this session).
-fn save_fresh(engine: &Engine, base: u64, added: u64, path: &Path) -> Result<u64, String> {
+///
+/// When `state` is on, the engine's FULL NETWORK STATE (NEUR / Y / X1IN /
+/// EPSA) is read back and attached to the model, so the saved file carries
+/// the recurrent + adaptive buffers and a reload is a WARM start. The
+/// training cursor (`cursor` = the corpus position of the NEXT window) and
+/// the corpus length it refers to (`corpus_len`) are stamped onto the blob
+/// AFTER the readback (the engine knows nothing about corpora and leaves
+/// both at 0) — a later `train --load` resumes at that offset.
+///
+/// When `state` is off, the saved model carries NO state: a reload is a
+/// cold boot (the old behaviour) and the file stays small.
+fn save_fresh(
+    engine: &Engine,
+    base: u64,
+    added: u64,
+    path: &Path,
+    state: bool,
+    cursor: u64,
+    corpus_len: u64,
+) -> Result<u64, String> {
     let mut m = engine.read_model().map_err(|e| e.to_string())?;
     m.meta.steps_trained = base + added;
+    if state {
+        let mut blob = engine.read_state().map_err(|e| e.to_string())?;
+        // The engine leaves the host-side training position at 0 — stamp it
+        // here (the cursor is the corpus offset of the next window).
+        blob.cursor = cursor;
+        blob.corpus_len = corpus_len;
+        m.state = Some(blob);
+    } else {
+        m.state = None;
+    }
     m.save(path)?;
     Ok(m.meta.steps_trained)
 }
@@ -396,6 +496,13 @@ pub fn param_drift_l1(before: &Model, after: &Model) -> f32 {
 /// the schedule meta stamped from the flags. A loaded model whose meta has
 /// NO learning rates (eta == eta_out == 0.0) gets the CLI rates so learn
 /// windows pass the engine guard (frozen/save-only models stay frozen).
+///
+/// `state` decides whether the loaded model's FULL NETWORK STATE survives
+/// the load: `true` keeps it (the engine starts WARM — the recurrent and
+/// adaptive buffers continue where the saved run left off), `false` strips
+/// it (`m.state = None`, the engine starts COLD). This is the single
+/// choke point for `--load` in all three modes, so the `--state off` flag
+/// has exactly one implementation.
 #[allow(clippy::too_many_arguments)]
 pub fn load_or_build_model(
     load: Option<&Path>,
@@ -408,6 +515,7 @@ pub fn load_or_build_model(
     lambda_reg: f32,
     batch: u32,
     window: u32,
+    state: bool,
 ) -> Result<Model, String> {
     match (load, hidden) {
         (Some(_), Some(_)) => Err("--hidden cannot be combined with --load".to_string()),
@@ -417,6 +525,11 @@ pub fn load_or_build_model(
                 m.meta.eta = eta;
                 m.meta.eta_out = eta_out;
                 m.meta.lambda_reg = lambda_reg;
+            }
+            // `--state off`: drop the persisted recurrent/adaptive buffers so
+            // the engine starts from a zeroed (cold) state.
+            if !state {
+                m.state = None;
             }
             Ok(m)
         }
@@ -440,6 +553,18 @@ pub fn load_or_build_model(
         (None, None) => {
             Err("no model source: pass --hidden \"n1,n2\" or --load model.lsnn".to_string())
         }
+    }
+}
+
+/// One-line banner extra reporting whether the engine started WARM (the
+/// loaded model carried the full network state) or COLD (no state in the
+/// file / `--state off` / a fresh model). Shared by all three modes so the
+/// warm/cold status is reported identically everywhere.
+pub fn state_line(restored_streams: u32) -> String {
+    if restored_streams > 0 {
+        format!("state: warm (restored {restored_streams} stream(s))")
+    } else {
+        "state: cold".to_string()
     }
 }
 

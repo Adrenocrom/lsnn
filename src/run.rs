@@ -33,7 +33,7 @@
 use crate::gpu::Engine;
 use crate::savefile::Model;
 use crate::topology::Topology;
-use crate::train::{load_or_build_model, param_drift_l1, print_banner};
+use crate::train::{load_or_build_model, param_drift_l1, print_banner, state_line};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
@@ -55,6 +55,10 @@ pub struct RunCfg {
     pub learn: bool,
     /// Autosave interval in LEARNED lines (0 = off).
     pub autosave_k: u32,
+    /// Whether the FULL network state (recurrent + adaptive buffers) is
+    /// written to the model file and restored from it. Off ⇒ the saved
+    /// model carries no state and a reload is a cold boot.
+    pub state: bool,
 }
 
 /// Alias keeping the cfg struct readable (same hyper block in all modes).
@@ -145,6 +149,7 @@ fn handle_command(
     trained: u64,
     default_save: &Path,
     learn_on: &mut bool,
+    state: bool,
 ) -> bool {
     match cmd {
         Command::Quit => true,
@@ -152,7 +157,7 @@ fn handle_command(
             let path: PathBuf = path
                 .map(PathBuf::from)
                 .unwrap_or_else(|| default_save.to_path_buf());
-            match save_repl(engine, trained, &path) {
+            match save_repl(engine, trained, &path, state) {
                 Ok(()) => println!("saved: {}", path.display()),
                 Err(e) => println!("save failed: {e}"),
             }
@@ -211,6 +216,7 @@ fn record_line(
     autosave_k: u32,
     engine: &Engine,
     save_default: &Path,
+    state: bool,
 ) {
     totals.lines += 1;
     if learn_on {
@@ -222,6 +228,7 @@ fn record_line(
             totals.learned_lines,
             autosave_k,
             save_default,
+            state,
         );
     }
 }
@@ -234,9 +241,10 @@ fn maybe_autosave(
     learned_lines: u64,
     autosave_k: u32,
     save_default: &Path,
+    state: bool,
 ) {
     if autosave_k > 0 && learned_lines % autosave_k as u64 == 0 {
-        match save_repl(engine, trained, save_default) {
+        match save_repl(engine, trained, save_default, state) {
             Ok(()) => println!(
                 "autosave: {} (learned lines {})",
                 save_default.display(),
@@ -260,6 +268,7 @@ pub fn run_repl(cfg: &RunCfg) -> Result<(), String> {
         cfg.lambda_reg,
         1,
         cfg.window,
+        cfg.state,
     )?;
     let topo: Topology = model.topology.clone();
     let meta = model.meta.clone();
@@ -281,6 +290,7 @@ pub fn run_repl(cfg: &RunCfg) -> Result<(), String> {
         &[
             format!("save: {}", cfg.save.display()),
             format!("learn: {}", on_off(cfg.learn)),
+            state_line(engine.restored_streams()),
             "commands: /save [path] /stats /reset /learn on|off /quit".to_string(),
         ],
     );
@@ -325,6 +335,7 @@ pub fn run_repl(cfg: &RunCfg) -> Result<(), String> {
                         trained,
                         &cfg.save,
                         &mut learn_on,
+                        cfg.state,
                     );
                     if quit {
                         break;
@@ -377,6 +388,7 @@ pub fn run_repl(cfg: &RunCfg) -> Result<(), String> {
                     cfg.autosave_k,
                     &engine,
                     &cfg.save,
+                    cfg.state,
                 ),
                 None => {}
             }
@@ -403,6 +415,7 @@ pub fn run_repl(cfg: &RunCfg) -> Result<(), String> {
                     cfg.autosave_k,
                     &engine,
                     &cfg.save,
+                    cfg.state,
                 ),
                 None => unreachable!("nonempty scored line is always counted"),
             }
@@ -525,9 +538,25 @@ fn feed_line(
 
 /// Save the current engine model with the host-maintained cumulative
 /// steps_trained (loaded base + session steps).
-fn save_repl(engine: &Engine, trained: u64, path: &std::path::Path) -> Result<(), String> {
+///
+/// When `state` is on, the engine's FULL NETWORK STATE is attached to the
+/// model before saving, so the file carries the recurrent + adaptive
+/// buffers and the next `run --load` starts WARM (the REPL's streaming
+/// context survives the reload). The run-mode cursor stays 0 (there is no
+/// corpus in run mode).
+fn save_repl(
+    engine: &Engine,
+    trained: u64,
+    path: &std::path::Path,
+    state: bool,
+) -> Result<(), String> {
     let mut m = engine.read_model().map_err(|e| e.to_string())?;
     m.meta.steps_trained = trained;
+    if state {
+        m.state = Some(engine.read_state().map_err(|e| e.to_string())?);
+    } else {
+        m.state = None;
+    }
     m.save(path)
 }
 

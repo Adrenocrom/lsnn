@@ -26,7 +26,7 @@
 //! exercise carry item-scoped `#[allow(dead_code)]` (binary crate: the lint
 //! cannot see other targets).
 
-use crate::savefile::{Meta, Model};
+use crate::savefile::{Meta, Model, StateBlob};
 use crate::topology::Topology;
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -653,13 +653,23 @@ pub struct Engine {
     pipelines: Pipelines,
     stage_y: wgpu::Buffer,
     stage_loss: wgpu::Buffer,
+    /// Number of batch streams restored from the model's saved state
+    /// (0 = the model carried no state → cold start).
+    restored_streams: u32,
 }
 
 impl Engine {
     /// Primary constructor: engine from a loaded/built `Model` with stream
     /// batch B and temporal window T. Batch/memory guards run BEFORE any GPU
     /// context exists (cheap CPU errors, unit-testable).
-    pub fn from_model(model: Model, batch: u32, window: u32) -> Result<Engine, GpuError> {
+    ///
+    /// A model that CARRIES a full network state (NEUR/Y/X1IN/EPSA — see
+    /// [`crate::savefile::StateBlob`]) is restored into the engine right
+    /// after assembly, so the reload is a WARM start: the recurrent and
+    /// adaptive buffers continue exactly where the saved run left off
+    /// instead of silently cold-booting (which regresses training). A
+    /// state-less model (a fresh model, or a v2 file) starts cold.
+    pub fn from_model(mut model: Model, batch: u32, window: u32) -> Result<Engine, GpuError> {
         check_batch(batch)?;
         if window == 0 {
             return Err(GpuError::Memory("window must be >= 1"));
@@ -678,7 +688,18 @@ impl Engine {
         //    ));
         //}
         let ctx = GpuCtx::new()?;
-        Engine::assemble(ctx, topo, meta, batch, window, &model)
+        // The blob is TAKEN OUT of the model (not cloned) before the engine
+        // is assembled — assemble borrows the model for the parameter
+        // uploads — and the engine becomes the only owner of the restored
+        // buffers. The blob is a few tens of MB at most, so the move keeps
+        // the peak footprint at one copy.
+        let state = model.state.take();
+        let mut engine = Engine::assemble(ctx, topo, meta, batch, window, &model)?;
+        if let Some(st) = state {
+            let restored = engine.upload_state(&st)?;
+            engine.restored_streams = restored;
+        }
+        Ok(engine)
     }
 
     /// Deterministic random-init convenience constructor.
@@ -890,6 +911,10 @@ impl Engine {
             pipelines,
             stage_y,
             stage_loss,
+            // A freshly assembled engine is COLD; from_model overwrites this
+            // with the number of streams actually restored from the model's
+            // saved state (0 = the model carried no state).
+            restored_streams: 0,
         };
         Ok(engine)
     }
@@ -948,6 +973,14 @@ impl Engine {
     /// Adapter name + backend as reported at construction.
     pub fn adapter_label(&self) -> &str {
         self.ctx.adapter_label()
+    }
+
+    /// Number of batch streams restored from the model's saved state
+    /// (0 = the model carried no state, i.e. the engine started cold).
+    #[allow(dead_code)] // contract API: no mode caller yet (the save path
+    // attaches the blob to the model on the host side)
+    pub fn restored_streams(&self) -> u32 {
+        self.restored_streams
     }
 
     // -------------------------------------------------------------- step encode
@@ -1275,6 +1308,11 @@ impl Engine {
     /// Rewrite W/WOUT/BIASBUF/FB from `model` (topology must match; meta is
     /// replaced and ParamsStatic re-synced so eta/eta_out apply to subsequent
     /// windows).
+    ///
+    /// It does NOT restore the recurrent state (NEUR/Y/X1IN/EPSA): the
+    /// engine keeps running with whatever state it currently holds. Use
+    /// [`Engine::upload_state`] for the full-network-state restore (the
+    /// warm-start path).
     #[allow(dead_code)] // contract API: no mode caller yet (plan.md engine contract)
     pub fn upload_model(&mut self, model: &Model) -> Result<(), GpuError> {
         if model.topology != self.topology {
@@ -1334,6 +1372,13 @@ impl Engine {
     /// Read back weights/wout/bias/fb into a `Model`; `meta` is the stored
     /// meta clone (the HOST maintains steps_trained), bias reads only the
     /// [bias] prefix of BIASBUF.
+    ///
+    /// The returned model carries NO state (`state: None`): the engine's
+    /// live recurrent/adaptive buffers are read separately with
+    /// [`Engine::read_state`] and attached by the caller (a save path
+    /// wants the state and the parameters to be captured at the same
+    /// moment, and a blind attach here would copy tens of MB on every
+    /// parameter readback).
     pub fn read_model(&self) -> Result<Model, GpuError> {
         let syn = self.topology.synapse_count() as usize;
         let osyn = self.topology.out_syn_count() as usize;
@@ -1354,7 +1399,145 @@ impl Engine {
             bias,
             fb,
             meta: self.meta.clone(),
+            state: None,
         })
+    }
+
+    /// Read the FULL persistent network state (NEUR / Y / X1IN / EPSA) — the
+    /// recurrent + adaptive buffers that carry the network's context across
+    /// steps. Restoring them turns a reload into a WARM start instead of a
+    /// cold boot.
+    ///
+    /// `cursor` / `corpus_len` are host-side training-position fields (the
+    /// corpus ring position); the engine does not know about corpora, so they
+    /// are left at 0 and the caller fills them in.
+    #[allow(dead_code)] // contract API: exercised only by the test targets
+    pub fn read_state(&self) -> Result<StateBlob, GpuError> {
+        let b = self.batch as usize;
+        let ht = self.topology.hidden_total() as usize;
+        // NEUR is read as RAW u32 WORDS: its last two lanes (the refractory
+        // counter and the pad word) are u32 in the WGSL record, and a float
+        // round-trip would reinterpret those bits as a denormal float and
+        // destroy the counter.
+        let neur = self.read_buf_u32(&self.bufs.neur, b * ht * StateBlob::NEUR_WORDS)?;
+        let y = self.read_buf_f32(&self.bufs.y, b * self.topology.readout as usize)?;
+        let x1in = self.read_buf_f32(&self.bufs.x1in, b * self.topology.input as usize)?;
+        let epsa = self.read_buf_f32(
+            &self.bufs.epsa,
+            b * self.topology.synapse_count() as usize,
+        )?;
+        Ok(StateBlob {
+            batch: self.batch,
+            cursor: 0,
+            corpus_len: 0,
+            neur,
+            y,
+            x1in,
+            epsa,
+        })
+    }
+
+    /// Restore a full network state into the engine's persistent buffers
+    /// (NEUR / Y / X1IN / EPSA).
+    ///
+    /// The state layout is BATCH-major, so a blob captured with a different
+    /// batch size is restored STREAM-WISE: the first `min(blob.batch,
+    /// engine.batch)` streams are restored and the remaining engine streams
+    /// are left cold (zeroed). A blob with FEWER streams than the engine
+    /// therefore restores a prefix; the caller can report the count.
+    ///
+    /// Returns the number of batch streams actually restored.
+    #[allow(dead_code)] // contract API: exercised only by the test targets
+    pub fn upload_state(&mut self, st: &StateBlob) -> Result<u32, GpuError> {
+        let b = self.batch as usize;
+        let ht = self.topology.hidden_total() as usize;
+        let n_out = self.topology.readout as usize;
+        let n_in = self.topology.input as usize;
+        let syn = self.topology.synapse_count() as usize;
+        if st.batch == 0 {
+            return Err(GpuError::Validation(
+                "upload_state: state batch must be >= 1".to_string(),
+            ));
+        }
+        // The blob's LENGTHS must match the blob's OWN batch (the blob may
+        // legitimately have a different batch than the engine — that is what
+        // the prefix rule below is for), so the expected sizes are computed
+        // for `st.batch`, NOT for the engine's batch.
+        let (n_neur, n_y, n_x1in, n_epsa) = StateBlob::expected_len(&self.topology, st.batch);
+        for (what, got, want) in [
+            ("neur", st.neur.len(), n_neur),
+            ("y", st.y.len(), n_y),
+            ("x1in", st.x1in.len(), n_x1in),
+            ("epsa", st.epsa.len(), n_epsa),
+        ] {
+            if got != want {
+                return Err(GpuError::Validation(format!(
+                    "upload_state: {what} length {got} != expected {want} for batch {}",
+                    st.batch
+                )));
+            }
+        }
+        // Belt-and-braces: the blob's own validator (batch >= 1 + shapes).
+        st.validate(&self.topology)
+            .map_err(|e| GpuError::Validation(e.to_string()))?;
+        let restore = st.batch.min(self.batch);
+        if restore == 0 {
+            return Err(GpuError::Validation(
+                "upload_state: nothing to restore (batch 0)".to_string(),
+            ));
+        }
+        let restore = restore as usize;
+        // Zero the FULL target region of every buffer FIRST: the streams
+        // that the prefix does not cover must end up COLD (zeroed), never
+        // stale from a previous run. The prefix is written afterwards, so
+        // the queue order (write_buffer calls are ordered) leaves the
+        // restored streams holding the blob's bytes.
+        //
+        // The zero fill is CHUNKED (RESET_CHUNK bytes per write_buffer) —
+        // the same granularity `reset_state` uses, so a big batch×synapse
+        // region never becomes one oversized copy.
+        let zeros = vec![0u8; RESET_CHUNK as usize];
+        let zero_region = |buf: &wgpu::Buffer, bytes: u64| {
+            if bytes == 0 {
+                return;
+            }
+            let mut written = 0u64;
+            while written < bytes {
+                let take = RESET_CHUNK.min(bytes - written);
+                self.ctx
+                    .queue
+                    .write_buffer(buf, written, &zeros[..take as usize]);
+                written += take;
+            }
+        };
+        zero_region(&self.bufs.neur, (b * ht * 32) as u64);
+        zero_region(&self.bufs.y, (b * n_out * 4) as u64);
+        zero_region(&self.bufs.x1in, (b * n_in * 4) as u64);
+        zero_region(&self.bufs.epsa, (b * syn * 4) as u64);
+        // The restored prefix: NEUR as raw u32 words (refr/pad are u32),
+        // the other three buffers as f32.
+        let neur_words = restore * ht * StateBlob::NEUR_WORDS;
+        self.ctx.queue.write_buffer(
+            &self.bufs.neur,
+            0,
+            bytemuck::cast_slice(&st.neur[..neur_words]),
+        );
+        self.ctx.queue.write_buffer(
+            &self.bufs.y,
+            0,
+            bytemuck::cast_slice(&st.y[..restore * n_out]),
+        );
+        self.ctx.queue.write_buffer(
+            &self.bufs.x1in,
+            0,
+            bytemuck::cast_slice(&st.x1in[..restore * n_in]),
+        );
+        self.ctx.queue.write_buffer(
+            &self.bufs.epsa,
+            0,
+            bytemuck::cast_slice(&st.epsa[..restore * syn]),
+        );
+        Ok(restore as u32)
     }
 
     /// Zero all persistent state (NEUR/Y/X1IN/EPSA + the delbias scratch
@@ -1364,6 +1547,9 @@ impl Engine {
     /// old `n_out * (b + 1)` chunk zeroed that prefix too, silently wiping
     /// the bias reduce_bias just learned — read_model reads it back from that
     /// prefix, so save-after-reset persisted zeros).
+    ///
+    /// This is the COLD-START operation — the exact opposite of
+    /// [`Engine::upload_state`], which restores a saved warm state.
     pub fn reset_state(&mut self) {
         let b = self.batch as u64;
         let ht = self.topology.hidden_total() as u64;
@@ -1448,6 +1634,40 @@ impl Engine {
         dev.poll(wgpu::PollType::wait_indefinitely())
             .map_err(|e| GpuError::Request(e.to_string()))?;
         let out = read_slice_f32(&slice, cell)?;
+        drop(guard);
+        Ok(out)
+    }
+
+    /// Whole-buffer readback of raw u32 words through a one-shot staging.
+    /// Used for NEUR, whose last two lanes are u32 (the refractory counter
+    /// and the pad word) — reading it as f32 would reinterpret those bits as
+    /// a denormal float and destroy the counter.
+    fn read_buf_u32(&self, buf: &wgpu::Buffer, n: usize) -> Result<Vec<u32>, GpuError> {
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        // `n` counts WORDS here (not f32 elements): one word is 4 B.
+        let bytes = (n as u64) * 4;
+        let dev = &self.ctx.device;
+        let stage = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback-u32"),
+            size: bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("readback-u32-enc"),
+        });
+        encoder.copy_buffer_to_buffer(buf, 0, &stage, 0, bytes);
+        self.ctx.queue.submit(Some(encoder.finish()));
+        let slice = stage.slice(..);
+        let map_errs: MapErrCell = Default::default();
+        let cell = some_map_cell(&map_errs);
+        map_async_read(&slice, cell.clone());
+        let guard = UnmapGuard::new(&stage, cell.clone());
+        dev.poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| GpuError::Request(e.to_string()))?;
+        let out = read_slice_u32(&slice, cell)?;
         drop(guard);
         Ok(out)
     }
@@ -1536,6 +1756,29 @@ fn read_slice_f32(
         .get_mapped_range()
         .map_err(|e| GpuError::Validation(format!("buffer view failed: {e}")))?;
     let v: Vec<f32> = bytemuck::cast_slice(&view).to_vec();
+    drop(view);
+    Ok(v)
+}
+
+/// Map a mapped slice into raw u32 words (bytemuck; lengths are validated
+/// upstream). Same error mapping as [`read_slice_f32`] — the words are
+/// copied VERBATIM, so a u32 lane (e.g. NEUR's refractory counter) survives
+/// the roundtrip bit-for-bit.
+fn read_slice_u32(
+    slice: &wgpu::BufferSlice<'_>,
+    err_cell: MapErrCell,
+) -> Result<Vec<u32>, GpuError> {
+    if let Ok(slot) = err_cell.lock() {
+        if let Some(msg) = slot.as_ref() {
+            return Err(GpuError::Validation(format!(
+                "buffer map_async failed: {msg}"
+            )));
+        }
+    }
+    let view = slice
+        .get_mapped_range()
+        .map_err(|e| GpuError::Validation(format!("buffer view failed: {e}")))?;
+    let v: Vec<u32> = bytemuck::cast_slice::<u8, u32>(&view).to_vec();
     drop(view);
     Ok(v)
 }

@@ -15,7 +15,7 @@ use crate::gpu::Engine;
 use crate::rng::SplitMix64;
 use crate::savefile::Meta;
 use crate::topology::Topology;
-use crate::train::{load_or_build_model, print_banner};
+use crate::train::{load_or_build_model, print_banner, state_line};
 use std::path::PathBuf;
 
 /// CLI wiring for `lsnn generate` (see main.rs flag defaults). The flag
@@ -40,6 +40,11 @@ pub struct GenCfg {
     pub len: u32,
     /// 0.0 = argmax; > 0.0 = softmax sampling with this temperature.
     pub temperature: f32,
+    /// Whether the FULL network state (recurrent + adaptive buffers) is
+    /// restored from the model file. Generation is frozen (no learning),
+    /// but the recurrent state still shapes the generated text, so
+    /// restoring it is the natural continuation of the saved run.
+    pub state: bool,
 }
 
 /// Generate `len` bytes from the prompt and print them as one lossy line.
@@ -65,6 +70,7 @@ pub fn run_generate(cfg: &GenCfg) -> Result<(), String> {
         cfg.lambda_reg,
         1,
         cfg.window,
+        cfg.state,
     )?;
     let topo: Topology = model.topology.clone();
     let meta: Meta = model.meta.clone();
@@ -83,6 +89,7 @@ pub fn run_generate(cfg: &GenCfg) -> Result<(), String> {
             format!("prompt: {} bytes", prompt.len()),
             format!("temperature: {}", cfg.temperature),
             format!("len: {} (output may split multibyte chars)", cfg.len),
+            state_line(engine.restored_streams()),
         ],
     );
 

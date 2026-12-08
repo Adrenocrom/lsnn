@@ -68,6 +68,7 @@ fn defaults_match_contract() {
     assert_eq!(f.temperature, 0.0);
     assert!(!f.allow_big);
     assert!(f.learn_runtime, "run learns by default");
+    assert!(f.state_runtime, "the full network state travels with the model");
 }
 
 #[test]
@@ -115,6 +116,30 @@ fn flags_parse_values_and_bools() {
     .unwrap_or_else(|e| panic!("generate flags failed: {}", flag_err_str(e)));
     assert_eq!(f.temperature, 0.8);
     assert_eq!(f.prompt.as_deref(), Some("hello world"));
+    // --state on|off parses in every mode that accepts it (the flag
+    // controls whether the full network state is written/read).
+    let f = parse_ok(&["--state", "off"]);
+    assert!(!f.state_runtime);
+    let f = parse_ok(&["--state", "on"]);
+    assert!(f.state_runtime);
+    let f = parse_flags(
+        &["--state", "off"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>(),
+        Mode::Run,
+    )
+    .unwrap_or_else(|e| panic!("run --state failed: {}", flag_err_str(e)));
+    assert!(!f.state_runtime);
+    let f = parse_flags(
+        &["--state", "on"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>(),
+        Mode::Generate,
+    )
+    .unwrap_or_else(|e| panic!("generate --state failed: {}", flag_err_str(e)));
+    assert!(f.state_runtime);
 }
 
 #[test]
@@ -189,6 +214,10 @@ fn bad_flags_and_ranges() {
         mode_err(Mode::Run, &["--learn", "maybe"]),
         "--learn expects on|off, got 'maybe'"
     );
+    assert_eq!(
+        mode_err(Mode::Run, &["--state", "maybe"]),
+        "--state expects on|off, got 'maybe'"
+    );
     // take_val must not swallow a following flag (except free-text --prompt).
     assert!(
         mode_err(Mode::Generate, &["--len", "--seed", "1"])
@@ -213,7 +242,7 @@ fn mode_governance_rejects_foreign_flags() {
     assert_eq!(
         mode_err(Mode::Generate, &["--save", "out.lsnn"]),
         "--save is not valid in generate mode (accepted: --load, --prompt, \
-         --source, --len, --temperature, --seed)"
+         --source, --len, --temperature, --seed, --state)"
     );
     // --learn is run-only.
     assert!(
@@ -291,6 +320,8 @@ fn run_help_contains_table() {
     assert!(usage.contains("/stats"));
     assert!(usage.contains("--allow-big"));
     assert!(usage.contains("--temperature"));
+    // The full-network-state flag is documented in the flag table.
+    assert!(usage.contains("--state on|off"));
 }
 
 // ---- train.rs helpers mirroring the e2e corpus ---------------------------
