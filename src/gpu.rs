@@ -6,9 +6,12 @@
 //! steps of a window encoded into ONE command encoder, ONE submit, and both
 //! readback stagings (`STAGE_Y`, `STAGE_LOSS`, sized exactly once at
 //! construction — MAP_READ buffers cannot also be COPY_SRC, so they never
-//! regrow) mapped in a single map_async + poll cycle. No f32 atomics; batch
-//! reductions are fixed-order loops, so identical command streams are
-//! bit-reproducible.
+//! regrow) mapped in a single map_async + poll cycle. Integer fixed-point
+//! atomics only (A.2.1: `atomicAdd`/`atomicLoad`/`atomicStore` on i32 in the
+//! shared DELW accumulator — integer add is associative + commutative, so
+//! the accumulation is ORDER-INDEPENDENT ⇒ bit-reproducible; NO floating
+//! atomics anywhere); every other batch reduction is a fixed-order loop, so
+//! identical command streams are bit-reproducible.
 //!
 //! P7 B2 `--noise-std` (state noise): the host CPU derives a seeded Gaussian
 //! current payload `[window × n_hidden_total]` f32 per window
@@ -60,9 +63,15 @@
 //!
 //! Layout conventions (uniform across every per-unit buffer): state arrays
 //! are BATCH-major (`idx = b * n + unit`), synapse arrays BATCH-major
-//! (`idx = b * syn + s`). DELW packs the Input block's eligibilities in slot
-//! 0 (from X1IN) followed by blocks 1..3 (e-prop, indexed by packed W
-//! offset), so reduce_apply is a single contiguous pass.
+//! (`idx = b * (pairs | syn) + unit`). DELW packs the Input block's
+//! eligibilities in slot 0 (from X1IN) followed by blocks 1..3 (e-prop,
+//! indexed by packed W offset), so reduce_apply is a single contiguous pass.
+//! A.2.1: DELW is the SHARED fixed-point accumulator (ONE i32 per synapse,
+//! atomically added by every batch stream and read-mean-reset by
+//! reduce_apply per step); A.2.2: EPSAP stores the persistent eligibility as
+//! packed f16 PAIRS (`b * ceil(syn/2) + s/2`, low half even, high half odd)
+//! — savefile section 7 stays f32 (exact: f16→f32), so the on-disk format
+//! and VERSION are unchanged.
 //!
 //! dead_code: the v2 review deleted the stale staging types, so the
 //! module-wide allow is GONE; contract-API items that only the test targets
@@ -81,6 +90,142 @@ const SHADER_WGSL: &str = include_str!("shaders.wgsl");
 
 /// Batch cap (plan.md stream batching); larger requests fail early.
 pub const MAX_BATCH: u32 = 32;
+/// A.2.1 fixed-point DELW scale (2^23): the WGSL `dew_quant` multiplies a
+/// gradient contribution by this before rounding to i32, and `reduce_apply`
+/// divides the accumulated total by it (times f32(batch)) for the mean.
+/// The host keeps the same constants to (a) seed T14-style test rig
+/// buffers, (b) zero/reset the shared accumulator and (c) pin the overflow
+/// proof `MAX_BATCH * DEW_I_CLAMP < 2^31` in a plain #[test] so the shader
+/// constants can never drift apart.
+pub const DEW_SCALE: i64 = 8_388_608; // 2^23, mirrors WGSL DEW_SCALE
+/// A.2.1 per-contribution i32 clamp (2^26 − 1), mirrors WGSL DEW_I_CLAMP.
+pub const DEW_I_CLAMP: i64 = 67_108_863;
+/// A.2.1 host-side quantizer: mirrors WGSL `dew_quant` bit-for-bit
+/// (`clamp(i32(round(d · 2^23)), ±(2^26 − 1))`) so test rigs can seed the
+/// shared accumulator with exactly the words the shader would write.
+/// Two mirror subtleties: WGSL `round` is round-half-to-EVEN (Rust's
+/// `f32::round` is half-away-from-zero — off at exact `.5` boundaries,
+/// which 2^-k-grid gradients can hit), and DEW_I_CLAMP = 2^26 − 1 is not
+/// f32-representable (would round up to 2^26), so the clamp compares in
+/// f64 before casting.
+#[allow(dead_code)] // contract API: exercised by GPU-contract test rigs
+pub fn dew_quant_host(d: f32) -> i32 {
+    let q = d * DEW_SCALE as f32;
+    if !q.is_finite() {
+        // ±inf (huge finite d overflows q) or NaN: clamp/saturate, mirroring
+        // the WGSL clamp's saturation intent (i32(round(inf)) is undefined
+        // in naga's semantics — the honest host mirror pins the clamp).
+        if q.is_nan() {
+            return 0;
+        }
+        return if q.is_sign_negative() { -(DEW_I_CLAMP as i32) } else { DEW_I_CLAMP as i32 };
+    }
+    // WGSL round (ties to even) on the non-negative magnitude, sign
+    // re-applied — identical to ties-to-even on the signed value.
+    let a = q.abs();
+    let f = a.floor();
+    let frac = a - f;
+    let mut r = if frac > 0.5 {
+        f + 1.0
+    } else if frac < 0.5 {
+        f
+    } else if (f as i64) % 2 == 0 {
+        f
+    } else {
+        f + 1.0
+    };
+    if q.is_sign_negative() {
+        r = -r;
+    }
+    // Clamp in f64 (exact), then cast: |r| ≥ 2^26 − 1 ⇒ ±(2^26 − 1).
+    let ra = (r.abs() as f64).max(0.0);
+    if ra >= DEW_I_CLAMP as f64 {
+        return if q.is_sign_negative() { -(DEW_I_CLAMP as i32) } else { DEW_I_CLAMP as i32 };
+    }
+    r as i32
+}
+
+// ------------------------------------------------------------------ f16 (A.2.2)
+//
+// Manual RTNE f16 helpers — the HOST mirror of the WGSL `f16_pack` /
+// `f16_unpack` pair in shaders.wgsl (same unbiased-exponent arithmetic,
+// same round-to-nearest-even on the 10-bit mantissa, same ±65504
+// saturation). EPSA travels through the engine as packed f16 PAIRS but the
+// savefile keeps f32 (section 7, f16→f32 is exact), so `read_state`
+// unpacks and `upload_state` packs without any on-disk format change.
+// T16's bit-exact round-trip pins the mirror against the WGSL maths.
+
+/// Pack one f32 into f16 bits (u32 with the f16 in the LOW 16 bits),
+/// mirroring WGSL `f16_pack` bit-for-bit. Non-finite input saturates to
+/// ±65504 (call sites pre-validate finite; the branch keeps a bug visible
+/// as a clamp instead of a wrap).
+#[allow(dead_code)] // contract API: upload_state + test rigs
+pub fn f16_pack_host(v: f32) -> u32 {
+    let bits = v.to_bits();
+    let sgn = (bits >> 31) << 15; // f16 sign bit = bit 15 (of 16)
+    let exp_field = (bits >> 23) & 0xFF;
+    let mant23 = bits & 0x7F_FFFF;
+    if exp_field == 0xFF {
+        return sgn | 0x7BFF; // Inf/NaN saturate
+    }
+    if exp_field == 0 {
+        // f32 subnormal: always RTNE-rounds to ±0 (≪ 2^-25).
+        return sgn;
+    }
+    let mut e = exp_field as i32 - 112; // exp2 + 15
+    if e <= 0 {
+        // Subnormal-target f16: shift the 24-bit significand, RTNE.
+        let combined = 0x80_0000 | mant23;
+        // 14 - e >= 14 here (e <= 0), so the shift is positive; the only
+        // needed clamp is 31 (huge shifts round to 0 via RTNE).
+        let sh = (14 - e).min(31) as u32;
+        let m10 = (combined + (1u32 << (sh - 1)) - 1 + ((combined >> sh) & 1)) >> sh;
+        if m10 == 0x400 {
+            return sgn | (1 << 10); // rounded up into the normal range
+        }
+        return sgn | (m10 & 0x3FF);
+    }
+    if e >= 31 {
+        return sgn | 0x7BFF; // overflow — saturate before rounding
+    }
+    let mut m10 = (mant23 + 0x0FFF + ((mant23 >> 13) & 1)) >> 13; // 0..=0x400
+    if m10 == 0x400 {
+        m10 = 0; // mantissa rounded up into 1024 ⇒ bump the exponent
+        e += 1;
+        if e >= 31 {
+            return sgn | 0x7BFF; // the (65504, 65536) band ⇒ ±65504
+        }
+    }
+    sgn | ((e as u32) << 10) | m10
+}
+
+/// Unpack the f16 in the LOW 16 bits of `word` to f32, mirroring WGSL
+/// `f16_unpack` exactly (exact for every f16 value incl. subnormals: the
+/// 10-bit mantissa normalizes to the implicit 1 at bit 10 with the f32
+/// exponent starting at 113, one less per extra normalize shift).
+#[allow(dead_code)] // contract API: read_state + test rigs
+pub fn f16_unpack_host(word: u32) -> f32 {
+    let sgn = (word >> 15) & 1;
+    let exp_field = (word >> 10) & 0x1F;
+    let mant10 = word & 0x3FF;
+    if exp_field == 0 {
+        if mant10 == 0 {
+            return f32::from_bits(sgn << 31); // ±0
+        }
+        // Subnormal f16: mant10 · 2^-24, normalized to the implicit bit.
+        let mut m = mant10;
+        let mut e: i32 = 113; // 127 − 14 (one less per extra normalize shift)
+        while m < 0x400 {
+            m <<= 1;
+            e -= 1;
+        }
+        m = (m << 13) & 0x7F_FFFF; // align + drop the implicit bit
+        return f32::from_bits((sgn << 31) | (((e as u32) & 0xFF) << 23) | m);
+    }
+    let exp_f32 = ((exp_field as i32) - 15 + 127) as u32;
+    f32::from_bits((sgn << 31) | (exp_f32 << 23) | (mant10 << 13))
+}
+
 /// Dynamic-offset slot stride: STEPDATA holds `batch cur + batch target` u32
 /// (≤ 128 B) and LOSS holds `batch` f32 (≤ 128 B); 256 B satisfies the
 /// dynamic-offset alignment for storage AND uniform bindings, so one offset
@@ -98,7 +243,8 @@ const NO_TARGET: u32 = 0xFFFF_FFFF;
 const SHADER_CHUNK: u64 = 4_194_240;
 /// Per-staging memory guard for the window-scaled readback stagings
 /// (STAGE_Y/STAGE_LOSS): a request beyond this is a CPU-side
-/// [`GpuError::Memory`], mirroring the DELW/EPSA 4 GiB guard (v2 review fix:
+/// [`GpuError::Memory`], mirroring the DELW/EPSA/DELWOUT 4 GiB guard (v2
+/// review fix:
 /// stage sizes were window·batch scaled with UNCHECKED multiplication, so a
 /// huge batch×window would overflow/error only inside the driver). 1 GiB
 /// covers any sane batch×window×256 Y readback (the batch cap alone bounds
@@ -257,7 +403,8 @@ impl GpuCtx {
     /// device limits = `adapter.limits()` (guarantees the highest
     /// `max_storage_buffers_per_shader_stage` / `max_storage_buffer_binding_size`
     /// the adapter allows — the lsnn bind group alone needs 19 storage
-    /// buffers and DELW/EPSA exceed 128 MiB on big nets).
+    /// buffers and post-A DELW/EPSA still exceed 128 MiB on big nets
+    /// (per-synapse slots, no longer batch-scaled eligibility terms).
     pub fn new() -> Result<GpuCtx, GpuError> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pick_adapter(&instance)?;
@@ -440,13 +587,23 @@ fn dyn_buf(binding: u32, buf: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
 
 // ----------------------------------------------------------------- buffers
 
-/// All storage buffers in one bundle; batch-major layout throughout.
+/// All storage buffers in one bundle; batch-major layout throughout
+/// (DELW excepted — A.2.1 shares one slot per synapse across streams).
 struct Buffers {
     stepdata: wgpu::Buffer,
     loss: wgpu::Buffer,
     cur: wgpu::Buffer,
     neur: wgpu::Buffer,
+    /// A.2.1: the SHARED fixed-point DELW gradient accumulator (shader
+    /// binding 6, `array<atomic<i32>>`): ONE i32 slot per W-packed synapse
+    /// (syn * 4 bytes, NOT batch-scaled). Batch streams atomicAdd their
+    /// per-step contributions (scale 2^23, per-contribution clamp
+    /// ±(2^26 − 1), overflow-free since 32·(2^26 − 1) < 2^31) and
+    /// reduce_apply read-mean-resets each slot per learn step.
     delw: wgpu::Buffer,
+    /// A.2.2: EPSA as packed f16 PAIRS (shader binding 7, `array<u32>`):
+    /// batch * ceil(syn/2) u32 words; low half = even synapse, high = odd.
+    /// The recurrence runs in f32 every step; only STORAGE quantizes.
     epsa: wgpu::Buffer,
     /// Learning signal `C_j` per hidden neuron × batch (shader binding 8).
     lj: wgpu::Buffer,
@@ -535,11 +692,11 @@ impl Buffers {
             });
             // Freshly allocated storage is UNINITIALIZED and every one of
             // these buffers is READ before it is written somewhere in the
-            // pipeline (NEUR.z drives delivery at t=0, EPSA feeds e-prop,
-            // DELW feeds reduce_apply, LOSS/Y slots feed the readback …), so
-            // zero them via queue writes (COPY_DST is part of `storage`;
-            // queue.write_buffer lands before the next submit). RESET_CHUNK
-            // keeps each individual copy moderate.
+            // pipeline (NEUR.z drives delivery at t=0, EPSAP feeds e-prop,
+            // the shared DELW accumulator feeds reduce_apply, LOSS/Y slots
+            // feed the readback …), so zero them via queue writes (COPY_DST
+            // is part of `storage`; queue.write_buffer lands before the
+            // next submit). RESET_CHUNK keeps each individual copy moderate.
             let zeros = vec![0u8; RESET_CHUNK.min(bytes) as usize];
             let mut off = 0u64;
             while off < bytes {
@@ -638,7 +795,10 @@ impl Buffers {
             )?,
             // Every scalar buffer below is sized in BYTES (f32 = 4 B, one
             // NEUR struct = 32 B): CUR/LJ hold hidden_total × batch floats,
-            // DELW/EPSA batch × synapse floats, NEUR batch × hidden × 32 B.
+            // NEUR batch × hidden × 32 B — and the two A.2 buffers:
+            // DELW (A.2.1) is syn × 4 B (SHARED i32 accumulator, one slot
+            // per synapse, no longer batch-scaled), EPSAP (A.2.2) is
+            // batch × ceil(syn/2) × 4 B (packed f16 pairs).
             cur: mk(
                 "cur",
                 b * ht
@@ -653,14 +813,13 @@ impl Buffers {
             )?,
             delw: mk(
                 "delw",
-                b * syn
-                    .checked_mul(4)
+                syn.checked_mul(4)
                     .ok_or(GpuError::Memory("delw size overflow"))?,
             )?,
             epsa: mk(
                 "epsa",
-                b * syn
-                    .checked_mul(4)
+                b.checked_mul(syn.div_ceil(2))
+                    .and_then(|p| p.checked_mul(4))
                     .ok_or(GpuError::Memory("epsa size overflow"))?,
             )?,
             // Learning signal LJ: hidden neurons × batch (binding 8).
@@ -860,16 +1019,29 @@ impl Engine {
         let topo = model.topology.clone();
         let meta = model.meta.clone();
         topo.validate().map_err(|e| GpuError::Validation(e.to_string()))?;
-        // Memory guard per task: batch × syn × f32 × 2 (DELW + EPSA) ≤ 4 GiB.
-        //let staging_bytes = (batch as u64)
-        //    .checked_mul(topo.synapse_count())
-        //    .and_then(|s| s.checked_mul(8))
-        //    .ok_or(GpuError::Memory("batch × synapse count overflow"))?;
-        //if staging_bytes > 4 * 1024 * 1024 * 1024 {
-        //    return Err(GpuError::Memory(
-        //        "batch × synapse × 8 bytes (DELW + EPSA) exceeds the 4 GiB guard",
-        //    ));
-        //}
+        // A.2 pre-flight guard (re-enabled, post-A allocation): the SHARED
+        // DELW accumulator (syn × 4 bytes, no longer batch-scaled) + EPSA's
+        // packed f16 pairs (batch × ceil(syn/2) × 4) + the per-stream
+        // DELWOUT scratch (batch × osyn × 4) together stay ≤ 4 GiB.
+        let guard_bytes = topo
+            .synapse_count()
+            .checked_mul(4)
+            .and_then(|delw| {
+                (u64::from(batch).checked_mul(topo.synapse_count().div_ceil(2)))
+                    .and_then(|pairs| pairs.checked_mul(4))
+                    .and_then(|epsa| delw.checked_add(epsa))
+            })
+            .and_then(|acc| {
+                (u64::from(batch).checked_mul(topo.out_syn_count()))
+                    .and_then(|d| d.checked_mul(4))
+                    .and_then(|out| acc.checked_add(out))
+            })
+            .ok_or(GpuError::Memory("batch × synapse count overflow"))?;
+        if guard_bytes > 4 * 1024 * 1024 * 1024 {
+            return Err(GpuError::Memory(
+                "combined DELW + EPSA + DELWOUT allocation exceeds the 4 GiB guard",
+            ));
+        }
         let ctx = GpuCtx::new()?;
         // The blob is TAKEN OUT of the model (not cloned) before the engine
         // is assembled — assemble borrows the model for the parameter
@@ -947,7 +1119,8 @@ impl Engine {
 
         // stagings — sized exactly once at construction (MAP_READ cannot
         // regrow). Window-scaled sizes use checked math with a 1 GiB guard
-        // (mirroring the DELW/EPSA 4 GiB guard): a silly batch×window×readout
+        // (mirroring the DELW + EPSA + DELWOUT 4 GiB guard): a silly
+        // batch×window×readout
         // request must be a CPU-side GpuError, not a driver OOM.
         let stage_y_bytes = slots
             .checked_mul(n_out)
@@ -999,7 +1172,8 @@ impl Engine {
                 // 23 = DELBIAS (per-step gradient scratch) — rw f32
                 BGL::rw(22, None),
                 BGL::rw(23, None),
-                // 5 W, 6 DELW, 7 EPSA, 8 LJ, 9 DELTA, 10 Y, 11 WOUT,
+                // 5 W, 6 DELW (shared atomic<i32> accumulator), 7 EPSAP
+                // (packed f16 pairs), 8 LJ, 9 DELTA, 10 Y, 11 WOUT,
                 // 12 DELWOUT, 13 BIASBUF, 16 CUR, 18 X1IN (rw), 19 NEUR rw 32
                 BGL::rw(5, None),
                 BGL::rw(6, None),
@@ -1342,11 +1516,17 @@ impl Engine {
         let ht = topo.hidden_total();
         let syn_all = topo.synapse_count() as u32;
         // update_eprop covers the contiguous kinds-1..3 W span (block 1 w_off
-        // .. ReadoutMain w_off); update_input covers the input block's own
-        // packed span [0, layer0*input) (see shaders.wgsl docs — slot-0
-        // eligibilities live outside the e-prop span).
+        // .. ReadoutMain w_off), PAIR-VECTORIZED since A.2.2: one lane owns
+        // one EPSAP word (two synapses), so the dispatch is
+        // ceil(span / 2) × batch lanes — the lane's even/odd halves split
+        // the span exactly; an odd span's trailing synapse is the lane's
+        // out-of-span tail half (kept zeroed, see the shader doc).
+        // update_input covers the input block's own packed span
+        // [0, layer0*input) (see shaders.wgsl docs — slot-0 eligibilities
+        // live outside the e-prop span).
         let eprop_span =
             topo.blocks[topo.blocks.len() - 2].w_off - topo.blocks[1].w_off;
+        let eprop_lanes = eprop_span.div_ceil(2);
         let in_syn = layer0 * topo.input;
 
         // P0
@@ -1374,9 +1554,10 @@ impl Engine {
             // P5 input traces THEN input eligibility (post-update X1IN)
             flat(pass, &self.pipelines.trace_input, topo.input);
             flat(pass, &self.pipelines.update_input, in_syn);
-            // P5 e-prop eligibilities for kinds 1..3, full packed span
+            // P5 e-prop eligibilities for kinds 1..3, one lane per EPSAP
+            // word (ceil(span/2) × batch) over the packed span
             // [eprop_start, ReadoutMain.w_off) (pre-update x1)
-            flat(pass, &self.pipelines.update_eprop, eprop_span);
+            flat(pass, &self.pipelines.update_eprop, eprop_lanes);
             // P6 readout eligibilities (pre-update x1) + delbias
             flat(pass, &self.pipelines.update_out, n_out_of(topo) * ht);
             // P7 B3 hidden-bias gradient accumulation (one lane per
@@ -1883,10 +2064,22 @@ impl Engine {
         let neur = self.read_buf_u32(&self.bufs.neur, b * ht * StateBlob::NEUR_WORDS)?;
         let y = self.read_buf_f32(&self.bufs.y, b * self.topology.readout as usize)?;
         let x1in = self.read_buf_f32(&self.bufs.x1in, b * self.topology.input as usize)?;
-        let epsa = self.read_buf_f32(
-            &self.bufs.epsa,
-            b * self.topology.synapse_count() as usize,
-        )?;
+        // A.2.2: EPSA is stored as packed f16 PAIRS — read the RAW u32
+        // words (batch * pairs) and unpack with the host mirror of the
+        // WGSL `f16_unpack` so the blob keeps the f32 shape (savefile
+        // section 7 unchanged, f16→f32 is exact). The high half of a
+        // trailing odd pair (no odd synapse) unpacks word >> 16 = 0.0.
+        let pairs = self.topology.synapse_count().div_ceil(2) as usize;
+        let words = self.read_buf_u32(&self.bufs.epsa, b * pairs)?;
+        let mut epsa = Vec::with_capacity(b * self.topology.synapse_count() as usize);
+        for (w_i, &word) in words.iter().enumerate() {
+            let s_pair = w_i % pairs;
+            epsa.push(f16_unpack_host(word & 0xFFFF));
+            let odd = s_pair * 2 + 1 < self.topology.synapse_count() as usize;
+            if odd {
+                epsa.push(f16_unpack_host(word >> 16));
+            }
+        }
         Ok(StateBlob {
             batch: self.batch,
             cursor: 0,
@@ -1941,6 +2134,19 @@ impl Engine {
         // Belt-and-braces: the blob's own validator (batch >= 1 + shapes).
         st.validate(&self.topology)
             .map_err(|e| GpuError::Validation(e.to_string()))?;
+        // A.2.2: epsa values are stored as f16 — every value must be
+        // finite (the loader already rejects non-finite on load, but a
+        // host-built blob could still carry one) and f16-representable
+        // (|v| ≤ 65504), otherwise the pack would saturate silently.
+        if st
+            .epsa
+            .iter()
+            .any(|&v| !v.is_finite() || v.abs() > 65504.0)
+        {
+            return Err(GpuError::Validation(
+                "epsa value out of f16 range".to_string(),
+            ));
+        }
         let restore = st.batch.min(self.batch);
         if restore == 0 {
             return Err(GpuError::Validation(
@@ -1974,9 +2180,13 @@ impl Engine {
         zero_region(&self.bufs.neur, (b * ht * 32) as u64);
         zero_region(&self.bufs.y, (b * n_out * 4) as u64);
         zero_region(&self.bufs.x1in, (b * n_in * 4) as u64);
-        zero_region(&self.bufs.epsa, (b * syn * 4) as u64);
+        // A.2.2: the EPSA buffer's byte count is batch × pairs × 4 (f16
+        // pairs, not batch × syn × 4 f32).
+        zero_region(&self.bufs.epsa, (b * syn.div_ceil(2) * 4) as u64);
         // The restored prefix: NEUR as raw u32 words (refr/pad are u32),
-        // the other three buffers as f32.
+        // Y/X1IN as f32, and EPSA packed into f16 pair words (the host
+        // mirror of the WGSL pack — `pack ∘ unpack` is the identity for
+        // f16-valued f32s, so T16's bit-exact contract holds).
         let neur_words = restore * ht * StateBlob::NEUR_WORDS;
         self.ctx.queue.write_buffer(
             &self.bufs.neur,
@@ -1993,10 +2203,19 @@ impl Engine {
             0,
             bytemuck::cast_slice(&st.x1in[..restore * n_in]),
         );
+        let mut epsa_words = Vec::with_capacity(restore * syn.div_ceil(2));
+        for st_b in 0..restore {
+            let row = &st.epsa[st_b * syn..(st_b + 1) * syn];
+            for p in 0..syn.div_ceil(2) {
+                let lo = row[p * 2];
+                let hi = if p * 2 + 1 < syn { row[p * 2 + 1] } else { 0.0 };
+                epsa_words.push((f16_pack_host(lo) & 0xFFFF) | (f16_pack_host(hi) << 16));
+            }
+        }
         self.ctx.queue.write_buffer(
             &self.bufs.epsa,
             0,
-            bytemuck::cast_slice(&st.epsa[..restore * syn]),
+            bytemuck::cast_slice(&epsa_words),
         );
         Ok(restore as u32)
     }
@@ -2042,11 +2261,16 @@ impl Engine {
         // NEUR/Y/X1IN/EPSA/DELW/DELWOUT: engine persistent state + scratch.
         // BIASBUF: only the delbias region [n_out, n_out*(b+1)); the learned
         // bias prefix survives resets (b == 0 ⇒ nothing to clear).
+        // A.2 note: EPSA chunks are counted in f32-equivalent ELEMENTS but
+        // the buffer now holds batch × ceil(syn/2) u32 words (packed f16
+        // pairs) — batch × pairs words × 4 B; DELW (A.2.1) is the SHARED
+        // fixed-point i32 accumulator: element count = syn (one slot per
+        // synapse, no batch factor), syn × 4 B.
         chunk(&self.bufs.neur, 0, b * ht * 8);
         chunk(&self.bufs.y, 0, b * n_out);
         chunk(&self.bufs.x1in, 0, b * n_in);
-        chunk(&self.bufs.epsa, 0, b * syn);
-        chunk(&self.bufs.delw, 0, b * syn);
+        chunk(&self.bufs.epsa, 0, b * syn.div_ceil(2));
+        chunk(&self.bufs.delw, 0, syn);
         chunk(&self.bufs.delwout, 0, b * osyn);
         // P7 B3: the hidden-bias gradient scratch joins the DELW/DELWOUT
         // scratch set (per-step values, re-written by update_ibias on every

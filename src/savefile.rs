@@ -94,6 +94,11 @@ pub const SEC_Y: u32 = 5;
 /// Full network state: input trace X1IN (f32).
 pub const SEC_X1IN: u32 = 6;
 /// Full network state: adaptive eligibility EPSA (f32).
+///
+/// A.2.2 storage note: the engine stores EPSA on the GPU as packed f16
+/// pairs, but the on-disk format is UNCHANGED f32 (f16→f32 is exact; this
+/// engine's writer only ever produces f16-representable finite values —
+/// values outside the f16 range are rejected at upload, not at load).
 pub const SEC_EPSA: u32 = 7;
 /// P7 B3: learnable hidden bias I_bias (f32, len = hidden_total). A v4
 /// writer ALWAYS writes it (all-zeros when never learned); a v2/v3 file

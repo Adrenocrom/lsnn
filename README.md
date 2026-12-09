@@ -138,10 +138,12 @@ Mechanism:
   largest layer). Over-cap layers are reported with their exact sizes before
   the "at least 2 layers" check.
 - `--batch`: B independent byte streams share one weight set. The per-stream
-  eligibility buffers DELW+EPSA cost synapses×8 B each (the dominant memory
-  term, see below). Gradients are batch-MEAN averaged, so batch does not
-  scale the effective learning rate, and `--batch 1` is bit-identical to the
-  pre-averaging behaviour.
+  eligibility buffers cost EPSA ≈ 2 B/synapse (f16 pairs) per stream; the
+  DELW gradient accumulator is SHARED across all streams at 4 B/synapse
+  TOTAL (the dominant memory term, see below). Gradients are batch-MEAN
+  averaged, so batch does not scale the effective learning rate, and
+  `--batch 1` is numerically identical to the pre-averaging behaviour (now
+  up to ≤ 1 ulp fixed-point quantization per element).
 - `--eta` / `--eta-out`: per-window rates for the hidden W (and WOUT + bias);
   the engine divides by T before uploading (`meta.eta / window`), applies
   ΔW once per window, and clamps |ΔW| ≤ 0.05 and |W| ≤ 8. Stamped into meta
@@ -367,33 +369,41 @@ Per window, per synapse (the reduce kernels apply once per window):
   invariant: the same `--eta` applies the same per-window update scale at
   T = 32 or T = 64.
 - **Batch mean**: `reduce_apply` / `reduce_out` / `reduce_bias` divide the
-  accumulated per-stream gradient sum by `f32(P.batch)`. The B batch streams
-  are independent sequences whose gradients get averaged, so increasing
-  `--batch` NO LONGER scales the effective learning rate (η×B was the
-  pre-fix behaviour; `--batch 1` is bit-identical to it). The run REPL is
-  unaffected (always B = 1).
+  accumulated per-stream gradient (shared DELW) or sum by `f32(P.batch)`.
+  The B batch streams are independent sequences whose gradients get
+  averaged, so increasing `--batch` NO LONGER scales the effective learning
+  rate (η×B was the pre-fix behaviour). With the A.2.1 shared fixed-point
+  accumulator the batch mean is numerically identical to the old
+  ascending-b f32 accumulation up to ≤ 1 ulp fixed-point quantization per
+  element (2^-24 absolute for |d| ≤ 8); the run REPL is unaffected (always
+  B = 1).
 - **Clamps**: per-window update |ΔW| ≤ 0.05 and |W| ≤ 8 (weights, WOUT,
   bias) — oversized η therefore shows up as clamp saturation, not divergence.
 
 ### Memory
 
-Per batch element the engine allocates ≈ synapses×8 B for the DELW + EPSA
-per-stream eligibility buffers ([1024,2048] ⇒ 10.5 M synapses ⇒ 80
-MiB/stream), plus per-stream state (NEUR 32 B per hidden neuron; LJ and CUR
-4 B each; DELWOUT 256·hidden·4 B) and fixed per-model buffers (packed W,
-WOUT, FB). STEPDATA/LOSS use one 256 B slot per window step (dynamic
-offsets `t·256`, batch rows packed inside); readback stagings are sized
-once per engine.
+Per batch element the engine allocates ≈ synapses×2 B for the EPSA
+eligibilities (stored as **packed f16 pairs** — batch × ceil(syn/2) u32
+words, 2 B/synapse) plus the per-stream state (NEUR 32 B per hidden neuron;
+LJ and CUR 4 B each; DELWOUT 256·hidden·4 B) and fixed per-model buffers
+(packed W, WOUT, FB). The DELW gradient accumulator (A.2.1) is **shared**
+across all batch streams at 4 B/synapse TOTAL (one fixed-point i32 slot per
+synapse — a batch-[1024,2048] engine holds 40 MiB of DELW no matter how
+wide the batch is; before A.2.1 this was synapses×4 B **per stream**).
+STEPDATA/LOSS use one 256 B slot per window step (dynamic offsets `t·256`,
+batch rows packed inside); readback stagings are sized once per engine.
 
-- The batch×synapses×8 B > 4 GiB pre-flight guard in `Engine::from_model` is
-  currently **commented out** in `src/gpu.rs`. Oversized `--batch ×
-  --hidden` combinations pass construction and fail later at wgpu
-  buffer-allocation time instead of returning the guard's early CPU-side
-  message. The separate 1 GiB guard on the window×batch×readout readback
-  stagings IS still active.
-- On a 16 GB-class GPU stay moderate: `[1024,2048]` at B = 32 holds 2.56 GiB
-  of DELW+EPSA and trains comfortably; eligibility memory grows linearly as
-  synapses×8 B×batch, so prefer growing `--batch` before `--hidden`.
+- The post-A pre-flight guard in `Engine::from_model` (shared DELW syn×4 B
+  + EPSA f16 pairs batch×ceil(syn/2)×4 B + DELWOUT batch×osyn×4 B ≤ 4 GiB)
+  is **active**: oversized `--batch × --hidden` combinations fail early
+  with a CPU-side `GpuError::Memory` instead of a driver-side allocation
+  error. The separate 1 GiB guard on the window×batch×readout readback
+  stagings is still active.
+- On a 16 GB-class GPU stay moderate: `[1024,2048]` at B = 32 holds
+  40 MiB shared DELW + 640 MiB EPSA (f16 pairs) and trains comfortably;
+  eligibility memory grows as ~2 B/synapse×batch (EPSA) and stays
+  batch-independent for DELW, so prefer growing `--batch` before
+  `--hidden`.
 
 ### Persistence & load semantics
 
@@ -498,25 +508,23 @@ load with a zero hidden bias.
 
 ## Tests
 
-`cargo test` runs four suites (**208** dev-binary tests after P7 B5:
-66 unit (was 58; +`p7b3_learn_bias_parse_default_and_governance`, plus the
-7 new savefile v4/section-8 tests which compile into the unit binary via
-`src/savefile.rs`'s cfg(test) mod; `defaults_match_contract` and
-`run_help_contains_table` were extended in place for `--learn-bias`)
-+ 54 CPU contract (was 47; +7 savefile v4/section-8 tests)
-+ 73 GPU contract (was 71; +B5's probe tests
-`t20_reset_frozen_firing_probe` + `t21_reset_reconvergence_probe`)
-+ 15 CLI e2e = 12 run-mode (was 11; B3's `o_train_learn_bias_smoke`) + 3
-chat; plus the temporary batch-control
-investigation harness (1, re-validated on the B2 build: the zeroed noise payload is
-byte-neutral across b1/b8/b32; ~400 s on this machine; re-run green on the B3
-and B5 builds). Honesty note: the
-pre-P6 headline ("219 tests, two harnesses") could not be reproduced as
-per-binary observable counts on this working copy (66+54+73+15 = 208
-dev-binary + 1 harness); a headline number that does not
-decompose into
-the harness totals was replaced by these observable ones rather than kept
-uncritically):
+`cargo test` runs four suites (**213** dev-binary tests after A.2: 68 unit
++ 54 CPU contract + 75 GPU contract (73 kept incl. the A.2-updated T14
+shared-fixed-point rig + the new A.2 pins
+`t22_epsa16_pair_boundaries` (packed-f16-pair EPSA: identical runs
+byte-identical, in-range values, odd-span tail zeroed, pack∘unpack exact
+through save/load/warm) and `t22_delw_saturation_pin`, plus the host-mirror
+f16/quantizer pins in `shader_source_drift_guard`)
++ 13 CLI e2e + 3 chat; plus the temporary batch-control
+investigation harness (1, re-validated on the A.2 build: the fused
+fixed-point DELW + f16 EPSA layout trains healthily across b1/b8/b32; ~400 s on this machine). Honesty note: earlier
+headline numbers ("219 tests, two harnesses"; a 66/15 unit+CLI split) could
+not be reproduced as per-binary observable counts on this working copy — the
+authoritative A.2 decomposition is
+68 unit + 3 chat + 13 CLI + 54 CPU + 75 GPU (= 213 dev-binary; plan.md A.2
+sweep); a headline
+number that does not decompose into the harness totals was replaced by these
+observable ones rather than kept uncritically):
 CPU contract (rng streams + salts incl. the P7 B2 SALT_NOISE registry note, topology
 packing/validate incl. 3-layer
 asymmetric and u32-carry guard, byte-level 256-in/256-out validation pin,
@@ -581,10 +589,11 @@ repeat-prior ceiling 1.0).
   by window 200** (run mean 0.849, final loss 0.415) against a 0.333
   majority baseline — the repeat prior is genuinely learned, not the byte
   marginal. Measured perf on an AMD 9070 XT (RADV/Vulkan, dev binary):
-  [1024,2048] engine learns ≈13 windows/s (32 steps each) with 80 MiB
-  DELW+EPSA per batch element; the batch×synapses×8 B > 4 GiB pre-flight
-  guard is currently disabled (commented out in `src/gpu.rs`), so oversized
-  batch×hidden combinations instead fail at GPU buffer-allocation time.
+  [1024,2048] engine learns ≈13 windows/s (32 steps each) with 40 MiB
+  SHARED DELW + 20 MiB/stream EPSA (f16 pairs, post-A layout); the post-A
+  pre-flight guard (shared DELW + EPSA pairs + DELWOUT ≤ 4 GiB) is active
+  in `src/gpu.rs`, so oversized batch×hidden combinations fail early at
+  construction with the guard's CPU-side message.
 - **P4 fixed e-prop bugs** (details + measured before/after in
   `plan.md` Risks): postsyn-for-presyn eligibility in `update_eprop`,
   one-step-shifted readout eligibility in `update_out` (now the
@@ -616,6 +625,10 @@ repeat-prior ceiling 1.0).
   demonstrated on small synthetic fixtures, not on large natural corpora;
   generated text may split multibyte characters at `--len` boundaries
   (printed as U+FFFD); deterministic runs rely on fixed-order reductions
-  (no atomics) and are only bit-stable for identical command streams; the
+  and integer fixed-point atomics (order-independent ⇒ bit-reproducible;
+  no floating atomics) and are bit-stable for identical command streams
+  (the DELW/EPSA memories are now fixed-point/f16-quantized, which shows
+  up as ≤ 1-ulp batch-mean differences vs the pre-A f32 path, covered by
+  the T15 tolerance); the
   `RADV is not a conformant Vulkan implementation` warning is expected on
   AMD drivers and harmless.

@@ -103,7 +103,12 @@ const CT_CHUNK: &str = "const CHUNK: u32 = 4194240u;";
 const CT_LANE0: &str = "fn lane0(g: vec3<u32>) -> u32 {";
 const CT_LANE0_DEAD: &str = "fn flat(g: vec3<u32>) -> u32 {";
 const CT_PSI_TENT: &str = "psi = gamma / vth * max(0.0, 1.0 - abs(v0 - a_thr) / vth);";
-const CT_EPSA_SEED: &str = "EPSA[b * syn_total()] = 0.0;";
+const CT_EPSA_SEED: &str = "EPSAP[b * eps_pairs()] = 0u;";
+// A.2.1/A.2.2 contract pins: DELW must stay the SHARED fixed-point integer
+// accumulator and the fixed-point scale must stay exactly 2^23 (the host
+// mirror mirrors it; the overflow-proof test below couples the two).
+const CT_DELW_ATOMIC: &str = "var<storage, read_write> DELW: array<atomic<i32>>;";
+const CT_DEW_SCALE: &str = "const DEW_SCALE: f32 = 8388608.0;";
 
 const T14_ETA: f32 = 0.002; // per-window eta: eta*T*max|grad| << CLAMP_DW
 const T14_TOL: f32 = 1.0e-5;
@@ -139,8 +144,102 @@ fn shader_source_drift_guard() {
     );
     assert!(
         SHADER_SRC_CT.contains(CT_EPSA_SEED),
-        "EPSA input-slot zero-seed in `traces` drifted"
+        "EPSAP input-slot zero-seed in `traces` drifted (A.2.2 f16 pair word)"
     );
+    assert!(
+        SHADER_SRC_CT.contains(CT_DELW_ATOMIC),
+        "DELW must stay the SHARED integer atomic accumulator \
+         (A.2.1: atomic<i32> one slot per synapse)"
+    );
+    assert!(
+        !SHADER_SRC_CT.contains("array<atomic<f32>>"),
+        "floating atomics are forbidden (bit-reproducibility contract); \
+         integer fixed-point atomics only"
+    );
+    assert!(
+        SHADER_SRC_CT.contains(CT_DEW_SCALE),
+        "the fixed-point DELW scale drifted (host mirror + overflow proof \
+         couple it to MAX_BATCH * DEW_I_CLAMP < 2^31)"
+    );
+    // Host-side coupling assertion (plain math, no GPU): MAX_BATCH(=32) *
+    // DEW_I_CLAMP must stay below 2^31 so batch-stream accumulation into one
+    // shared i32 slot can NEVER wrap — the constants may not drift apart.
+    assert_eq!(gpu::MAX_BATCH, 32);
+    assert!(
+        (gpu::MAX_BATCH as i64) * gpu::DEW_I_CLAMP < (1i64 << 31),
+        "A.2.1 overflow proof broken: MAX_BATCH * DEW_I_CLAMP must stay < 2^31"
+    );
+    // ... and the host mirror of the quantizer must round 2^-10-grid values
+    // EXACTLY (the T14 fixture's contract) and stay inside the i32 clamp.
+    for k in -8192i32..=8192i32 {
+        let v = k as f32 / 8192.0; // exact 2^-13-grid steps
+        let w = gpu::dew_quant_host(v);
+        assert_eq!(w, k * 1024, "dew_quant_host({v}) drifted off round(v · 2^23)");
+    }
+    assert_eq!(gpu::dew_quant_host(0.0625), 524_288); // 2^-4 · 2^23
+    // RTNE tie (2^-24 · 2^23 = 0.5, even → 0; 3 · 2^-24 · 2^23 = 1.5 odd → 2).
+    assert_eq!(gpu::dew_quant_host(2f32.powi(-24)), 0);
+    assert_eq!(gpu::dew_quant_host(3f32 * 2f32.powi(-24)), 2);
+    let too_big = 100.0f32;
+    assert_eq!(gpu::dew_quant_host(too_big), gpu::DEW_I_CLAMP as i32);
+    assert_eq!(gpu::dew_quant_host(-too_big), -(gpu::DEW_I_CLAMP as i32));
+
+    // ---- A.2.2 host f16 mirror sanity (the WGSL helpers are pinned by the
+    // GPU round-trip tests T16/T22; these pins keep the HOST side honest):
+    // pack ∘ unpack is the exact identity on f16-representable values.
+    // Integer sweep to 2048 (f16 ulp ≤ 1 over [0, 2048] ⇒ every integer is
+    // representable there), then the top exponent band's own grid (ulp = 32
+    // over [32768, 65536) ⇒ multiples of 32) and the ±65504 max itself.
+    for k in -2048i32..=2048i32 {
+        let v = k as f32; // integer ⇒ f16-grid aligned on [0, 2048]
+        let w = gpu::f16_pack_host(v);
+        assert_eq!(gpu::f16_unpack_host(w), v, "f16 mirror roundtrip at {v}");
+    }
+    for k in 1024i32..=2047 {
+        // multiples of 32 ∈ [32768, 65472] ⇒ f16-grid aligned (65536 itself
+        // would saturate — the f16 range ends AT 65504)
+        let v = k * 32;
+        let w = gpu::f16_pack_host(v as f32);
+        assert_eq!(
+            gpu::f16_unpack_host(w),
+            v as f32,
+            "f16 mirror roundtrip at {v}"
+        );
+    }
+    for &v in [65504.0f32, -65504.0, 65472.0, -65472.0].iter() {
+        let w = gpu::f16_pack_host(v);
+        assert_eq!(gpu::f16_unpack_host(w), v, "f16 top-band roundtrip at {v}");
+    }
+    // Exact f16 grid: a value already ON the f16 grid packs to itself.
+    let f16_grid = [0.0f32, -0.0, 1.0, -1.0, 0.5, 2.0, 3.141_592_7 * 0.0 + 3.0, 6104.0, 65504.0, -65504.0];
+    for &v in &f16_grid {
+        let w = gpu::f16_pack_host(v);
+        assert_eq!(gpu::f16_unpack_host(w).to_bits(), v.to_bits(), "grid value {v}");
+    }
+    // RTNE: halfway cases on the 10-bit grid round to even (verified shape:
+    // the low 13 dropped bits exactly 0x1000 with a 0 LSB ⇒ stays; with a 1
+    // LSB ⇒ bumps). Also the f16-subnormal range packs/unpacks exactly.
+    let tiny = 2f32.powi(-20); // f16 subnormal grid (mantissa 2^4 = 16)
+    assert_eq!(gpu::f16_pack_host(tiny) & 0xFFFF, 16, "2^-20 = f16 sub 16");
+    assert_eq!(gpu::f16_unpack_host(gpu::f16_pack_host(tiny)), tiny);
+    let tinier = 2f32.powi(-24); // the SMALLEST f16 subnormal
+    assert_eq!(gpu::f16_pack_host(tinier) & 0xFFFF, 1);
+    assert_eq!(gpu::f16_unpack_host(gpu::f16_pack_host(tinier)), tinier);
+    let below = 2f32.powi(-25); // below the f16 subnormal grid ⇒ ±0
+    assert_eq!(gpu::f16_pack_host(below), 0);
+    // Overflow saturates (no wrap) and zero keeps its sign bit.
+    assert_eq!(gpu::f16_pack_host(1.0e6) & 0xFFFF, 0x7BFF);
+    assert_eq!(gpu::f16_pack_host(-1.0e6) & 0xFFFF, 0xFBFF);
+    assert_eq!(gpu::f16_pack_host(-0.0f32), 0x8000);
+    assert_eq!(gpu::f16_pack_host(f32::INFINITY) & 0xFFFF, 0x7BFF);
+    // Unpack of an arbitrary f16 word reproduces the host value exactly.
+    for h in [0x0001u32, 0x03FF, 0x0400, 0x03FF + 0x400, 0x7BFF, 0x8001, 0x8400] {
+        let v = gpu::f16_unpack_host(h);
+        let w = gpu::f16_pack_host(v);
+        // unpack must be exact (pack∘unpack identity for f16 inputs —
+        // 0x7BFF clamps to itself since 65504 is the f16 max).
+        assert_eq!(w & 0xFFFF, h & 0xFFFF, "f16 word {h:#06x} roundtrip");
+    }
     for word in ["filter", "must_use"] {
         assert!(
             !SHADER_SRC_CT.contains(word),
@@ -161,12 +260,17 @@ fn shader_source_drift_guard() {
 // include_str! source), mirrors gpu.rs's bind plumbing byte-for-byte (the
 // 20-entry bind group layout; the 64 B uniform ParamsStatic in gpu.rs field
 // order; STEP_STRIDE-sized dynamic entries for LOSS/STEPDATA; the P8
-// dispatch shapes: reduce_apply/reduce_out flat over n×batch lanes,
-// reduce_bias exactly n_out lanes for its lane0 decode), seeds ONLY the
+// dispatch shapes: reduce_out flat over n×batch lanes,
+// reduce_bias and (A.2.1) reduce_apply exactly n_out / syn lanes for their
+// lane0 decode), seeds ONLY the
 // three gradient buffers the reduce kernels accumulate over (batch-major
-// DELW/DELWOUT rows, delbias at BIASBUF offset n_out) and dispatches each
+// DELWOUT rows, delbias at BIASBUF offset n_out; DELW = the shared
+// fixed-point i32 accumulator, syn words) and dispatches each
 // entry point on zeroed weight outputs, so the readback IS the applied
-// delta (out = 0 − clamp(eta·mean)). This pins (b) identical-rows
+// delta (out = 0 − clamp(eta·mean)). A.2.1: DELW is the shared fixed-point
+// accumulator — the fixture seeds it with per-row i32 words (2^-10-grid
+// values quantize EXACTLY, so the atomicAdd sum equals the exact batch
+// sum) and reduce_apply is dispatched with syn lanes (no batch factor). This pins (b) identical-rows
 // invariance and (c) mean-of-distinct-rows per kernel; a revert to the
 // plain batch sum fails by ~batch×.
 //
@@ -195,7 +299,7 @@ fn shader_source_drift_guard() {
 // bit-identically for both.
 
 /// One reduce kernel of the rig (its target buffer / dispatch shape / eta).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Reduce {
     Apply,
     Out,
@@ -387,8 +491,12 @@ impl T14Rig {
         let w = mk("t14-w", syn * 4);
         let wout = mk("t14-wout", osyn * 4);
         let bias = mk("t14-bias", n_out * (b + 1) * 4);
-        let delw = mk("t14-delw", b * syn * 4);
-        let epsa = mk("t14-epsa", b * syn * 4);
+        // A.2.1: the shared fixed-point DELW accumulator — ONE i32 per
+        // synapse (syn × 4 bytes), NO batch factor. A.2.2: EPSA as packed
+        // f16 pairs — batch × ceil(syn/2) u32 words.
+        let pairs = syn.div_ceil(2);
+        let delw = mk("t14-delw", syn * 4);
+        let epsa = mk("t14-epsa", b * pairs * 4);
         let lj = mk("t14-lj", b * ht * 4);
         let delta = mk("t14-delta", b * n_out * 4);
         let y = mk("t14-y", b * n_out * 4);
@@ -638,12 +746,17 @@ impl T14Rig {
             pass.set_bind_group(0, &self.bg, &[0u32, 0u32]);
             let lanes = 64u64;
             match which {
-                Reduce::Bias => {
+                Reduce::Bias | Reduce::Apply => {
+                    // Both decode ONLY lane0(gid) with NO batch factor:
+                    // reduce_bias needs n_out lanes, and A.2.1's
+                    // reduce_apply needs exactly `syn` lanes (it reads the
+                    // shared accumulator; the batch dimension lives in the
+                    // accumulated fixed-point slot, not the dispatch).
                     if n > 0 {
                         pass.dispatch_workgroups(n.div_ceil(lanes) as u32, 1, 1);
                     }
                 }
-                Reduce::Apply | Reduce::Out => {
+                Reduce::Out => {
                     let total = n * u64::from(batch);
                     if total > 0 {
                         assert!(
@@ -684,9 +797,10 @@ impl T14Rig {
     }
 
     /// The seeded gradient buffer of `which` (exactly the buffer the reduce
-    /// kernel accumulates over): DELW for reduce_apply, DELWOUT for
-    /// reduce_out, delbias (BIASBUF minus its learned [0, n_out) prefix) for
-    /// reduce_bias.
+    /// kernel accumulates over): the shared DELW fixed-point accumulator for
+    /// reduce_apply (A.2.1: i32 words, seeded batch-row-summed via
+    /// dew_quant_host), DELWOUT for reduce_out, delbias (BIASBUF minus its
+    /// learned [0, n_out) prefix) for reduce_bias.
     fn grad_buf(&self, which: Reduce) -> &wgpu::Buffer {
         match which {
             Reduce::Apply => &self.delw,
@@ -700,14 +814,22 @@ impl T14Rig {
 /// creation zero-fill does not survive a previous case's weight writes).
 /// Sizes are EXACT (queue.write_buffer rejects oversized writes) and the
 /// bias write covers the learned prefix [0, n_out) too, so each case starts
-/// from the same zeroed weight/output state.
+/// from the same zeroed weight/output state. A.2: the SHARED DELW
+/// accumulator is re-zeroed too — reduce_apply mutates it (reset-by-reduce
+/// `atomicStore(0)`, so a previous case leaves it zero, but a between-case
+/// reset must not depend on that) — and the EPSA f16 pair words.
 fn t14_zero_outputs(rig: &T14Rig, syn: usize, osyn: usize, n_out: usize, batch: u32) {
     let w_zeros = vec![0u8; syn * 4];
     let wout_zeros = vec![0u8; osyn * 4];
     let bias_zeros = vec![0u8; n_out * 4 * (1 + batch as usize)];
+    let delw_zeros = vec![0u32; syn]; // one i32 word per synapse, zero = 0
+    let epsa_zeros = vec![0u32; batch as usize * syn.div_ceil(2)];
     rig.queue.write_buffer(&rig.w, 0, &w_zeros);
     rig.queue.write_buffer(&rig.wout, 0, &wout_zeros);
     rig.queue.write_buffer(&rig.bias, 0, &bias_zeros);
+    rig.queue.write_buffer(&rig.delw, 0, bytemuck::cast_slice(&delw_zeros));
+    rig.queue
+        .write_buffer(&rig.epsa, 0, bytemuck::cast_slice(&epsa_zeros));
 }
 
 #[test]
@@ -742,9 +864,14 @@ fn t14_reduce_kernels_batch_mean_on_gpu() {
                     rows: &dyn Fn(u32, usize) -> f32|
      -> Vec<f32> {
         // Layout of the seeded gradient rows, EXACTLY as the kernel reads
-        // them: DELW/DELWOUT are batch-major (idx = b*syn + s), but the
-        // delbias scratch is K-major (idx = k*P.batch + b — see reduce_bias
-        // in shaders.wgsl), so the bias case must be written transposed.
+        // them: DELWOUT is batch-major (idx = b*osyn + s), the delbias
+        // scratch is K-major (idx = k*P.batch + b — see reduce_bias in
+        // shaders.wgsl) so the bias case must be written transposed, and
+        // A.2.1: DELW is the SHARED accumulator — each row value is
+        // SUMMED via integer atomicAdd, so the fixture quantizes each row
+        // value to its fixed-point i32 (2^-10-grid values ⇒ EXACT, see the
+        // seeding note below) and lets the atomic adds accumulate the
+        // batch sum; the expectation stays the f32 batch mean.
         let mut data = Vec::with_capacity(elems * batch as usize);
         match which {
             Reduce::Bias => {
@@ -762,8 +889,27 @@ fn t14_reduce_kernels_batch_mean_on_gpu() {
                 }
             }
         }
+        // A.2.1 seeding: DELW's fixture values ride the fixed-point 2^-10
+        // grid (t14_row_mix gives n/1024 + 0.75 − 1.75 ∈ (−1, 1)), so
+        // round(v · 2^23) is EXACT — the shared accumulator is seeded with
+        // the batch-SUMMED i32 quantized words (one per element — the same
+        // content the B atomicAdds would produce, order-independently) and
+        // reduce_apply's mean keeps its 1e-5 tolerance (mean =
+        // f32(sum)/(2^23·B), the batch-summed quantized total over the
+        // fixed-point scale).
+        let words: Vec<u32> = if which == Reduce::Apply {
+            let mut acc = vec![0i64; elems];
+            for b in 0..batch as usize {
+                for s in 0..elems {
+                    acc[s] += gpu::dew_quant_host(rows(b as u32, s)) as i64;
+                }
+            }
+            acc.iter().map(|&v_i| v_i as i32 as u32).collect()
+        } else {
+            bytemuck::cast_slice(&data).to_vec()
+        };
         rig.queue
-            .write_buffer(grad, grad_off, bytemuck::cast_slice(&data));
+            .write_buffer(grad, grad_off, bytemuck::cast_slice(&words));
         let dst = match which {
             Reduce::Apply => &rig.w,
             Reduce::Out => &rig.wout,
@@ -771,8 +917,12 @@ fn t14_reduce_kernels_batch_mean_on_gpu() {
         };
         let lanes = match which {
             // reduce_bias decodes ONLY k = lane0(gid) ⇒ exactly n_out lanes
-            // (gpu.rs dispatch_flat_1d); the other two flat n×batch lanes.
+            // (gpu.rs dispatch_flat_1d); reduce_apply (A.2.1) takes exactly
+            // `elems` = syn lanes (the shared accumulator — one lane per
+            // slot, no batch factor: the batch sum already lives in the
+            // accumulated slot); reduce_out stays flat n×batch lanes.
             Reduce::Bias => n_out as u64,
+            Reduce::Apply => elems as u64,
             _ => n_lanes * batch as u64,
         };
         rig.run_read(which, lanes, batch, dst, elems as u64 * 4)
@@ -2592,6 +2742,255 @@ fn t19_learnable_hidden_bias() {
          frozen at zeros + zero-path byte-identity; masked window: WOUT/BIAS \
          frozen, IBIAS within the clamped regularizer bound; v4 roundtrip \
          bit-exact + v3 fixture loads zeros)"
+    );
+}
+
+// ---- T22: A.2.1 / A.2.2 memory-layout contract tests ----------------------
+//
+// Pins the Part-1-A GPU-layout changes on the production Engine and a
+// minimal [3,6] mirror rig:
+//
+//   t22_epsa16_pair_boundaries — A.2.2 packed-f16-pair EPSA storage end to
+//   end on the small [3,6] topology (7 blocks; the 3×3 ODD-span Recurrent of
+//   layer 1 is the LAST e-prop block, so span parity = 9 + 18 + 18 + 36 = 81
+//   is ODD and the trailing pair word's HIGH half is the odd-span tail):
+//     (i)   one learn window on B=2 run twice from identical seeds ⇒
+//           byte-identical epsa readback via read_state (determinism of
+//           the pair-vectorized path, incl. the packed-store contract);
+//     (ii)  every epsa value finite, within the f16 range, and |eps| ≤ ~15
+//           (the eps_a recurrence's honest magnitude bound at this scale —
+//           pre-quantization |e| stays below the saturation clamp by far);
+//     (iii) the tail slot BEYOND the e-prop span unpacks to exactly 0.0
+//           whenever the trailing pair is partial (the odd-span invariant
+//           update_eprop's out-of-span branch preserves);
+//     (iv)  the round-trip identity: pack ∘ unpack is exact for these
+//           values — read_state's unpack reproduces save→load bytes
+//           bit-exactly (T16's contract shape, exercised here on the pair
+//           layout incl. the trailing half-word).
+//
+//   t22_delw_saturation_pin — A.2.1's overflow/clamp contract as a host
+//   mirror pin: a DELW contribution beyond DEW_MAX(=8) quantizes CLAMPED
+//   (never wrapped), the applied ΔW stays inside the CLAMP_DW path, and
+//   MAX_BATCH·DEW_I_CLAMP < 2^31 (the shared-slot no-wrap proof, re-pinned
+//   close to its consumer).
+//
+// Everything deterministic (fixed-order kernels; same process mutex), so
+// byte comparisons are bitwise-stable.
+
+#[test]
+fn t22_epsa16_pair_boundaries() {
+    let _g = gpu_lock("t22");
+    let topo = Topology::from_hidden(&[3, 6], NeuronParams::default()).unwrap();
+    let syn = topo.synapse_count() as usize;
+    // The span of update_eprop: [BLOCKTBL[3].y, ReadoutMain.w_off) — the
+    // [3,6] layout has 7 blocks and the trailing 3×3 Recurrent of layer 1
+    // makes the span ODD for this topology (asserted, so the test exercises
+    // the trailing half-word path).
+    let mend = topo.blocks[topo.blocks.len() - 2].w_off as usize;
+    let mstart = topo.blocks[1].w_off as usize;
+    let span = mend - mstart;
+    assert_eq!(span % 2, 1, "fixture premise: an ODD e-prop span (3×3 rec)");
+
+    let build = |seed: u64| -> Result<Engine, GpuError> {
+        let mut model = Model::new_random(topo.clone(), seed, Meta::default());
+        model.meta.eta = 0.01;
+        model.meta.eta_out = 0.004;
+        model.meta.lambda_reg = 0.001;
+        Engine::from_model(model, 2, 4, 0.0, 0x_F00D, false)
+    };
+    let (t, b) = (4usize, 2usize);
+    let corpus = t17_corpus();
+    let mut bytes = vec![0u8; t * b];
+    let mut targets = vec![0u8; t * b];
+    for tt in 0..t {
+        for bb in 0..b {
+            bytes[tt * b + bb] = corpus[(bb + tt * b) % corpus.len()];
+            targets[tt * b + bb] = corpus[(bb + (tt + 1) * b) % corpus.len()];
+        }
+    }
+
+    // (i) two identical B=2 runs ⇒ byte-identical epsa readback.
+    let run_once = |seed: u64| -> Result<Vec<f32>, GpuError> {
+        let mut e = build(seed)?;
+        e.run_window(&bytes, Some(&targets), true)?;
+        Ok(e.read_state()?.epsa)
+    };
+    let (epsa1, epsa2) = match (run_once(0x_A222), run_once(0x_A222)) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(e), _) | (_, Err(e)) => {
+            skip(&e);
+            return;
+        }
+    };
+    assert_eq!(epsa1.len(), 2 * syn, "T22 (i): epsa blob length = batch × syn");
+    for (i, (x, y)) in epsa1.iter().zip(epsa2.iter()).enumerate() {
+        assert_eq!(
+            x.to_bits(),
+            y.to_bits(),
+            "T22 (i): epsa[{i}] differs bitwise between identical runs \
+             (the pair-vectorized path is not deterministic)"
+        );
+    }
+
+    // (ii) finite, f16-representable, and |eps| ≤ ~15 sanity bound. The
+    // values that the recurrence can produce at this scale live far below
+    // 15 (|psi·x1| ≤ 0.3 per step; the eps_a decay keeps the sum bounded)
+    // — an excursion above would mean a packing/recurrence bug.
+    for (i, &v) in epsa1.iter().enumerate() {
+        assert!(
+            v.is_finite(),
+            "T22 (ii): epsa[{i}] non-finite (packing or recurrence bug)"
+        );
+        assert!(
+            v.abs() <= 15.0,
+            "T22 (ii): epsa[{i}] = {v} exceeds the honest magnitude bound"
+        );
+        assert!(
+            v.abs() <= 65504.0,
+            "T22 (ii): epsa[{i}] = {v} out of the f16 range"
+        );
+    }
+
+    // (iii) the odd-span tail: synapse index mend (== the first out-of-span
+    // index when the span is odd... mend itself belongs to ReadoutMain, so
+    // the out-of-span tail index is mend == mstart + span) — for an odd
+    // span the last IN-SPAN index mend−1 shares a pair word with tail index
+    // mend; the tail half must unpack to EXACTLY 0.0. The blob is
+    // batch-major: stream b's words live at [b*pairs, (b+1)*pairs).
+    for st_b in 0..2usize {
+        let tail_row = &epsa1[st_b * syn..(st_b + 1) * syn];
+        for s in mend..syn {
+            assert_eq!(
+                tail_row[s],
+                0.0,
+                "T22 (iii): stream {st_b} epsa slot {s} (≥ mend) is not 0.0 — \
+                 the odd-span tail invariant (out-of-span halves stay zero) broke"
+            );
+        }
+        // And the last in-span slot is REAL state (the pair share is
+        // meaningful only if the last in-span synapse updates).
+        let last_in_span = mend - 1;
+        assert!(
+            tail_row[last_in_span].is_finite(),
+            "T22 (iii): the last in-span slot must be finite"
+        );
+    }
+
+    // (iv) pack ∘ unpack identity across the savefile roundtrip: read the
+    // engine's live pair words back through a second identical run, save
+    // with state, reload, restore into a fresh warm engine and read back —
+    // the restored epsa must be bit-identical (T16's contract on the pair
+    // layout, including trailing half-words).
+    let mut e = build(0x_A222).unwrap_or_else(|e| panic!("T22 (iv) build: {e:?}"));
+    e.run_window(&bytes, Some(&targets), true)
+        .unwrap_or_else(|err| panic!("T22 (iv) learn window: {err:?}"));
+    let st = e
+        .read_state()
+        .unwrap_or_else(|err| panic!("T22 (iv) read_state: {err:?}"));
+    let mut m = e
+        .read_model()
+        .unwrap_or_else(|err| panic!("T22 (iv) read_model: {err:?}"));
+    m.state = Some(st.clone());
+    let path = std::env::temp_dir().join(format!(
+        "lsnn_t22_{}_{}.lsnn",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    m.save(&path).unwrap_or_else(|err| panic!("T22 (iv) save: {err}"));
+    let loaded = Model::load(&path).unwrap_or_else(|err| panic!("T22 (iv) load: {err}"));
+    let _ = std::fs::remove_file(&path);
+    let lstate = loaded
+        .state
+        .as_ref()
+        .expect("T22 (iv): the loaded model must carry the state");
+    for (i, (a, b2)) in st.epsa.iter().zip(lstate.epsa.iter()).enumerate() {
+        assert_eq!(a.to_bits(), b2.to_bits(), "T22 (iv): file epsa[{i}] bits");
+    }
+    let warm = match Engine::from_model(loaded, 2, 4, 0.0, 0x_F00D, false) {
+        Ok(w) => w,
+        Err(e) => {
+            skip(&e);
+            return;
+        }
+    };
+    let wst = warm
+        .read_state()
+        .unwrap_or_else(|err| panic!("T22 (iv) warm read_state: {err:?}"));
+    for (i, (a, b2)) in st.epsa.iter().zip(wst.epsa.iter()).enumerate() {
+        assert_eq!(
+            a.to_bits(),
+            b2.to_bits(),
+            "T22 (iv): warm epsa[{i}] differs bit-for-bit — the host pack \
+             mirror must equal the WGSL pack for f16-valued f32s"
+        );
+    }
+    // Determinism across the savepath, again against run (i)'s reference.
+    for (i, (a, b2)) in epsa1.iter().zip(wst.epsa.iter()).enumerate() {
+        assert_eq!(
+            a.to_bits(),
+            b2.to_bits(),
+            "T22 (iv): warm epsa[{i}] differs from run (i)'s readback"
+        );
+    }
+    eprintln!(
+        "T22 ok (epsa f16 pairs: identical runs byte-identical over {syn} \
+         slots × B=2, values in range, odd-span tail zeroed, pack∘unpack \
+         exact through save/load/warm)"
+    );
+}
+
+/// A.2.1 saturation pin (host mirror; no GPU needed): a seeded DELW
+/// contribution beyond the representable range quantizes CLAMPED (never
+/// wrapped), so the applied ΔW stays on the ±CLAMP_DW clamp path.
+#[test]
+fn t22_delw_saturation_pin() {
+    // The host mirror clamps — never wraps — for any finite magnitude.
+    let huge = 1.0e9f32;
+    assert_eq!(gpu::dew_quant_host(huge), gpu::DEW_I_CLAMP as i32);
+    assert_eq!(gpu::dew_quant_host(-huge), -(gpu::DEW_I_CLAMP as i32));
+    // Beyond i32-representable round() magnitudes: saturates the same way.
+    assert_eq!(gpu::dew_quant_host(1.0e30), gpu::DEW_I_CLAMP as i32);
+    assert_eq!(gpu::dew_quant_host(-1.0e30), -(gpu::DEW_I_CLAMP as i32));
+    // The 2^-10 grid EXACTNESS contract on the T14 fixture values, plus
+    // the exact quantization of a grid-ALIGNED contribution at every scale
+    // inside the accumulator's representable range (k·2^-10 < 8 ⇒
+    // k·2^13 < 2^26, inside the clamp; the ±8.0 boundary itself IS
+    // 2^26 = DEW_I_CLAMP + 1, so it CLAMPS — pinned right after the loop,
+    // never wrapped).
+    for k in [0i32, 1, -1, 1023, -1023, 1024, -1024, 4096, -4096, 8191, -8191] {
+        let v = k as f32 / 1024.0;
+        assert_eq!(
+            gpu::dew_quant_host(v),
+            k * (1 << 13),
+            "dew_quant_host({v}) quantized off the exact 2^-10 grid"
+        );
+    }
+    assert_eq!(gpu::dew_quant_host(8.0), gpu::DEW_I_CLAMP as i32);
+    assert_eq!(gpu::dew_quant_host(-8.0), -(gpu::DEW_I_CLAMP as i32));
+    // Non-negativity/symmetry of the quantizer (RTNE on the grid: 2^-24 is
+    // a tie — RTNE goes to even, i.e. 0 — and 1.5 quantums go to 2; the
+    // WGSL round is round-half-to-EVEN, mirrored exactly by the host).
+    assert_eq!(gpu::dew_quant_host(2f32.powi(-24)), 0);
+    assert_eq!(gpu::dew_quant_host(-2f32.powi(-24)), 0);
+    assert_eq!(gpu::dew_quant_host(3f32 * 2f32.powi(-24)), 2);
+    assert_eq!(gpu::dew_quant_host(-3f32 * 2f32.powi(-24)), -2);
+    // The mean the shader computes is inside CLAMP_DW's applicability:
+    // even the worst batch-32 all-saturated accumulation
+    // (32 · (2^26 − 1)) / (2^23 · 32) = 7.99999988 < 8 ⇒ eta·mean reaches
+    // the ±0.05 clamp only through P.eta, never through range loss.
+    let worst_mean = (gpu::MAX_BATCH as f64 * gpu::DEW_I_CLAMP as f64)
+        / (8_388_608.0f64 * gpu::MAX_BATCH as f64);
+    assert!(
+        (worst_mean - 7.99999988079071f64).abs() < 1e-9,
+        "the worst-case saturated mean drifted: {worst_mean}"
+    );
+    assert!(
+        worst_mean < 8.0,
+        "the shared accumulator's worst-case mean must stay < 8.0 (no f32 \
+         range loss on the CLAMP_DW path)"
     );
 }
 

@@ -37,7 +37,10 @@ corpus training. `run` mode trains while running with batch size 1.
 - **Batching**: (a) *temporal*: one command encoder per window of T=32 steps containing all
   dispatches; readback staged once per window (MAP_READ staging sized once; MAP_READ may not be
   COPY_SRC — wgpu 30 rule). (b) *stream batch* B (--batch, default 1): independent streams share
-  weights; per-batch ΔW staged then reduced via sum over b (no f32 atomics in WGSL).
+  weights; per-batch ΔW accumulates ATOMICALLY into the SHARED fixed-point DELW accumulator
+  (A.2.1: integer `atomicAdd` only — integer add is associative + commutative, so the
+  accumulation order is irrelevant ⇒ bit-reproducible; never floating atomics), reduced to the
+  batch mean by reduce_apply per step.
   `run` mode: B=1, T=line bytes (online learning). Weights updated only in the reduce/apply pass.
 - **Savefile** (`*.lsnn`): magic `LSNNMODL`, u32 version=4 (P7 B3; the
   module contract below carries the authoritative v4 section list), u32
@@ -121,8 +124,12 @@ alpha, rho, v_th, gamma_pd), 4 BETA (f32 per hidden neuron), 17 FB (f32, [readou
 feedback row-major).
 Storage read_write: 3 STEPDATA (u32, **dynamic offset**, stride 256 B/step: [B u32 cur_byte][B u32
 target][pad]); 2 LOSS (f32, **dynamic offset**, stride 256 B: loss per batch element at slot t);
-16 CUR (per hidden neuron/batch input current); 5 W; 6 DELW (per batch × synapse, W-packed); 7 EPSA
-(per batch × synapse, W-packed); 8 LJ (per hidden neuron/batch); 9 DELTA (256/batch); 10 Y
+16 CUR (per hidden neuron/batch input current); 5 W; 6 DELW (A.2.1: the SHARED fixed-point
+gradient accumulator — `array<atomic<i32>>`, ONE i32 per W-packed synapse (syn×4 B, NO batch
+factor), scale 2^23, per-contribution clamp ±(2^26−1), B ≤ 32 ⇒ no i32 wrap); 7 EPSAP (A.2.2:
+EPSA as packed f16 PAIRS — `array<u32>`, batch × ceil(syn/2) words, low half = even synapse, high
+= odd; the recurrence runs in f32 every step, only STORAGE quantizes; manual RTNE pack/unpack
+helpers, saturation at ±65504); 8 LJ (per hidden neuron/batch); 9 DELTA (256/batch); 10 Y
 (256/batch persistent); 11 WOUT (out_rows×256? layout [k out][j presyn hidden-last]); 12 DELWOUT
 (batch × out-syn); 13 BIASBUF ([256 bias][256*batch delbias]); 18 X1IN (256/batch).
 P7 B2 state noise: 21 NOISE (**read-only** storage, NOT dynamic — rows are indexed by the kernel)
@@ -183,11 +190,15 @@ Per-step pass order (separate compute passes ⇒ ordering):
      `Cj = L_j - lambda_reg*(rate_j - r_target)`; update kernel uses ΔW = -eta * Cj * e)
   (learn=false ⇒ P4..P8 skipped entirely; δ/loss writes skipped in generate)
   P5 trace_input (X1IN = alpha_in*X1IN + onehot(cur_byte)) THEN update_input (kind-0 eligibility
-     uses post-update X1IN: e = psi_h0[j]*X1IN[cur]) + update_eprop per hidden block (kinds 1..3:
-     e from PRE-update NEUR.x1, psi^t, EPSA; writes DELW; updates EPSA in place)
+     uses post-update X1IN: e = psi_h0[j]*X1IN[cur]; A.2.1: atomicAdd into the SHARED fixed-point
+     DELW) + update_eprop per hidden block PAIR-VECTORIZED (A.2.2: one lane per EPSAP word = two
+     synapses, ceil(span/2)×batch lanes; kinds 1..3:
+     e from PRE-update NEUR.x1, psi^t, f16-unpacked EPSAP half; writes DELW via atomicAdd;
+     updates EPSAP in one packed store per lane)
   P6 update_out (DELWOUT[b,s] = δ[b,k]*x1_last? x1 via NEUR.x1 pre-update is x1^{t-1} ✓) 
-  P7 traces (NEUR.x1 = alpha*x1 + z^t)
-  P8 reduce_apply (W[s] -= eta*Σ_b DELW; clamp |ΔW|≤0.05, |W|≤8) + reduce_out + reduce_bias
+  P7 traces (NEUR.x1 = alpha*x1 + z^t; A.2.2: seeds the EPSAP word 0 = 0u once per run_window)
+  P8 reduce_apply (A.2.1: read-mean-reset — mean = f32(atomicLoad(DELW[s])) / (2^23·B), W[s] -=
+     clamp(eta*mean, ±0.05), |W|≤8, then atomicStore(DELW[s], 0) = reset-by-reduce) + reduce_out + reduce_bias
   (copy per step: Y → STAGE_Y slot t; per window: LOSS → STAGE_LOSS)
 Window = T steps in ONE encoder; ONE submit; ONE map_async + poll for BOTH stagings; host computes
 argmax + loss stats. Deterministic; no host sync inside window.
@@ -463,6 +474,66 @@ FB gauss(0,1)*fb_scale. Init on host, uploaded once.
         `t21_reset_reconvergence_probe`. Sweep on the reference box:
         212 tests = 68 unit + 1 batch-control + 3 chat-e2e + 13 cli-e2e
         + 54 cpu-contract + 73 gpu-contract (71 kept + 2 new).
+- [x] A.2 (2026-12-09): Part-1 subtask A — "Memory & VRAM Optimizations"
+      items A.2.1 + A.2.2 (subtasks B rank-1 factorization and C sparsity
+      are OUT OF SCOPE, not implemented):
+  - A.2.1 fused DELW: the DELW buffer is now ONE SHARED fixed-point
+    integer-atomic accumulator — shader binding 6 became
+    `array<atomic<i32>>` sized syn×4 B (one slot per W-packed synapse, NO
+    batch factor; was batch×syn×4 B of f32). update_input/update_eprop
+    `atomicAdd(&DELW[slot], dew_quant(contribution))` with the fixed-point
+    scale DEW_SCALE = 2^23 and per-contribution clamp DEW_I_CLAMP = 2^26−1
+    (overflow-free: MAX_BATCH=32 × (2^26−1) < 2^31, pinned by a plain
+    #[test] coupling gpu.rs's mirrored constants so they cannot drift);
+    reduce_apply became read-mean-reset (mean = f32(sum)/(2^23·B) — the
+    batch SUM arrives via the adds, the divide keeps the batch-mean LR —
+    then the unchanged clamp/apply math on W, then
+    `atomicStore(DELW[g], 0)`, reset-by-reduce). reduce_out/reduce_bias
+    (per-stream f32 delwout/delbias) and update_out are UNCHANGED.
+    Determinism: integer atomicAdd is associative+commutative ⇒
+    order-independent ⇒ bit-reproducible (stronger than the old no-atomics
+    rule: now "integer fixed-point atomics only"); the mean is numerically
+    identical to the old ascending-b f32 sum up to ≤ 1 ulp per element
+    (2^-24 absolute for |d| ≤ 8 — inside T15's 1.5e-6 tolerance, which
+    stayed green).
+  - A.2.2 EPSA f16 pairs: shader binding 7 became `array<u32>` EPSAP sized
+    batch×ceil(syn/2)×4 B; update_eprop is PAIR-VECTORIZED (one lane owns
+    one EPSAP word = one even/odd synapse pair, ceil(span/2)×batch lanes;
+    per-half decode_block helper, per-half f32 recurrence, ONE packed
+    store per lane — race-free and deterministic; odd-span tails keep
+    slots ≥ mend at exactly 0.0). Manual RTNE `f16_pack`/`f16_unpack`
+    WGSL helpers (no `enable f16`, saturation at ±65504; exact for f16
+    subnormals) mirrored HOST-side bit-for-bit (f16_pack_host/
+    f16_unpack_host) for read_state (raw u32 words → unpacked f32 blob)
+    / upload_state (f32 blob validated finite & |v| ≤ 65504 → packed
+    words; new GpuError::Validation "epsa value out of f16 range") —
+    pack∘unpack is the identity for f16-valued f32s, so T16's bit-exact
+    warm-start contract stays green. Savefile: NO format/version change
+    (section 7 stays f32; f16→f32 is exact).
+  - Guards/docs: the previously commented-out 4 GiB pre-flight guard is
+    RE-ENABLED with the post-A allocation (shared DELW syn×4 B + EPSA
+    pairs batch×ceil(syn/2)×4 B + DELWOUT batch×osyn×4 B ≤ 4 GiB); module
+    docs + README/plan wording updated ("integer fixed-point atomics only
+    (order-independent ⇒ bit-reproducible)").
+  - Tests: T14's rig rebuilt for the new layouts (delw = syn×4 i32 words
+    seeded batch-SUMMED via dew_quant_host — 2^-10-grid fixture values
+    quantize EXACTLY; epsa = batch×pairs u32; reduce_apply dispatched
+    syn lanes; t14_zero_outputs also re-zeroes delw + epsa words);
+    contract strings updated (CT_EPSA_SEED → the EPSAP seed, + DELW
+    atomic type + DEW_SCALE pins + the host coupling/dew_quant/f16-mirror
+    assertions in shader_source_drift_guard); NEW
+    `t22_epsa16_pair_boundaries` ([3,6] odd-span topology, B=2: identical
+    runs byte-identical, values finite/in-range/|eps| ≤ 15, odd-span
+    tail slots ≥ mend exactly 0.0, pack∘unpack bit-exact through
+    save/load/warm) and `t22_delw_saturation_pin` (clamped, never
+    wrapped; 2^-10 grid exact; RTNE ties; worst-case batch-32 saturated
+    mean < 8.0). T15/T16/T17/T18/T19/etc. UNCHANGED and green.
+    Batch-control harness re-validated on the A.2 build (b1/b8/b32
+    train healthily on the shared fixed-point DELW). Sweep on the
+    reference box (RTX 5060 Ti, no skip): 213 dev-binary tests = 68 unit +
+    3 chat-e2e + 13 cli-e2e + 54 cpu-contract +
+    75 gpu-contract (73 kept + T22's 2 new + the extended drift guard)
+    + the batch-control harness (1), all green.
 
 ## Risks / gotchas (read before coding)- wgpu 30 API: entry_point Some("..."); get_mapped_range returns Result; PipelineLayoutDescriptor
   bind_group_layouts is bare slice of Options + immediate_size field use ..Default::default();
@@ -474,7 +545,10 @@ FB gauss(0,1)*fb_scale. Init on host, uploaded once.
   uniform struct ≤ 64 KB, keep ParamsStatic small; min_binding_size for struct arrays.
 - WGSL dynamic indexing of storage arrays with runtime indices is fine; keep loops over
   runtime counts bounded and simple for naga (avoid nested dynamic-heavy loops where possible).
-- Determinism: no atomics on weights; per-batch reduction is fixed-order loop ⇒ reproducible.
+- Determinism: integer fixed-point atomics only (A.2.1: the shared DELW
+  accumulator's i32 `atomicAdd`/`atomicLoad`/`atomicStore` — order-independent ⇒
+  bit-reproducible; never floating atomics, and no atomics on the weights
+  themselves); every other per-batch reduction is a fixed-order loop ⇒ reproducible.
 - P1 deviation: stable toolchain (rust-toolchain.toml) compiled clean on the first try; rustup
   auto-installed 1.100.1 — no `fmt_internals`/E0658 hit, so the `.cargo/config.toml` rustflags
   fallback was NOT needed.
@@ -538,14 +612,19 @@ FB gauss(0,1)*fb_scale. Init on host, uploaded once.
   `drift_before`) is untouched and deliberately INDEPENDENT of the init pin: reset_state()
   moves no weights, so re-baselining the recent drift never re-baselines the run-long init
   drift. Diagnostic only — the reservoir verdict never affects the exit code.
-- P2 deviation (WGSL): `traces` seeds the kind-0 EPSA slot (`EPSA[b*syn_total()] = 0.0`, lane
-  (0,0,b)) so EPSA's input-block entry stays 0.0 and frozen windows are stateless across previous
-  learn windows (`update_input`'s eps term is identically zero anyway).
+- P2 deviation (WGSL), A.2.2-updated: `traces` seeds the kind-0 EPSAP word (`EPSAP[b*eps_pairs()]
+  = 0u`, lane (0,0,b)) so EPSA's input-block pair (synapses 0 and 1, both inside the Input
+  block's packed span [0, layer0·n_in)) stays 0.0 and frozen windows are stateless across previous
+  learn windows (`update_input`'s eps term is identically zero anyway — input-block slots never
+  carry eps_a state, so nothing else needs seeding; whole-word zero is safe).
 - P2 deviation (gpu.rs): `Buffers::new` sizes every scalar buffer in BYTES (f32 = 4 B, Neur = 32 B)
   — the original passed element counts (e.g. DELW 4 KiB instead of 153 KiB on [48,32]) and
   crashed/reset OOB. Freshly allocated storage is zero-filled via chunked `queue.write_buffer`
-  (Vulkan memory is uninitialized and NEUR.z/EPSA/DELW/LOSS/Y are READ before their first write;
+  (Vulkan memory is uninitialized and NEUR.z/EPSAP/DELW/LOSS/Y are READ before their first write;
   wgpu 30 `BufferViewMut` offers no slice/fill API for a mapped_at_creation fill).
+  A.2 buffer sizes: DELW = syn×4 B (the SHARED fixed-point accumulator, one i32 per synapse —
+  NO batch factor), EPSAP = batch×ceil(syn/2)×4 B (packed f16 pairs); `reset_state` chunks them
+  with the same element-count convention (delw: syn elements, epsa: batch×pairs words).
 - P2 deviation (gpu.rs): dynamic-offset bind-group entries (LOSS/STEPDATA) bind a FIXED 256 B
   window (`BufferSize::new(STEP_STRIDE)`), not `as_entire_binding` — wgpu rejects dynamic offsets
   that shift an entire-buffer binding out of bounds ("maximum the binding can be offset is 0
@@ -673,9 +752,11 @@ FB gauss(0,1)*fb_scale. Init on host, uploaded once.
   topology 1024,2048 (10 485 760 syn, 7 blocks), B=1, T=32, learn=true:
   engine build 0.255 s; 20 windows: mean 75.0 ms min 74.1 ms max 86.0 ms ⇒ ≈13.3 windows/s
   ≈ 425 time-steps/s ≈ 33× real time at dt=1 ms for the plan-size reference topology.
-  DELW+EPSA = batch×syn×2 f32 = 80 MiB per batch element at this size (B=1); the
-  from_model guard (batch×syn×8 B > 4 GiB ⇒ error) allows B=32 at 1024,2048: 2.56 GiB fits;
-  4 GiB would hit at syn ≥ 33.5 M (or B=40 at 1024,2048).
+  A.2 layout: DELW = SHARED syn×4 B = 40 MiB total at this size (was 80 MiB at B=1 and
+  2.56 GiB at B=32 pre-A), EPSA = batch×ceil(syn/2)×4 B ≈ 20 MiB per batch element (f16
+  pairs); the re-enabled from_model guard (shared DELW syn×4 B + EPSA pairs
+  batch×ceil(syn/2)×4 B + DELWOUT batch×osyn×4 B > 4 GiB ⇒ error) allows B=32 at
+  1024,2048 with ≈ 680 MiB of eligibility memory (≈ 3.8× less than the pre-A layout).
 - 9070-XT-specific advice:
   * batch: B=1 is dispatch/latency-bound (13+ windows/s); B=8..32 multiplies streams at the
     same per-step cost while DELW/EPSA stays in the guard — prefer B 8–32 for corpus training;

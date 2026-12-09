@@ -7,8 +7,16 @@
 //   3  STEPDATA rw u32, slot = [batch cur_byte][batch target] (no target = 0xFFFF)
 //   4  BETA     ro f32 per hidden neuron (alpha mask: beta_j or 0)
 //   5  W        rw f32 packed block order (row-major rows×cols inside each block)
-//   6  DELW     rw f32 per batch × synapse (W-packed)
-//   7  EPSA     rw f32 per batch × synapse (persistent adaptive state)
+//   6  DELW     rw atomic<i32> SHARED fixed-point gradient accumulator (A.2.1):
+//               ONE i32 per W-packed synapse (NOT per batch stream); batch
+//               streams atomicAdd their per-step contributions at P5
+//               (fixed-point scale 2^23, contribution clamped to ±(2^26−1))
+//               and reduce_apply read-mean-resets each slot every step
+//               (integer fixed-point atomics only — never floating)
+//   7  EPSAP    rw u32 packed f16 PAIRS per batch × ceil(syn/2) (persistent
+//               adaptive eligibility; A.2.2: low half = synapse s (even),
+//               high = s+1 (odd); the recurrence runs in f32 every step and
+//               only STORAGE quantizes — manual RTNE helpers, no `enable f16`)
 //   8  LJ       rw f32 per hidden neuron × batch (learning signal C_j)
 //   9  DELTA    rw f32 n_out × batch
 //   10 Y        rw f32 n_out × batch (persistent readout integrator)
@@ -55,9 +63,14 @@
 // --learn-bias. e-prop eligibility of the bias = ψ_j (see update_ibias).
 //
 // Per-unit/per-batch buffers are batch-major: index = b * n + unit;
-// DELW/EPSA/DELWOUT are b * syn + s. One owner per address per pass, no
-// atomics, fixed iteration order everywhere, so identical command streams are
-// bitwise reproducible.
+// EPSAP/DELWOUT are b * (pairs | syn) + unit. DELW is NOT batch-major:
+// ONE shared accumulator slot per synapse (A.2.1), batch streams add into
+// it with integer atomicAdd. Integer fixed-point atomics only (never
+// floating: integer add is associative + commutative, so the accumulation
+// order is irrelevant ⇒ identical command streams stay bit-reproducible);
+// every other buffer still has one owner per address per pass and fixed
+// iteration order everywhere, so identical command streams are bitwise
+// reproducible.
 //
 // Step t pass order: zero_current → deliver_input → deliver → integrate →
 // readout → loss_delta → [learn_signal → trace_input → update_input →
@@ -83,6 +96,141 @@ const CLAMP_W: f32 = 8.0;
 // Flat-dispatch chunk: 65535 workgroups × 64 lanes; stride used to decode
 // gid.y chunks in kernels driven over large linear ranges.
 const CHUNK: u32 = 4194240u;
+
+// ---------------------------------------------------------- A.2.1: fused DELW
+//
+// DELW is a SHARED fixed-point gradient accumulator (one i32 slot per
+// W-packed synapse, NOT per batch stream). Batch streams atomically add
+// their per-step contributions (dew_quant); reduce_apply reads the total
+// (already the batch SUM thanks to the adds) and divides by
+// DEW_SCALE · f32(P.batch) for the batch MEAN, then resets the slot —
+// "reset by reduce", so every step starts from the slot the previous
+// reduce_apply zeroed.
+//
+// Determinism contract (A.2.1): integer atomicAdd is associative AND
+// commutative, so the arrival order of concurrent stream adds CANNOT change
+// the slot contents — the accumulation is order-independent and therefore
+// bit-reproducible (a STRONGER property than the old no-atomics rule, which
+// only held for single-owner writes). The only atomics in this file are
+// atomicAdd / atomicLoad / atomicStore on i32; NO floating atomics anywhere.
+//
+// Numerics: the fixed-point mean f32(sum) / (DEW_SCALE · f32(P.batch)) is
+// numerically identical to the old ascending-b f32 sum up to ≤ 1 ulp per
+// element (2^-24 absolute error for |d| ≤ 8; the batch means contract test
+// T15 carries the matching 1.5e-6 tolerance).
+//
+// Overflow proof (host-coupled): 32 · (2^26 − 1) < 2^31, so even the worst
+// case — MAX_BATCH (= 32) streams each contributing the maximum clamped
+// quantum DEW_I_CLAMP to one slot between two reduce_apply resets — cannot
+// wrap an i32. gpu.rs keeps the matching MAX_BATCH / DEW_I_CLAMP constants
+// and a plain #[test] asserts the inequality so the pair cannot drift.
+const DEW_SCALE: f32 = 8388608.0; // 2^23 (fixed-point DELW scale)
+const DEW_I_CLAMP: i32 = 67108863; // 2^26 - 1 (per-contribution i32 clamp)
+
+/// Quantize one f32 DELW contribution to the fixed-point i32 quantum:
+/// `round(d · 2^23)` clamped to ±(2^26 − 1) so B ≤ 32 accumulated
+/// contributions can never wrap an i32 (see the overflow proof above).
+/// (The old contribution f32s were pre-clamped ≤ ±0.05·eta scale — far
+/// below the 8.0 DEW_SCALE range; the clamp is the honest bound, not a
+/// saturating wrap.)
+fn dew_quant(d: f32) -> i32 {
+    return clamp(i32(round(d * DEW_SCALE)), -DEW_I_CLAMP, DEW_I_CLAMP);
+}
+
+/// f32 → half precision (f16) bits in the LOW 16 bits of a u32. Manual
+/// round-to-nearest-even (RTNE), NO `enable f16` device feature. Exact and
+/// deterministic for every finite input; overflow saturates to ±65504 (the
+/// engine's eps values stay far below that; call sites pre-validate
+/// finite — the Inf/NaN branch exists so a bug surfaces as a clamp, never
+/// as a wrap).
+///
+/// Math notes (unbiased-exponent arithmetic, no hidden float tricks):
+/// * f32 subnormal inputs (exp_field == 0, |v| < 2^-126) sit ≈ 12 decades
+///   below f16's smallest value (2^-24), so RTNE always yields ±0.
+/// * Subnormal-target f16 (exp2 ≤ −15): the 24-bit significand
+///   (implicit-1 | mant23) shifts right by 14 − e and rounds RTNE on the
+///   10-bit grid; a rounding up to 2^10 becomes the smallest normal (2^-14).
+/// * Normal target: RTNE the low 13 mantissa bits; a rounding up to 2^10
+///   bumps the exponent (and saturates at the f16 max).
+fn f16_pack(v: f32) -> u32 {
+    let bits = bitcast<u32>(v);
+    let sgn = (bits >> 31u) << 15u; // f16 sign bit = bit 15 (of 16)
+    let exp_field = (bits >> 23u) & 0xFFu;
+    let mant23 = bits & 0x7FFFFFu;
+    if (exp_field == 0xFFu) {
+        return sgn | 0x7BFFu; // Inf/NaN saturate to ±65504
+    }
+    if (exp_field == 0u) {
+        // f32 subnormal: always RTNE-rounds to ±0 (≈1e-38 ≪ 2^-25).
+        return sgn;
+    }
+    var e = i32(exp_field) - 112; // exp2 + 15 (exp_field − 127 + 15)
+    if (e <= 0) {
+        // Subnormal-target f16 (exp2 ≤ −15): shift the 24-bit significand
+        // to the subnormal grid, RTNE on the dropped low bits.
+        let combined = 0x800000u | mant23;
+        // sh = 14 − e ≥ 14 here (e ≤ 0); computed as 14 + k for e = −k.
+        // (u32 negation wraps two's-complement, so this is overflow-free
+        // for any i32 e; the min-clamp only bounds huge shifts.)
+        let sh = min(14u + u32(0 - e), 31u);
+        let m10 = (combined + (1u << (sh - 1u)) - 1u + ((combined >> sh) & 1u)) >> sh;
+        if (m10 == 0x400u) {
+            // Rounded up into the normal range: smallest normal (2^-14).
+            return sgn | (1u << 10u);
+        }
+        return sgn | (m10 & 0x3FFu);
+    }
+    if (e >= 31) {
+        // exp2 ≥ 16 ⇒ ≥ 2^16 > f16 max: saturate BEFORE rounding (the
+        // (65504, 65536) band is handled by the post-round bump below).
+        return sgn | 0x7BFFu;
+    }
+    // Normal target: RTNE the low 13 dropped bits on the 10-bit grid.
+    var m10 = (mant23 + 0x0FFFu + ((mant23 >> 13u) & 1u)) >> 13u; // 0..=0x400
+    if (m10 == 0x400u) {
+        // Rounding overflowed into 1024: mantissa 0, exponent bumped.
+        m10 = 0u;
+        e = e + i32(1);
+        if (e >= 31) {
+            return sgn | 0x7BFFu; // the (65504, 65536) band ⇒ ±65504
+        }
+    }
+    return sgn | (u32(e) << 10u) | m10;
+}
+
+/// f16 bits (low 16 of h) → f32, EXACT for every f16 value including its
+/// subnormals (unbiased exponent arithmetic: normal exp = field − 15 + 127;
+/// subnormals normalize the 10-bit mantissa to the implicit 1 at bit 10 —
+/// f32 exponent 127 − 14 = 113 for the top subnormal's k = 9, one less per
+/// extra normalize shift).
+fn f16_unpack(h: u32) -> f32 {
+    let sgn = (h >> 15u) & 1u;
+    let exp_field = (h >> 10u) & 0x1Fu;
+    let mant10 = h & 0x3FFu;
+    if (exp_field == 0u) {
+        if (mant10 == 0u) {
+            return bitcast<f32>(sgn << 31u); // ±0
+        }
+        // Subnormal f16: value = mant10 · 2^-24; normalize the 10-bit
+        // mantissa to [2^10, 2^11) (implicit bit at position 10), the f32
+        // exponent starting at 113 and dropping one per shift.
+        var m = mant10;
+        var e = 113i;
+        loop {
+            if (m >= 0x400u) {
+                break;
+            }
+            m = m << 1u;
+            e = e - i32(1);
+        }
+        m = m << 13u; // align the 10-bit significand to the 23-bit grid
+        m = m & 0x7FFFFFu; // drop the implicit bit
+        return bitcast<f32>((sgn << 31u) | ((u32(e) & 0xFFu) << 23u) | m);
+    }
+    // Normal f16: exp_field − 15 + 127, 10-bit mantissa left-shifted 13.
+    let exp_f32 = u32(i32(exp_field) - i32(15) + i32(127));
+    return bitcast<f32>((sgn << 31u) | (exp_f32 << 23u) | (mant10 << 13u));
+}
 
 struct ParamsStatic {
     n_in: u32,
@@ -122,8 +270,12 @@ struct Neur {
 @group(0) @binding(3) var<storage, read_write> STEPDATA: array<u32>;
 @group(0) @binding(4) var<storage, read> BETA: array<f32>;
 @group(0) @binding(5) var<storage, read_write> W: array<f32>;
-@group(0) @binding(6) var<storage, read_write> DELW: array<f32>;
-@group(0) @binding(7) var<storage, read_write> EPSA: array<f32>;
+// A.2.1: DELW is the SHARED fixed-point i32 gradient accumulator (one slot
+// per packed synapse, shared across batch streams — see the header note).
+@group(0) @binding(6) var<storage, read_write> DELW: array<atomic<i32>>;
+// A.2.2: EPSAP packs the persistent adaptive eligibility EPSA as f16 PAIRS
+// (low half = even synapse, high half = odd synapse); batch × pairs words.
+@group(0) @binding(7) var<storage, read_write> EPSAP: array<u32>;
 @group(0) @binding(8) var<storage, read_write> LJ: array<f32>;
 @group(0) @binding(9) var<storage, read_write> DELTA: array<f32>;
 @group(0) @binding(10) var<storage, read_write> Y: array<f32>;
@@ -175,6 +327,13 @@ fn syn_total() -> u32 {
     let bt0 = BLOCKTBL[last];
     let bt1 = BLOCKTBL[last + 1u];
     return bt1.y + bt0.w * bt1.x;
+}
+
+/// A.2.2: number of f16-PAIR words of EPSAP: `ceil(syn_total / 2)` (the
+/// trailing odd synapse of an odd-span topology shares a pair word whose
+/// high half must stay 0.0 — see the A.2.2 invariant in update_eprop).
+fn eps_pairs() -> u32 {
+    return (syn_total() + 1u) / 2u;
 }
 
 fn cur_of(b: u32) -> u32 {
@@ -462,8 +621,11 @@ fn trace_input(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // --------------------------------------------- P5: input-block eligibilities
 
-/// Kind-0 three-factor rule: DELW[b][s] = LJ_j * psi_j * X1IN[i] (post-update
-/// trace; delay 0 ⇒ no eps_a term; postsyn layer-0 rows).
+/// Kind-0 three-factor rule: DELW[s] += LJ_j · ψ_j · X1IN[i] (post-update
+/// trace; delay 0 ⇒ no eps_a term; postsyn layer-0 rows). A.2.1: batch
+/// streams ACCUMULATE into the shared fixed-point accumulator via integer
+/// atomicAdd (order-independent ⇒ bit-reproducible); reduce_apply reduces
+/// (already summed) and resets at the pass boundary each learn step.
 @compute @workgroup_size(64)
 fn update_input(@builtin(global_invocation_id) gid: vec3<u32>) {
     let g = lane0(gid);
@@ -482,32 +644,25 @@ fn update_input(@builtin(global_invocation_id) gid: vec3<u32>) {
     let psi = NEUR[state(j, b)].psi;
     let x1 = X1IN[b * P.n_in + i];
     let lj = LJ[state(j, b)];
-    DELW[b * syn_total() + bt1.y + s] = lj * psi * x1;
+    atomicAdd(&DELW[bt1.y + s], dew_quant(lj * psi * x1));
 }
 
 // -------------------------------------- P5: hidden-block eligibilities (e-prop)
 
-/// e-prop for Recurrent/FeedForward/Feedback (kinds 1..3), delay-1 indexing:
-///   e  = psi_j * (x1_pre(i) − beta_j * eps_a_prev)   (β=0 ⇒ psi*x1)
-///   eps_a ← (rho_j − psi_j*beta_j) * eps_a_prev + psi_j * x1_pre(i)
-/// with postsyn rho_j/beta_j; DELW[b][s] = LJ_j * e. The synapse range is the
-/// contiguous W span from block 1 up to the ReadoutMain block; the matching
-/// block is found by scanning BLOCKTBL in canonical order (fixed order ⇒
-/// deterministic). Runs BEFORE `traces` so NEUR.x1 is still x1^{t-1}.
-@compute @workgroup_size(64)
-fn update_eprop(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let g = lane0(gid);
-    let mstart = BLOCKTBL[3].y;
-    let mend = BLOCKTBL[(P.n_blocks - 2u) * 2u + 1u].y;
-    let n = (mend - mstart) * P.batch;
-    if (g >= n) {
-        return;
-    }
-    let s = mstart + g / P.batch;
-    let b = g % P.batch;
-    var sel0 = vec4u(0u);
-    var sel1 = vec4u(0u);
-    var hit = 0u;
+/// BLOCKTBL block-scan for ONE synapse index `s`: the containing kind-1..3
+/// block (canonical fixed scan order ⇒ deterministic), shared by both
+/// halves of the pair-vectorized update_eprop lane. `hit` = 1 iff `s` is
+/// inside the kinds-1..3 span (0 for the odd-span tail half beyond `mend`).
+/// (Kept verbatim from the pre-A.2.2 per-lane decode, now factored into a
+/// helper so one lane runs it exactly twice.)
+struct BlockSel {
+    sel0: vec4u, // [kind, src_layer, dst_layer, cols]
+    sel1: vec4u, // [rows, w_off, 0, 0]
+    hit: u32,
+}
+
+fn decode_block(s: u32) -> BlockSel {
+    var out = BlockSel(vec4u(0u), vec4u(0u), 0u);
     for (var k = 0u; k < P.n_blocks; k = k + 1u) {
         let bt0 = BLOCKTBL[k * 2u];
         let bt1 = BLOCKTBL[k * 2u + 1u];
@@ -515,34 +670,87 @@ fn update_eprop(@builtin(global_invocation_id) gid: vec3<u32>) {
             let lo = bt1.y;
             let hi = lo + bt0.w * bt1.x;
             if (s >= lo && s < hi) {
-                sel0 = bt0;
-                sel1 = bt1;
-                hit = 1u;
+                out.sel0 = bt0;
+                out.sel1 = bt1;
+                out.hit = 1u;
             }
         }
     }
-    if (hit == 0u || sel0.z >= P.layer_count || sel0.y >= P.layer_count) {
+    return out;
+}
+
+/// e-prop for Recurrent/FeedForward/Feedback (kinds 1..3), delay-1 indexing:
+///   e  = psi_j * (x1_pre(i) − beta_j * eps_a_prev)   (β=0 ⇒ psi*x1)
+///   eps_a ← (rho_j − psi_j*beta_j) * eps_a_prev + psi_j * x1_pre(i)
+/// with postsyn rho_j/beta_j; DELW[s] += LJ_j·e. The synapse range is the
+/// contiguous W span from block 1 up to the ReadoutMain block; the matching
+/// block is found by scanning BLOCKTBL in canonical order (fixed order ⇒
+/// deterministic). Runs BEFORE `traces` so NEUR.x1 is still x1^{t-1}.
+///
+/// A.2.2 PAIR VECTORIZATION: one lane owns one EPSAP word — synapse pair
+/// (s0, s0+1), s0 = mstart + 2·(g / P.batch) (mstart = block-1 w_off =
+/// layer0·layer0 is even, so s0 is always even), b = g % P.batch. Both
+/// halves run the SAME block-scan/decode (via decode_block, fixed order)
+/// and the SAME per-half recurrence in f32; a single packed store writes
+/// the word, so the host-side pair-word contract (one lane = one word) is
+/// race-free AND deterministic. Slots ≥ mend (the odd-span tail half):
+/// eps_new = 0.0 (the pre-A.2.2 invariant that the region beyond the e-prop
+/// span stays zeroed) — also what the seeding pass guarantees.
+/// A.2.1: the DELW contribution rides integer atomicAdd on the shared
+/// fixed-point accumulator (order-independent ⇒ bit-reproducible).
+@compute @workgroup_size(64)
+fn update_eprop(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let g = lane0(gid);
+    let mstart = BLOCKTBL[3].y;
+    let mend = BLOCKTBL[(P.n_blocks - 2u) * 2u + 1u].y;
+    let n = ((mend - mstart + 1u) / 2u) * P.batch;
+    if (g >= n) {
         return;
     }
-    let cols = sel0.w;
-    let within = s - sel1.y;
-    let j = within / cols;
-    let i = within % cols;
-    let post = HTBL[sel0.z].x + j;
-    let pre = HTBL[sel0.y].x + i;
-    let nb = NEUR[state(post, b)];
-    // P4 fix: eligibility is the PRESYN trace (Eq. 22–25: e = ψ_j(x̄_i − β_j·ε_a));
-    // a earlier revision read the postsyn NEUR.x1 here, which made every
-    // synapse onto a neuron share one eligibility and destroyed the e-prop
-    // gradient for hidden blocks.
-    let pre_n = NEUR[state(pre, b)];
-    let beta_j = BETA[post];
-    let rho_j = LAYPAR[sel0.z].y;
-    let sn = syn_total();
-    let eps_prev = EPSA[b * sn + s];
-    let e = nb.psi * (pre_n.x1 - beta_j * eps_prev);
-    EPSA[b * sn + s] = (rho_j - nb.psi * beta_j) * eps_prev + nb.psi * pre_n.x1;
-    DELW[b * sn + s] = LJ[b * P.n_hidden_total + post] * e;
+    let s0 = mstart + 2u * (g / P.batch);
+    let b = g % P.batch;
+    var eps_new0 = 0.0; // the even half's (s0) fresh eps_a value
+    var eps_new1 = 0.0; // the odd half's (s0+1) fresh eps_a value
+    for (var h = 0u; h < 2u; h = h + 1u) {
+        let s = s0 + h;
+        let picked = decode_block(s);
+        if (picked.hit == 1u && picked.sel0.z < P.layer_count
+            && picked.sel0.y < P.layer_count) {
+            let cols = picked.sel0.w;
+            let within = s - picked.sel1.y;
+            let j = within / cols;
+            let i = within % cols;
+            let post = HTBL[picked.sel0.z].x + j;
+            let pre = HTBL[picked.sel0.y].x + i;
+            let nb = NEUR[state(post, b)];
+            // P4 fix: eligibility is the PRESYN trace (Eq. 22–25:
+            // e = ψ_j(x̄_i − β_j·ε_a)); a earlier revision read the postsyn
+            // NEUR.x1 here, which made every synapse onto a neuron share one
+            // eligibility and destroyed the e-prop gradient for hidden
+            // blocks. A.2.2: eps_prev is UNPACKED from this lane's own word
+            // (the low half for the even lane, the high half for the odd).
+            let pre_n = NEUR[state(pre, b)];
+            let beta_j = BETA[post];
+            let rho_j = LAYPAR[picked.sel0.z].y;
+            let word = EPSAP[b * eps_pairs() + (s0 >> 1u)];
+            let eps_prev = f16_unpack(select(word & 0xFFFFu, word >> 16u, h == 1u));
+            let e = nb.psi * (pre_n.x1 - beta_j * eps_prev);
+            atomicAdd(&DELW[s], dew_quant(LJ[b * P.n_hidden_total + post] * e));
+            // Recurrence in f32 every step; only STORAGE quantizes (f16).
+            let eps_new = (rho_j - nb.psi * beta_j) * eps_prev + nb.psi * pre_n.x1;
+            if (h == 0u) {
+                eps_new0 = eps_new;
+            } else {
+                eps_new1 = eps_new;
+            }
+        } else {
+            // Out of span (the odd-span tail half beyond mend, or a layer
+            // marker hit): the A.2.2 invariant — slots ≥ mend stay 0.0.
+        }
+    }
+    // ONE packed store per lane per step: low half = s0 (even), high = s0+1.
+    EPSAP[b * eps_pairs() + (s0 >> 1u)] =
+        (f16_pack(eps_new0) & 0xFFFFu) | (f16_pack(eps_new1) << 16u);
 }
 
 // --------------------------------------------------- P6: readout eligibilities
@@ -627,7 +835,7 @@ fn update_ibias(@builtin(global_invocation_id) gid: vec3<u32>) {
 // ------------------------------------------------------------ P7: spike traces
 
 /// NEUR.x1 ← alpha(layer membrane) * x1 + z (per hidden layer via gid.z).
-/// Also seeds EPSA's input-block slot 0 (see update_input) so the persistent
+/// Also seeds EPSAP's input-block slot 0 (see update_input) so the persistent
 /// adaptive state starts at 0 exactly once per run_window (reset_state zeroes
 /// it, but frozen windows must not inherit a previous learn window's value).
 @compute @workgroup_size(64)
@@ -646,17 +854,32 @@ fn traces(@builtin(global_invocation_id) gid: vec3<u32>) {
     let neu = NEUR[idx];
     let alpha = LAYPAR[layer].x;
     NEUR[idx] = Neur(neu.v, neu.a, alpha * neu.x1 + neu.z, neu.z, neu.psi, neu.rate, neu.refr, neu.pad);
+    // A.2.2 seed: the word covers synapses 0 and 1 — both inside the Input
+    // block (block 0's packed span [0, layer0·n_in), which starts at 0), so
+    // the whole-word zero is safe. Input-block slots NEVER carry eps_a state
+    // in this engine (update_input has no eps term), so nothing else seeds.
     if (layer == 0u && j == 0u && b == 0u) {
-        EPSA[b * syn_total()] = 0.0;
+        EPSAP[b * eps_pairs()] = 0u;
     }
 }
 
 // ----------------------------------------------------------- P8: reduce/apply
 
-/// Deterministic per-batch reduction (fixed ascending batch order) applied to
-/// the packed weights: W −= clamp(eta * mean_b DELW, ±0.05), |W| clamped to 8
-/// (the mean keeps the effective learning rate independent of --batch; the
-/// window-mean eta is normalized by window length only, per-gpu.rs-params_of).
+/// A.2.1: the batch MEAN of the packed-weight gradient is read from the
+/// SHARED fixed-point accumulator and the slot is reset — "reset by reduce":
+///   sum   = atomicLoad(DELW[g])  — the completed batch SUM (the pass
+///           boundary above guarantees every P5 atomicAdd of THIS step is
+///           visible before this pass begins);
+///   mean  = f32(sum) / (DEW_SCALE · f32(P.batch)) — numerically identical
+///           to the old ascending-b f32 accumulation up to ≤ 1 ulp (2^-24
+///           absolute for |d| ≤ 8; the batch-mean contract test T15 carries
+///           the matching tolerance), and the divide keeps the effective
+///           learning rate independent of --batch (η normalized by window
+///           length only, per gpu.rs params_of);
+///   apply the unchanged clamped update to W, then
+///   atomicStore(DELW[g], 0) — the accumulator is zero for the next step.
+/// Deterministic: per-address single readers on W, the integer load/store is
+/// order-independent, and the command stream is fixed.
 @compute @workgroup_size(64)
 fn reduce_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
     let g = lane0(gid);
@@ -664,13 +887,12 @@ fn reduce_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (g >= syn) {
         return;
     }
-    var sum = 0.0;
-    for (var b = 0u; b < P.batch; b = b + 1u) {
-        sum = sum + DELW[b * syn + g];
-    }
-    sum = sum / f32(P.batch); // mean over batch: keep effective LR independent of --batch
-    let dw = clamp(P.eta * sum, -CLAMP_DW, CLAMP_DW);
+    // The accumulated (already batch-summed) fixed-point total of this step.
+    let sum = atomicLoad(&DELW[g]);
+    let mean = f32(sum) / (DEW_SCALE * f32(P.batch));
+    let dw = clamp(P.eta * mean, -CLAMP_DW, CLAMP_DW);
     W[g] = clamp(W[g] - dw, -CLAMP_W, CLAMP_W);
+    atomicStore(&DELW[g], 0i);
 }
 
 @compute @workgroup_size(64)
