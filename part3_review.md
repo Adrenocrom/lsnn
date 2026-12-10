@@ -184,3 +184,70 @@ Claim "239/239 TWICE": the 238 total matches the repo's own README decomposition
 5. **GPU floating-point contraction / driver determinism.** T31/T34 document and pin the 2-ulp/bit-exact strategy; the actual fma behavior is driver-specific (my run exercised the RTX 5060 Ti Vulkan path only, as did the empirical harness's data file).
 6. **The `/tmp/lsnn_adam_kp_data.txt` artifact.** My tools cannot read `/tmp`; I verified the harness's own `./target/adam_kp_mirrors/data.txt` mirror byte-for-byte instead (same writer, §5/§7 of the harness).
 7. **Empirical convergence claims.** The three-arm result (final acc 1.000 everywhere; first-cross 75/200/75) reproduced exactly as README narrates, on one GPU, one seed, one fixture — the harness itself honestly scopes this as a loose 0.02 plausibility gate, not a general Adam-beats/doesn't-beat-SGD verdict.
+
+---
+
+# FIX WAVE (3.2/3.3) — SUPERVISOR SIGN-OFF (2026-12-10)
+
+Fix wave executed over this report by a delegated fix agent; the supervisor then
+structurally verified every edit (grep at the reported file:line) and ran one
+INDEPENDENT full-suite pass. Suite executed twice by the fix agent (TestTool Rust),
+once independently by the supervisor — **240/240 green in all three runs**: 73 unit
++ 55 cpu_contract + 91 gpu_contract (90 + new T36) + 16 cli_e2e (15 + new
+s_optimizer_help_rows_say_chat) + 3 chat_e2e + 1 adam_kp_e2e + 1 batch_control_e2e +
+3 comment-only tmp targets running 0 tests. No WGSL/kernel-math/counter-order/KP
+mirror/uniform-layout/savefile change; part3_review.md and src/shaders.wgsl untouched
+by the fix wave.
+
+## FINDING STATUS
+
+| finding | status |
+|---|---|
+| M4 guard + T26 pin not extended for the six optimizer buffers | FIXED + PINNED. Guard formula extended in src/gpu.rs:1403-1434 with the always-allocated optimizer constant (exact `window` — in scope at the call site; cap-bound variant probe-verified to give the same breakeven), pre-device property kept, message extended (gpu.rs:1440). Fix agent re-derived the reviewer's numbers independently and they agree: optimizer constant = 675,400,704 B on the T26 fixture; guard(22) = 4,873,899,008 B ≈ 4.54 GiB (> 2^32 — legacy "just-under" batch now breaches); new first-breaching batch **B = 19**, last-legal **B = 18** (reviewer's "≈19" confirmed; breakeven moved 23 → 19/18). T26 (i) extended IN PLACE per T26's own embedded contract ("any new buffer MUST extend the guard formula and this pin"), with the legacy-only closure re-pinned (guard_legacy_only(23)/(22) unchanged) proving the breakeven moved because buffers joined the budget, not because legacy terms changed; breach arm moved 23 → 20 (smallest breaching batch ≤ 32); README guard/breakeven text updated. |
+| m4 "239/239" count claim off by one | RESOLVED (disclosure). Repo-wide grep: no shipped document carried "239" (only this review + a Cargo.lock checksum substring); true pre-fix observable = **238** (README's old decomposition), post-fix = **240** (T36 + s_ pin added, both runs). README/improvements.md honesty notes now record the 239-claim discrepancy verbatim. |
+| m5 gpu_contract.rs rig edited in place, undisclosed | DISCLOSED (cannot be retro-fixed — the remedy demanded was disclosure, which this review itself provided in §(h)/m5 above; the fix wave then followed append-only + full disclosure, touching only the sanctioned T26 (i) region and the n6 message string). |
+| m6 help/USAGE "(train, run)" wrong for chat | FIXED + PINNED. All six optimizer rows in src/main.rs now say "train, run, chat" (house convention per the --steps-per-byte row); NEW cli_e2e test `s_optimizer_help_rows_say_chat` asserts each of the six rows' annotation block contains "train, run, chat" (row-span parse — stricter than a bare contains("chat"), so reversion fails). GENERATE still rejects the plane (no flag-set change; r smoke (i) green). |
+| n4 u32 adam_t theoretical wrap | FIXED with a disclosed two-part change: `counter = counter.saturating_add(1)` (gpu.rs:2644) PLUS an exponent clamp `let e = t.min(i32::MAX as u32) as i32` in `adam_c_pair` (gpu.rs:1915-1917) — the clamp was empirically necessary: the agent's retired probe showed Rust f32 `powi` computes the algebraic reciprocal on negative exponents (0.9^(-1) = 1.1111112), so bare saturation would have plateaued into β^(−1)-scale garbage; at saturation `powi(i32::MAX)` underflows to +0.0 exactly ⇒ c1 = c2 = 1.0 exactly, documented on `adam_c_pair`. Bit-identical for every reachable t below the plateau. |
+| n5 256 B dynamic-offset alignment unasserted | FIXED. Construction-time `debug_assert!` in `Engine::assemble` (gpu.rs:1526-1546) that STEP_STRIDE is a multiple of `min_uniform_buffer_offset_alignment` AND `min_storage_buffer_offset_alignment` (real wgpu 30 limit names); covers LOSS/STEPDATA/ADAMC; debug-only, no release error path. |
+| n6 T30 message typo "--adm" | FIXED (one-string edit, gpu_contract.rs:7710 → "--adam on must move…"). |
+| optional T36 (Frozen-containing adam_t negative arm) | DONE: `t36_frozen_kinded_learn_counts_only_scored_steps` (gpu_contract.rs:8291+, append-only) — kinds [F,S,F,S] ⇒ adam_t == 2 with gap-free ADAMC ordinals 1,2 and all-zero Frozen slots; all-Frozen call moves nothing; second [F,S,F,S] call → t == 4 / ordinals 3,4 (wrong by construction if Frozen counted). Closes review NOT-FULLY-RE-DERIVABLE item 3. |
+
+## VERIFICATION (supervisor, independent)
+
+- Greps confirmed every reported edit at its exact location: guard constant/message
+  (gpu.rs:1396/1440), align debug_assert (1535-1541), saturating_add (2644),
+  powi-exponent clamp (1915), six "train, run, chat)" help rows (main.rs 124-142),
+  `s_optimizer_help_rows_say_chat` (cli_e2e.rs:857), T26 extended literals incl.
+  `guard(22) == 4_873_899_008` (gpu_contract.rs:5128), T30 corrected message (7710),
+  `t36_…` (8291).
+- Independent full-suite run (supervisor, TestTool Rust): **240 passed, 0 failed**
+  across all five binaries + adam_kp/batch harnesses; tmp targets 0 tests; matches
+  the fix agent's two runs exactly (240 × 3).
+- Bit-compat: the fix-wave re-runs double as the regression check — T30–T35,
+  T14/T15/T23–T25, T26 (ii)+(iii), T27–T29 and all legacy pins green with every fix
+  in place. The guard/doc/assert/saturation changes touch no GPU trajectory.
+
+**Verdict: all findings from this review (1 MAJOR, 3 MINOR, 3 NIT) are resolved or
+formally dispositioned, with the demanded pins in place and the suite triple-green
+(240/240 × 3). ACCEPT. Residuals consciously carried, per the review's own scoping:
+bit-identity to the literal pre-3.2 binary remains an argument-from-textual-identity
+plus unchanged legacy pins (item 1), Adam-under-K>1 end-to-end trajectories still have
+no dedicated pin (item 4), Adam's 400-window LOSS-vs-SGD remains worse while accuracy
+saturates (adam_kp_e2e's ≥ −0.02 contract unchanged and green). 3.1 BPE tokenizer
+remains deliberately NOT implemented per owner decision.**
+
+## FINAL STATE OF THE 3.2/3.3 WAVE
+
+- `--adam`: bias-corrected Adam folded into the four P8 reduce kernels, host-computed
+  c1/c2 via the ADAMC per-step slot grid, adam_t counting MaskedLearn+Scored (never
+  Frozen — now directly pinned by T36), warm restart m=v=0/t=0 on load (T35).
+- `--kp`: Kolen–Pollack mirror (same dw + same decay to WOUT and FB), both optimizer
+  paths, one-step LJ staleness documented, --kp-without--adam supported (T34).
+- Both clamps (±0.05 / ±8.0) on both paths; both flags OFF ⇒ legacy expression text
+  and dispatch shapes preserved (T30/T33 + full legacy suite green).
+- Memory: six weights-proportional moment buffers + ADAMC slot grid always allocated,
+  now counted by the pre-device 4 GiB guard (breakeven 23 → 19/18 on the guard
+  fixture) and pinned by the extended T26.
+- Governance: all five flag sets, parse arms, validation, banner, help/USAGE correct
+  incl. chat; generate rejects; pinned by p33_*, r smoke, s_ pin.
+- Suite: 240/240 green twice (fix agent) + once (supervisor).
