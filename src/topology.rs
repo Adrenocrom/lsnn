@@ -19,7 +19,10 @@
 //!                  `Feedback`    rows=hidden[L-1], cols=hidden[L] (src=L, dst=L-1)
 //!        `Recurrent` rows=cols=hidden[L]                                  (src = dst = L)
 //!   3. `ReadoutMain`  rows=readout, cols=hidden[last]      (dst = `EXT_LAYER`)
-//!   4. `ReadoutSkip`  rows=readout, cols=hidden[0]         (dst = `EXT_LAYER`)
+//!
+//! The readout reads ALL hidden layers through the separate dense WOUT
+//! matrix (`out_syn_count`), so the packed block list ends at the single
+//! `ReadoutMain` block.
 //!
 //! Note: BLOCKTBL (`block_table_bytes`) carries *layer indices* plus
 //! `EXT_LAYER` markers (not neuron offsets); P2's gpu.rs resolves a layer to
@@ -64,7 +67,6 @@ pub enum BlockKind {
     FeedForward = 2,
     Feedback = 3,
     ReadoutMain = 4,
-    ReadoutSkip = 5,
 }
 
 impl BlockKind {
@@ -82,7 +84,6 @@ impl BlockKind {
             2 => Some(BlockKind::FeedForward),
             3 => Some(BlockKind::Feedback),
             4 => Some(BlockKind::ReadoutMain),
-            5 => Some(BlockKind::ReadoutSkip),
             _ => None,
         }
     }
@@ -96,7 +97,6 @@ impl fmt::Display for BlockKind {
             BlockKind::FeedForward => "feedforward",
             BlockKind::Feedback => "feedback",
             BlockKind::ReadoutMain => "readout-main",
-            BlockKind::ReadoutSkip => "readout-skip",
         })
     }
 }
@@ -183,7 +183,7 @@ fn build_blocks(input: u32, readout: u32, hidden: &[u32]) -> Result<Vec<Block>, 
     if n == 0 {
         return Err("build_blocks: no hidden layers".to_string());
     }
-    let mut blocks: Vec<Block> = Vec::with_capacity(3 * n + 1);
+    let mut blocks: Vec<Block> = Vec::with_capacity(3 * n);
     let mut off: u64 = 0;
     let mut push = |kind: BlockKind,
                     src_layer: u32,
@@ -227,13 +227,6 @@ fn build_blocks(input: u32, readout: u32, hidden: &[u32]) -> Result<Vec<Block>, 
         EXT_LAYER,
         readout as u64,
         hidden[n - 1] as u64,
-    )?;
-    push(
-        BlockKind::ReadoutSkip,
-        0,
-        EXT_LAYER,
-        readout as u64,
-        hidden[0] as u64,
     )?;
     Ok(blocks)
 }
@@ -367,7 +360,7 @@ impl Topology {
     }
 
     /// Structural validation: field sanity, derived-offset consistency, block
-    /// arity (exactly one input/readout-main/readout-skip, one recurrent per
+    /// arity (exactly one input/readout-main block, one recurrent per
     /// layer, one feedforward + one feedback per adjacent pair) and bit-exact
     /// match against the canonical packed layout (order, shapes, w_off).
     pub fn validate(&self) -> Result<(), String> {
@@ -445,7 +438,7 @@ impl Topology {
             }
             noff += self.hidden[i] as u64;
         }
-        let mut counts = [0u32; 6];
+        let mut counts = [0u32; 5];
         for b in &self.blocks {
             counts[b.kind.as_u32() as usize] += 1;
         }
@@ -454,9 +447,6 @@ impl Topology {
         }
         if counts[BlockKind::ReadoutMain.as_u32() as usize] != 1 {
             return Err("validate: exactly one readout-main block required".to_string());
-        }
-        if counts[BlockKind::ReadoutSkip.as_u32() as usize] != 1 {
-            return Err("validate: exactly one readout-skip block required".to_string());
         }
         if counts[BlockKind::Recurrent.as_u32() as usize] as usize != self.hidden.len() {
             return Err("validate: one recurrent block per hidden layer required".to_string());
@@ -566,7 +556,7 @@ impl Topology {
     }
 
     /// Humanized one-liner, contains the layer sizes, e.g.
-    /// `lsnn topology: in 256 → 1024 ⟷ 2048 → out 256 (synapses 10.5M, blocks 7)`.
+    /// `lsnn topology: in 256 → 1024 ⟷ 2048 → out 256 (synapses 10.2M, blocks 6)`.
     pub fn summary_line(&self) -> String {
         let sizes: Vec<String> = self.hidden.iter().map(|s| s.to_string()).collect();
         format!(
@@ -599,18 +589,18 @@ mod tests {
     fn block_math_two_layers() {
         let t = Topology::from_hidden(&[1024, 2048], NeuronParams::default()).unwrap();
         let kinds: Vec<u32> = t.blocks.iter().map(|b| b.kind.as_u32()).collect();
-        assert_eq!(kinds, vec![0, 1, 2, 3, 1, 4, 5]);
+        assert_eq!(kinds, vec![0, 1, 2, 3, 1, 4]);
         let syn: Vec<u64> = t.blocks.iter().map(|b| b.synapses()).collect();
         assert_eq!(
             syn,
-            vec![262_144, 1_048_576, 2_097_152, 2_097_152, 4_194_304, 524_288, 262_144]
+            vec![262_144, 1_048_576, 2_097_152, 2_097_152, 4_194_304, 524_288]
         );
         let offs: Vec<u32> = t.blocks.iter().map(|b| b.w_off).collect();
         assert_eq!(
             offs,
-            vec![0, 262_144, 1_310_720, 3_407_872, 5_505_024, 9_699_328, 10_223_616]
+            vec![0, 262_144, 1_310_720, 3_407_872, 5_505_024, 9_699_328]
         );
-        assert_eq!(t.synapse_count(), 10_485_760);
+        assert_eq!(t.synapse_count(), 10_223_616);
         assert_eq!(t.hidden_total(), 3072);
         assert_eq!(t.out_syn_count(), 256 * 3072);
         assert_eq!(t.hidden_offsets(), vec![0, 1024]);
@@ -622,27 +612,26 @@ mod tests {
         assert_eq!((b[2].src_layer, b[2].dst_layer), (0, 1)); // FF
         assert_eq!((b[3].src_layer, b[3].dst_layer), (1, 0)); // FB
         assert_eq!((b[4].src_layer, b[4].dst_layer), (1, 1)); // Rec of layer 1
-        assert_eq!(b[5].dst_layer, EXT_LAYER);
-        assert_eq!(b[6].dst_layer, EXT_LAYER);
+        assert_eq!(b[5].dst_layer, EXT_LAYER); // ReadoutMain (the last block)
         assert_eq!(t.validate(), Ok(()));
     }
 
     #[test]
-    fn three_layer_asymmetric_ten_blocks() {
+    fn three_layer_asymmetric_nine_blocks() {
         let t = Topology::from_hidden(&[512, 2048, 768], NeuronParams::default()).unwrap();
-        assert_eq!(t.blocks.len(), 10);
+        assert_eq!(t.blocks.len(), 9);
         assert_eq!(t.validate(), Ok(()));
-        assert_eq!(t.synapse_count(), 10_747_904);
+        assert_eq!(t.synapse_count(), 10_616_832);
         assert_eq!(t.out_syn_count(), 851_968);
         // v2: FB is [readout × hidden_total] (was square hidden_total² in v1)
         assert_eq!(t.fb_shape(), (256, 3328));
         let kinds: Vec<u32> = t.blocks.iter().map(|b| b.kind.as_u32()).collect();
         // canonical order: Input, per layer (Recurrent; FF+FB before layer L>0
         // appear first) ... i.e. Input, Rec(L0), FF(L0→L1), FB(L1→L0), Rec(L1),
-        // FF(L1→L2), FB(L2→L1), Rec(L2), ReadMain, ReadSkip
-        assert_eq!(kinds, vec![0, 1, 2, 3, 1, 2, 3, 1, 4, 5]);
+        // FF(L1→L2), FB(L2→L1), Rec(L2), ReadMain
+        assert_eq!(kinds, vec![0, 1, 2, 3, 1, 2, 3, 1, 4]);
         // pair wiring for (1,2): canonical order is Input, Rec0, FF(0→1),
-        // FB(1→0), Rec1, FF(1→2), FB(2→1), Rec2, ReadMain, ReadSkip
+        // FB(1→0), Rec1, FF(1→2), FB(2→1), Rec2, ReadMain
         assert_eq!((t.blocks[5].src_layer, t.blocks[5].dst_layer), (1, 2));
         assert_eq!((t.blocks[6].src_layer, t.blocks[6].dst_layer), (2, 1));
         assert_eq!(t.blocks[4].kind, BlockKind::Recurrent);
@@ -710,7 +699,6 @@ mod tests {
         assert_eq!(&bt[16..24], &[2, 0, 1, 1024, 2048, 1_310_720, 0, 0]);
         assert_eq!(&bt[24..32], &[3, 1, 0, 2048, 1024, 3_407_872, 0, 0]);
         assert_eq!(&bt[40..48], &[4, 1, EXT_LAYER, 2048, 256, 9_699_328, 0, 0]);
-        assert_eq!(&bt[48..56], &[5, 0, EXT_LAYER, 1024, 256, 10_223_616, 0, 0]);
     }
 
     #[test]
@@ -719,11 +707,11 @@ mod tests {
         let s = t.summary_line();
         assert!(s.contains("lsnn topology:"), "{s}");
         assert!(s.contains("256") && s.contains("1024") && s.contains("2048"), "{s}");
-        assert!(s.contains("10.5M") && s.contains("blocks 7"), "{s}");
+        assert!(s.contains("10.2M") && s.contains("blocks 6"), "{s}");
         let small = Topology::from_hidden(&[4, 4], NeuronParams::default()).unwrap();
-        // input 1024 + 4 blocks of 16 + 2×1024 readout = 3136
-        assert_eq!(small.synapse_count(), 3136);
-        assert!(small.summary_line().contains("synapses 3.1K"), "{}", small.summary_line());
+        // input 1024 + 4 blocks of 16 + single readout block 1024 = 2112
+        assert_eq!(small.synapse_count(), 2112);
+        assert!(small.summary_line().contains("synapses 2.1K"), "{}", small.summary_line());
     }
 
     #[test]
@@ -755,13 +743,13 @@ mod tests {
 
     #[test]
     fn block_kind_encoding_roundtrip() {
-        for v in 0u32..6 {
+        for v in 0u32..5 {
             let k = BlockKind::try_from_u32(v).unwrap();
             assert_eq!(k.as_u32(), v);
         }
-        assert!(BlockKind::try_from_u32(6).is_none());
-        let names = ["input", "recurrent", "feedforward", "feedback", "readout-main", "readout-skip"];
-        for (v, name) in (0u32..6).zip(names) {
+        assert!(BlockKind::try_from_u32(5).is_none());
+        let names = ["input", "recurrent", "feedforward", "feedback", "readout-main"];
+        for (v, name) in (0u32..5).zip(names) {
             assert_eq!(BlockKind::try_from_u32(v).unwrap().to_string(), name);
         }
     }

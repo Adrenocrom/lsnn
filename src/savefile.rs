@@ -5,7 +5,11 @@
 //! version-3 files load with the hidden bias at zeros (see section 8 below);
 //! version-1 files are rejected: their section 3 was a square hidden_total²
 //! feedback matrix, which the engine cannot consume, and their header
-//! lacked the now-required `topology.r_target` key):
+//! lacked the now-required `topology.r_target` key. NOTE (skip-block
+//! removal): v4 files written before the readout-skip removal carry a
+//! header block whose kind no longer parses — they are rejected at header
+//! parse (retrain or regenerate); the VERSION stays 4 because the section
+//! layout is unchanged):
 //! ```text
 //! MAGIC "LSNNMODL" (8 bytes)
 //! u32le VERSION (=4)
@@ -71,7 +75,9 @@ pub const MAGIC: &[u8; 8] = b"LSNNMODL";
 /// `hbias` with zeros (the pre-B3 identity). v2 files (parameters only, no
 /// state) still LOAD — they simply carry no state, so a v2 reload stays a
 /// cold boot. v1 files are REJECTED (square feedback matrix + no
-/// `r_target` key).
+/// `r_target` key). v4 files written before the readout-skip removal are
+/// REJECTED too (their header lists a block kind that no longer parses;
+/// no version bump — the section layout is unchanged).
 pub const VERSION: u32 = 4;
 /// Oldest file version this loader still accepts (v2 = parameters only).
 pub const MIN_VERSION: u32 = 2;
@@ -263,7 +269,7 @@ impl StateBlob {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Model {
     pub topology: Topology,
-    /// Packed weights, block order (all blocks incl. readout blocks).
+    /// Packed weights, block order (all blocks incl. the readout-main block).
     pub weights: Vec<f32>,
     /// Dense readout weights `[k out][j presyn]` over all hidden neurons.
     pub wout: Vec<f32>,
@@ -1044,7 +1050,15 @@ fn kind_from_name(s: &str) -> Result<BlockKind, String> {
         "feedforward" => Ok(BlockKind::FeedForward),
         "feedback" => Ok(BlockKind::Feedback),
         "readout-main" => Ok(BlockKind::ReadoutMain),
-        "readout-skip" => Ok(BlockKind::ReadoutSkip),
+        // The ReadoutSkip block was removed from the engine; models written
+        // before the removal still carry that block kind, which no longer
+        // parses — refuse them with a targeted message (the savefile
+        // load-rejection test exercises exactly this arm).
+        "readout-skip" => Err(format!(
+            "topology.blocks: kind 'readout-skip' was removed (models written \
+             before the skip-block removal are unsupported); retrain or \
+             regenerate the model to write version {VERSION}"
+        )),
         other => Err(format!("topology.blocks: unknown kind '{other}'")),
     }
 }
@@ -1921,7 +1935,7 @@ mod tests {
         assert_bits_eq(&model.fb, &back.fb);
         assert_eq!(model.meta, back.meta);
         let s = back.summary_line();
-        assert!(s.contains("steps 17") && s.contains("10.7M"), "{s}");
+        assert!(s.contains("steps 17") && s.contains("10.6M"), "{s}");
         std::fs::remove_file(&path).unwrap();
     }
 
@@ -2114,6 +2128,51 @@ mod tests {
         assert!(
             !model.fb.is_empty(),
             "sanity: v2 model has fb rows (unused here)"
+        );
+    }
+
+    #[test]
+    fn load_rejects_legacy_readout_skip_files() {
+        // Hand-build a legacy-v4 file (pre-skip-removal shape): a fully
+        // valid v4 header whose last block entry carries kind
+        // "readout-skip" — exactly what a pre-removal writer produced. The
+        // loader must refuse it with the targeted removal message (no
+        // migration; no version bump, the section layout is unchanged).
+        let topo = small_topo();
+        let model = Model::new_random(topo, 3, Meta::default());
+        let src = tmp_path("v4skip-src");
+        model.save(&src).unwrap();
+        let bytes = std::fs::read(&src).unwrap();
+        std::fs::remove_file(&src).unwrap();
+        let json_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let mut header = String::from_utf8(bytes[16..16 + json_len].to_vec())
+            .expect("v4 header JSON is valid UTF-8");
+        assert_eq!(
+            header.matches("\"readout-main\"").count(),
+            1,
+            "fixture premise: the kind token readout-main appears exactly once"
+        );
+        assert!(
+            !header.contains("readout-skip"),
+            "fixture premise: current writers emit no readout-skip kind"
+        );
+        header = header.replace("\"readout-main\"", "\"readout-skip\"");
+        let mut buf = Vec::new();
+        buf.extend_from_slice(MAGIC);
+        buf.extend_from_slice(&VERSION.to_le_bytes());
+        buf.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        buf.extend_from_slice(header.as_bytes());
+        let p = tmp_path("v4skip");
+        std::fs::write(&p, &buf).unwrap();
+        let r = Model::load(&p);
+        let _ = std::fs::remove_file(&p);
+        let msg = r.err().expect("legacy readout-skip file must be rejected");
+        assert!(msg.contains("readout-skip"), "{msg}");
+        assert!(msg.contains("was removed"), "{msg}");
+        assert!(msg.contains("retrain or regenerate"), "{msg}");
+        assert!(
+            !model.weights.is_empty(),
+            "sanity: the fixture model has packed weights (unused here)"
         );
     }
 

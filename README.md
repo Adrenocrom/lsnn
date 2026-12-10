@@ -134,10 +134,11 @@ Mechanism:
 
 - `--hidden`: byte-level topology, 256 in → H1 ⟷ H2 ⟷ … → 256 out with
   `dt = 1 ms` fixed. Every hidden layer is recurrent, adjacent layers get
-  feedforward + learnable-feedback blocks, the readout sees the last layer
-  plus an H1 skip; layer sizes may be asymmetric (dispatch always covers the
-  largest layer). Over-cap layers are reported with their exact sizes before
-  the "at least 2 layers" check.
+  feedforward + learnable-feedback blocks, and the readout is the dense
+  `Wout[k][j]` over ALL hidden neurons (the packed blocks end with a single
+  readout block over the last layer); layer sizes may be asymmetric
+  (dispatch always covers the largest layer). Over-cap layers are reported
+  with their exact sizes before the "at least 2 layers" check.
 - `--batch`: B independent byte streams share one weight set. The per-stream
   eligibility buffers cost EPSA ≈ 2 B/synapse (f16 pairs) per stream; the
   DELW gradient accumulator is SHARED across all streams at 4 B/synapse
@@ -525,9 +526,10 @@ header length, then the header JSON — topology (`input/hidden[]/readout`,
 `lambda_reg`, `batch`, `window`, `created`) and, when the model carries a
 state, an optional `state` object (`batch`, `cursor`, `corpus_len`) —
 followed by sections, each `[u32 id][u32 count][…]`: `0` = packed weights in
-canonical block order (input, per-layer recurrent/FF/FB, readout main +
-skip), `1` = dense readout `Wout[k][j]` over all hidden neurons, `2` =
-readout bias, `3` = the fixed random feedback matrix, row-major `[k][j]`
+canonical block order (input, per-layer recurrent/FF/FB, a single readout
+main block over the last hidden layer), `1` = dense readout `Wout[k][j]`
+over all hidden neurons, `2` = readout bias, `3` = the fixed random
+feedback matrix, row-major `[k][j]`
 with **`[readout][hidden_total]`** shape (v2; version 1 stored it square in
 the hidden neurons and files of that old format are rejected — retrain or
 regenerate the model), and the optional state sections `4` = `NEUR` (as
@@ -541,6 +543,10 @@ the state sections in id order) and a v4 file without it is rejected as
 corruption; version-3 files (which legitimately lack it) load with the
 hidden bias filled at **zeros** (the pre-B3 identity), and a section id 8
 inside a version < 4 file is rejected the same way v2 rejects ids 4..7.
+Files written **before** the readout-skip block removal (still listing a
+`readout-skip` block in the header) are rejected at header parse with a
+retrain-or-regenerate message — no migration, and no version bump: the
+section layout is unchanged.
 
 Strict loader (schema, counts, duplicates, trailing bytes, non-finite
 floats incl. section 8); models load onto ANY matching engine. Byte-level

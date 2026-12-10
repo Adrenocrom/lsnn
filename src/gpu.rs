@@ -1589,7 +1589,8 @@ impl Engine {
         let ht = topo.hidden_total();
         let syn_all = topo.synapse_count() as u32;
         // update_eprop covers the contiguous kinds-1..3 W span (block 1 w_off
-        // .. ReadoutMain w_off), PAIR-VECTORIZED since A.2.2: one lane owns
+        // .. ReadoutMain w_off — ReadoutMain is the LAST packed block, so
+        // mend == syn_total), PAIR-VECTORIZED since A.2.2: one lane owns
         // one EPSAP word (two synapses), so the dispatch is
         // ceil(span / 2) × batch lanes — the lane's even/odd halves split
         // the span exactly; an odd span's trailing synapse is the lane's
@@ -1598,7 +1599,7 @@ impl Engine {
         // [0, layer0*input) (see shaders.wgsl docs — slot-0 eligibilities
         // live outside the e-prop span).
         let eprop_span =
-            topo.blocks[topo.blocks.len() - 2].w_off - topo.blocks[1].w_off;
+            topo.blocks[topo.blocks.len() - 1].w_off - topo.blocks[1].w_off;
         let eprop_lanes = eprop_span.div_ceil(2);
         let in_syn = layer0 * topo.input;
 

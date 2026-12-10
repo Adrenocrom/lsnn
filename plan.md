@@ -33,7 +33,8 @@ corpus training. `run` mode trains while running with batch size 1.
   same three-factor rule (η_out) with per-syn eligibility = presyn trace (linear ⇒ ψ=1).
 - **Topology**: input(256) → H1(n1, recurrent) → H2(n2, recurrent) → … → readout(256).
   Blocks: input→H1; each Hi→Hi recurrent; adjacent Hi→Hi+1 (FF); adjacent Hi+1→Hi (feedback,
-  learnable back-projection); H_last→readout + H1→readout skip. All dense f32.
+  learnable back-projection); H_last→readout (single readout block; the former H1→readout skip
+  was removed). All dense f32.
 - **Batching**: (a) *temporal*: one command encoder per window of T=32 steps containing all
   dispatches; readback staged once per window (MAP_READ staging sized once; MAP_READ may not be
   COPY_SRC — wgpu 30 rule). (b) *stream batch* B (--batch, default 1): independent streams share
@@ -57,7 +58,7 @@ corpus training. `run` mode trains while running with batch size 1.
 - `src/topology.rs`:
   - `NeuronParams { tau_m_ms, tau_a_ms, beta, gamma_pd, alif_fraction, refrac_steps, r_target,
     lambda_reg, fb_scale }` + `Default` (paper values; defaults above).
-  - `BlockKind { Input=0, Recurrent=1, FeedForward=2, Feedback=3, ReadoutMain=4, ReadoutSkip=5 }`
+  - `BlockKind { Input=0, Recurrent=1, FeedForward=2, Feedback=3, ReadoutMain=4 }`
   - `Topology { input: u32(256), readout: u32(256), hidden: Vec<u32>, blocks: Vec<Block>, neuron:
     NeuronParams, dt_ms: f32 }`, `Block { kind, src_layer, dst_layer, rows, cols, w_off }`.
   - `Topology::from_hidden(&[usize], &NeuronParams) -> Result<Topology>` (≥2 hidden layers,
@@ -568,7 +569,7 @@ FB gauss(0,1)*fb_scale. Init on host, uploaded once.
   reserved WGSL word; never ran before P2). gpu.rs `SHADER_CHUNK`/dispatch math unchanged.
 - P2 deviation (WGSL): `syn_total()` indexes BLOCKTBL by SLOT (`BLOCKTBL[2*(n_blocks-1)]`,
   `BLOCKTBL[last+1]`) — the original read `BLOCKTBL[last*2]` as a vec4u slot, i.e. block 0's first
-  vec4. Verified on [48,32]: syn_total = 39264 (= ReadoutSkip.w_off + 256·48).
+  vec4. Verified on [48,32]: syn_total = 26880 (= ReadoutMain.w_off + 256·32).
 - P2 deviation (WGSL): `integrate` clamps the tent pseudo-derivative at 1.0
   (`psi = gamma/v_th * max(0.0, 1.0 − |V0−A|/v_th)`, tent zero-region at |V0−A| ≥ v_th); snapshot
   invariant is psi ∈ [0, 0.3+1e-6] or == 0. `loss_delta` treats targets ≥ n_out (NO_TARGET =

@@ -167,12 +167,11 @@ pub struct TrainCfg {
 ///
 /// * `w` — the PACKED block-order weight buffer exactly as `read_model`
 ///   returns it: blocks in canonical order (Input, Recurrent, FF, FB,
-///   ReadoutMain, ReadoutSkip). All of it is compared (the readout blocks'
-///   entries receive no DELW writes during learning, so they sit at init —
+///   ReadoutMain). All of it is compared (the readout block's entries
+///   receive no DELW writes during learning, so they sit at init —
 ///   a property of the current engine, not of this struct; see the
 ///   update_input/update_eprop kind gates 0..3 in the WGSL).
-/// * `wout` — the dense readout weights (ReadoutMain + ReadoutSkip
-///   columns jointly).
+/// * `wout` — the dense readout weights (dense over all hidden neurons).
 /// * `bias` — the readout bias (readout entries; starts at all zeros).
 /// * `hbias` — the P7 B3 learnable hidden bias (hidden_total entries;
 ///   starts at all zeros for fresh/legacy models).

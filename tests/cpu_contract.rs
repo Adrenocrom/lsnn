@@ -34,16 +34,13 @@ fn roundtrip_across_different_topology_and_markers() {
     assert_eq!(topo.validate(), Ok(()));
 
     // BLOCKTBL external marker spec: len = 8 * n_blocks; Input block has
-    // src_layer = EXT_LAYER; both readout blocks have dst_layer = EXT_LAYER.
+    // src_layer = EXT_LAYER; the readout block has dst_layer = EXT_LAYER.
     let bt = topo.block_table_bytes();
     assert_eq!(bt.len(), 8 * topo.blocks.len());
     assert_eq!(&bt[0..8], &[BlockKind::Input.as_u32(), EXT_LAYER, 0, 256, 307, 0, 0, 0]);
-    let main_idx = topo.blocks.len() - 2;
-    let skip_idx = topo.blocks.len() - 1;
-    assert_eq!(topo.blocks[main_idx].kind, BlockKind::ReadoutMain);
-    assert_eq!(topo.blocks[skip_idx].kind, BlockKind::ReadoutSkip);
-    assert_eq!(bt[main_idx * 8 + 2], EXT_LAYER);
-    assert_eq!(bt[skip_idx * 8 + 2], EXT_LAYER);
+    let readout_idx = topo.blocks.len() - 1;
+    assert_eq!(topo.blocks[readout_idx].kind, BlockKind::ReadoutMain);
+    assert_eq!(bt[readout_idx * 8 + 2], EXT_LAYER);
 
     // Save/load roundtrip on this topology (different shapes than the unit
     // tests use: [307, 512] vs [1024,2048] / [512,2048,768]).

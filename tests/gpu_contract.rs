@@ -116,6 +116,10 @@ const CT_DEW_SCALE: &str = "const DEW_SCALE: f32 = 8388608.0;";
 const CT_SKIP_GUARD: &str = "if (zc != 0.0)";
 const CT_Z_BINARY: &str = "let zf = select(0.0, 1.0, z);";
 const CT_EPROP_STORE: &str = "EPSAP[b * eps_pairs() + (s0 >> 1u)] =";
+// The e-prop span's mend proxy: the packed block list ends at the single
+// ReadoutMain block, so update_eprop's end offset is the LAST block's
+// w_off (len-1, not the pre-removal len-2).
+const CT_EPROP_MEND: &str = "BLOCKTBL[(P.n_blocks - 1u) * 2u + 1u].y";
 const CT_DENSE_REF: &str = "fn deliver_dense(";
 const CT_DENSE_REF_OUT: &str = "fn readout_dense(";
 
@@ -299,6 +303,26 @@ fn shader_source_drift_guard() {
     assert!(
         SHADER_SRC_CT.contains(CT_EPROP_STORE),
         "the A.2.2 packed EPSAP store expression drifted"
+    );
+    // The e-prop span's mend proxy reads the LAST packed block (the single
+    // ReadoutMain) — the pre-removal len-2 index must never come back.
+    {
+        let eprop_start = SHADER_SRC_CT
+            .find("fn update_eprop(")
+            .expect("update_eprop presence checked via the kernel count pin below");
+        assert!(
+            SHADER_SRC_CT.matches(CT_EPROP_MEND).count() == 1
+                && SHADER_SRC_CT[eprop_start..].contains(CT_EPROP_MEND),
+            "update_eprop's mend proxy drifted (exactly one occurrence, inside \
+             update_eprop, of BLOCKTBL[(P.n_blocks - 1u) * 2u + 1u].y — the \
+             packed block list ends at the single ReadoutMain block)"
+        );
+    }
+    assert!(
+        !SHADER_SRC_CT.contains("n_blocks - 2u"),
+        "the pre-removal len-2 mend proxy (`n_blocks - 2u`) reappeared in \
+         shaders.wgsl — the packed block list ends at ReadoutMain, so the \
+         proxy must use n_blocks - 1u"
     );
     // The TEST-ONLY dense references exist (§B.5).
     assert!(
@@ -933,7 +957,7 @@ fn t14_zero_outputs(rig: &T14Rig, syn: usize, osyn: usize, n_out: usize, batch: 
 fn t14_reduce_kernels_batch_mean_on_gpu() {
     let _g = gpu_lock("t14");
     let topo = topo(); // [48, 32] — tiny but exactly gpu.rs's buffer shapes
-    let syn = topo.synapse_count() as usize; // 39264
+    let syn = topo.synapse_count() as usize; // 26880 (input 12288 + 4 hidden blocks + readout 8192)
     let osyn = topo.out_syn_count() as usize; // 256 * 80
     let n_out = topo.readout as usize; // 256
     let rig_or_skip = |batch: u32| -> Option<T14Rig> {
@@ -2848,7 +2872,7 @@ fn t19_learnable_hidden_bias() {
 // minimal [3,6] mirror rig:
 //
 //   t22_epsa16_pair_boundaries — A.2.2 packed-f16-pair EPSA storage end to
-//   end on the small [3,6] topology (7 blocks; the 3×3 ODD-span Recurrent of
+//   end on the small [3,6] topology (6 blocks; the 3×3 ODD-span Recurrent of
 //   layer 1 is the LAST e-prop block, so span parity = 9 + 18 + 18 + 36 = 81
 //   is ODD and the trailing pair word's HIGH half is the odd-span tail):
 //     (i)   one learn window on B=2 run twice from identical seeds ⇒
@@ -2880,10 +2904,11 @@ fn t22_epsa16_pair_boundaries() {
     let topo = Topology::from_hidden(&[3, 6], NeuronParams::default()).unwrap();
     let syn = topo.synapse_count() as usize;
     // The span of update_eprop: [BLOCKTBL[3].y, ReadoutMain.w_off) — the
-    // [3,6] layout has 7 blocks and the trailing 3×3 Recurrent of layer 1
-    // makes the span ODD for this topology (asserted, so the test exercises
-    // the trailing half-word path).
-    let mend = topo.blocks[topo.blocks.len() - 2].w_off as usize;
+    // [3,6] layout has 6 blocks (ReadoutMain is the LAST one) and the
+    // trailing 3×3 Recurrent of layer 1 makes the span ODD for this
+    // topology (asserted, so the test exercises the trailing half-word
+    // path).
+    let mend = topo.blocks[topo.blocks.len() - 1].w_off as usize;
     let mstart = topo.blocks[1].w_off as usize;
     let span = mend - mstart;
     assert_eq!(span % 2, 1, "fixture premise: an ODD e-prop span (3×3 rec)");
@@ -4863,14 +4888,14 @@ fn t24_spike_skip_engine_regression() {
 #[test]
 fn t26_memory_guard_and_lane_contract_pins() {
     // ---- (i) the 4 GiB guard: fires BEFORE GpuCtx::new (CPU-only) --------
-    //     Fixture: hidden [2048 × 7] ⇒ syn = 81_264_640 (input 524,288 · 2
-    //     [ReadoutSkip + ReadoutMain] + 7·2048² recurrences + 6·2048² FF +
+    //     Fixture: hidden [2048 × 7] ⇒ syn = 80_740_352 (input 524,288 +
+    //     ReadoutMain 524,288 + 7·2048² recurrences + 6·2048² FF +
     //     6·2048² FB), osyn = 2·256·14_336 = 3_670_016:
-    //       DELW = syn·4 = 325_058_560 B; per-stream term =
-    //         ceil(syn/2)·4 + osyn·4 = 162_529_280 + 14_680_064 = 177_209_344 B;
-    //       guard(b) = 325_058_560 + b·177_209_344:
-    //         b = 23 ⇒ 4_400_873_472 B > 2^32 (breach),
-    //         b = 22 ⇒ 4_223_664_128 B ≤ 2^32 (just under) — a two-sided
+    //       DELW = syn·4 = 322_961_408 B; per-stream term =
+    //         ceil(syn/2)·4 + osyn·4 = 161_480_704 + 14_680_064 = 176_160_768 B;
+    //       guard(b) = 322_961_408 + b·176_160_768:
+    //         b = 23 ⇒ 4_374_659_072 B > 2^32 (breach),
+    //         b = 22 ⇒ 4_198_498_304 B ≤ 2^32 (just under) — a two-sided
     //         honest breakeven fixture.
     let topo = Topology::from_hidden_unchecked(
         &[2048, 2048, 2048, 2048, 2048, 2048, 2048],
@@ -4878,7 +4903,7 @@ fn t26_memory_guard_and_lane_contract_pins() {
     )
     .unwrap_or_else(|e| panic!("T26 fixture topology: {e}"));
     let syn = topo.synapse_count();
-    assert_eq!(syn, 81_264_640u64, "T26 (i): fixture syn count drifted");
+    assert_eq!(syn, 80_740_352u64, "T26 (i): fixture syn count drifted");
     assert_eq!(
         topo.out_syn_count(),
         3_670_016u64,
@@ -4889,8 +4914,8 @@ fn t26_memory_guard_and_lane_contract_pins() {
     // against the hand-derived breakeven before the engine call.
     let osyn = topo.out_syn_count();
     let guard = |b: u64| -> u64 { syn * 4 + b * syn.div_ceil(2) * 4 + b * osyn * 4 };
-    assert_eq!(guard(23), 4_400_873_472u64, "T26 (i): b=23 side drifted");
-    assert_eq!(guard(22), 4_223_664_128u64, "T26 (i): b=22 side drifted");
+    assert_eq!(guard(23), 4_374_659_072u64, "T26 (i): b=23 side drifted");
+    assert_eq!(guard(22), 4_198_498_304u64, "T26 (i): b=22 side drifted");
     assert!(
         guard(23) > 4 * 1024 * 1024 * 1024,
         "T26 (i): b=23 must breach"
@@ -4930,9 +4955,9 @@ fn t26_memory_guard_and_lane_contract_pins() {
         ),
     }
     // The just-under case: a sub-guard batch must NOT raise the guard
-    // error. Fixture choice B = 13 (guard(13) = 2_628_780_032 B < 2^32) is
+    // error. Fixture choice B = 13 (guard(13) = 2_613_051_392 B < 2^32) is
     // ALSO small enough to pass wgpu's per-buffer binding limits (EPSA
-    // binding = 13·40_632_320·4 = 2_112_880_640 B < 2^31 − 4), so the arm
+    // binding = 13·161_480_704 = 2_099_249_152 B < 2^31 − 4), so the arm
     // constructs (Ok) on a real GPU machine and fails with NoAdapter only
     // on a GPU-less one — both acceptable per the design; neither must be
     // the guard error. (The pure-arithmetic breakeven proof — 23 breaches /

@@ -540,8 +540,9 @@ fn integrate(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // -------------------------------------------------------------- P2: readout
 
-/// Leaky readout integrator over ALL hidden presyn (the dense WOUT matrix
-/// covers ReadoutMain + ReadoutSkip columns jointly).
+/// Leaky readout integrator over ALL hidden presyn (dense WOUT over the
+/// whole hidden state — the packed blocks end at the single ReadoutMain
+/// block, so nothing beyond hidden[last] is packed).
 @compute @workgroup_size(64)
 fn readout(@builtin(global_invocation_id) gid: vec3<u32>) {
     let g = lane0(gid);
@@ -750,7 +751,7 @@ fn decode_block(s: u32) -> BlockSel {
 fn update_eprop(@builtin(global_invocation_id) gid: vec3<u32>) {
     let g = lane0(gid);
     let mstart = BLOCKTBL[3].y;
-    let mend = BLOCKTBL[(P.n_blocks - 2u) * 2u + 1u].y;
+    let mend = BLOCKTBL[(P.n_blocks - 1u) * 2u + 1u].y;
     let n = ((mend - mstart + 1u) / 2u) * P.batch;
     if (g >= n) {
         return;
