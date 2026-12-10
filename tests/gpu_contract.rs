@@ -5054,10 +5054,30 @@ fn t26_memory_guard_and_lane_contract_pins() {
     //     6·2048² FB), osyn = 2·256·14_336 = 3_670_016:
     //       DELW = syn·4 = 322_961_408 B; per-stream term =
     //         ceil(syn/2)·4 + osyn·4 = 161_480_704 + 14_680_064 = 176_160_768 B;
-    //       guard(b) = 322_961_408 + b·176_160_768:
-    //         b = 23 ⇒ 4_374_659_072 B > 2^32 (breach),
-    //         b = 22 ⇒ 4_198_498_304 B ≤ 2^32 (just under) — a two-sided
-    //         honest breakeven fixture.
+    //       legacy(b) = 322_961_408 + b·176_160_768 (the pre-3.2 formula):
+    //         b = 23 ⇒ 4_374_659_072 B, b = 22 ⇒ 4_198_498_304 B.
+    //     FIX wave 3.2/3.3 — extended per THIS test's own pinned contract
+    //     (the (ii) block below: "any new buffer MUST (a) extend the 4 GiB
+    //     guard formula above, and (b) extend THIS test with a pin"): the
+    //     six ALWAYS-allocated optimizer buffers join the formula, so the
+    //     guard is honest even with --adam/--kp OFF (Buffers::new allocates
+    //     them unconditionally):
+    //       Adam m/v hidden planes  2·syn·4            = 645_922_816 B
+    //       Adam m/v readout planes 2·osyn·4           =  29_360_128 B
+    //       packed bias moments (2·n_out + 2·ht)·4     =     116_736 B
+    //         (n_out = 256 fixed readout, ht = 14_336 = 7·2048)
+    //       ADAMC window·256                           =       1_024 B
+    //         (this arm's engine call constructs with window = 4; `window`
+    //         is in scope at the guard site and is the EXACT CLI/engine T,
+    //         so no conservative window-cap bound is needed)
+    //       optimizer constant                         = 675_400_704 B ≈
+    //         0.63 GiB on EVERY engine (flags on or off).
+    //       guard(b) = legacy(b) + 675_400_704:
+    //         b = 22 ⇒ 4_873_899_008 B ≈ 4.54 GiB > 2^32 (the legacy
+    //         "just under" batch now breaches — the M4 finding, in numbers),
+    //         b = 19 ⇒ 4_345_416_704 B > 2^32 (breach),
+    //         b = 18 ⇒ 4_169_255_936 B ≤ 2^32 ⇒ TRUE breakeven B_max = 18
+    //         (B = 19 breaches), down from the legacy B = 23.
     let topo = Topology::from_hidden_unchecked(
         &[2048, 2048, 2048, 2048, 2048, 2048, 2048],
         NeuronParams::default(),
@@ -5071,26 +5091,59 @@ fn t26_memory_guard_and_lane_contract_pins() {
         "T26 (i): fixture osyn count drifted"
     );
     // Host-computation of the EXACT guard formula from src/gpu.rs
-    // (`DELW syn·4 + EPSA b·ceil(syn/2)·4 + DELWOUT b·osyn·4`), asserted
-    // against the hand-derived breakeven before the engine call.
+    // (`DELW syn·4 + EPSA b·ceil(syn/2)·4 + DELWOUT b·osyn·4` + the
+    // FIX-wave-3.2/3.3 always-allocated optimizer constant `2·syn·4 +
+    // 2·osyn·4 + (2·n_out + 2·ht)·4 + window·256`), asserted against the
+    // hand-derived breakeven before the engine call.
     let osyn = topo.out_syn_count();
-    let guard = |b: u64| -> u64 { syn * 4 + b * syn.div_ceil(2) * 4 + b * osyn * 4 };
-    assert_eq!(guard(23), 4_374_659_072u64, "T26 (i): b=23 side drifted");
-    assert_eq!(guard(22), 4_198_498_304u64, "T26 (i): b=22 side drifted");
-    assert!(
-        guard(23) > 4 * 1024 * 1024 * 1024,
-        "T26 (i): b=23 must breach"
+    let n_out = u64::from(topo.readout);
+    let ht = u64::from(topo.hidden_total());
+    let adam_constant = |window: u64| {
+        2 * syn * 4 + 2 * osyn * 4 + (2 * n_out + 2 * ht) * 4 + window * 256
+    };
+    // The engine calls below construct with window = 4; the two-sided
+    // breakeven fixture moves to the NEW boundary: B_max = 18 passes,
+    // B = 19 breaches (the legacy fixture was 22 / 23).
+    let guard = |b: u64| -> u64 {
+        syn * 4 + b * syn.div_ceil(2) * 4 + b * osyn * 4 + adam_constant(4)
+    };
+    // The legacy-only terms themselves stay pinned (the breakeven MOVED
+    // because six always-allocated buffers joined the budget, not because
+    // the legacy terms changed).
+    let guard_legacy_only = |b: u64| -> u64 { syn * 4 + b * syn.div_ceil(2) * 4 + b * osyn * 4 };
+    assert_eq!(
+        guard_legacy_only(23),
+        4_374_659_072u64,
+        "T26 (i): legacy b=23 side drifted"
     );
-    assert!(
-        guard(22) <= 4 * 1024 * 1024 * 1024,
-        "T26 (i): b=22 must stay under"
+    assert_eq!(
+        guard_legacy_only(22),
+        4_198_498_304u64,
+        "T26 (i): legacy b=22 side drifted"
     );
+    // Extended-formula boundary values (hand-derived + host-recomputed):
+    // b=22 ⇒ 4_873_899_008 B ≈ 4.54 GiB (the legacy "just-under" batch now
+    // BREACHES — the M4 finding in numbers), b=19 breaches, b=18 stays
+    // under ⇒ TRUE batch breakeven B_max = 18 (legacy: 22).
+    assert_eq!(guard(22), 4_873_899_008u64, "T26 (i): b=22 extended value drifted");
+    assert_eq!(guard(19), 4_345_416_704u64, "T26 (i): b=19 extended value drifted");
+    assert_eq!(guard(18), 4_169_255_936u64, "T26 (i): b=18 extended value drifted");
+    assert!(
+        guard(22) > 4 * 1024 * 1024 * 1024,
+        "T26 (i): b=22 must breach under the extended formula (the legacy \
+         just-under batch; the always-allocated Adam buffers joined the \
+         budget)"
+    );
+    assert!(guard(19) > 4 * 1024 * 1024 * 1024, "T26 (i): b=19 must breach");
+    assert!(guard(18) <= 4 * 1024 * 1024 * 1024, "T26 (i): b=18 must stay under");
     // CPU-only: the guard fires BEFORE any adapter/device request, so this
     // arm must not even attempt a GPU construction (on the GPU-less machine
     // a regressed guard would surface as NoAdapter, failing the match).
+    // Batch 20 = the smallest integer whose extended guard() breaches
+    // (guard(20) = 3,667,015,808 + 675,400,704 = 4,342,416,512 B > 2^32).
     let err = match Engine::from_model(
         Model::new_random(topo.clone(), 1, Meta::default()),
-        23u32,
+        20u32,
         4,
         0.0,
         0x_BEEF,
@@ -5105,7 +5158,7 @@ fn t26_memory_guard_and_lane_contract_pins() {
     match err {
         GpuError::Memory(msg) => assert_eq!(
             msg,
-            "combined DELW + EPSA + DELWOUT allocation exceeds the 4 GiB guard",
+            "combined DELW + EPSA + DELWOUT + always-allocated optimizer buffers (ADAMC, Adam m/v planes) allocation exceeds the 4 GiB guard",
             "T26 (i): the 4 GiB guard MESSAGE TEXT drifted — update the \
              guard and this pin together"
         ),
@@ -5116,13 +5169,14 @@ fn t26_memory_guard_and_lane_contract_pins() {
         ),
     }
     // The just-under case: a sub-guard batch must NOT raise the guard
-    // error. Fixture choice B = 13 (guard(13) = 2_613_051_392 B < 2^32) is
-    // ALSO small enough to pass wgpu's per-buffer binding limits (EPSA
-    // binding = 13·161_480_704 = 2_099_249_152 B < 2^31 − 4), so the arm
-    // constructs (Ok) on a real GPU machine and fails with NoAdapter only
-    // on a GPU-less one — both acceptable per the design; neither must be
-    // the guard error. (The pure-arithmetic breakeven proof — 23 breaches /
-    // 22 stays under — lives in the guard() asserts above.)
+    // error. Fixture choice B = 13 (extended guard(13) = 2_788_451_968 B
+    // < 2^32) is still small enough to pass wgpu's per-buffer binding
+    // limits (EPSA binding = 13·161_480_704 = 2_099_249_152 B < 2^31 − 4),
+    // so the arm constructs (Ok) on a real GPU machine and fails with
+    // NoAdapter only on a GPU-less one — both acceptable per the design;
+    // neither must be the guard error. (The pure-arithmetic breakeven
+    // proof — 19 breaches / 18 stays under — lives in the guard() asserts
+    // above.)
     match Engine::from_model(
         Model::new_random(topo, 1, Meta::default()),
         13u32,
@@ -5169,12 +5223,14 @@ fn t26_memory_guard_and_lane_contract_pins() {
     );
     eprintln!(
         "T26 ok (4 GiB guard fires pre-device with the exact message; \
-         guard(23) = {} > 2^32 (breach), guard(22) = {} <= 2^32 (the \
-         boundary arithmetic); the B=13 sub-guard engine constructs or \
-         soft-skips, never guard-errors; zero new buffers + 19 \
-         workgroup_size(64) entries pinned)",
-        guard(23),
-        guard(22)
+         extended guard(19) = {} > 2^32 (breach), extended guard(18) = {} \
+         <= 2^32 — TRUE breakeven B_max = 18 (legacy formula: 22); the \
+         six always-allocated 3.2/3.3 optimizer buffers joined the \
+         formula per this test's own pin contract; the B=13 sub-guard \
+         engine constructs or soft-skips, never guard-errors; zero new \
+         buffers + 19 workgroup_size(64) entries pinned)",
+        guard(19),
+        guard(18)
     );
 }
 
@@ -7651,7 +7707,7 @@ fn t30_optimizer_off_legacy_bit_compat() {
     assert_ne!(
         t30_model_bits(&m1),
         t30_model_bits(&m3),
-        "T30 (ii-b): --adm on must move the learned families differently \
+        "T30 (ii-b): --adam on must move the learned families differently \
          than the OFF legacy path (the optimizer plane is live)"
     );
     // And a KP-ON twin's FB differs from init (FB is now written).
@@ -8211,6 +8267,163 @@ fn t35_kp_save_load_roundtrip_and_adam_warm_restart() {
          t = 1 ⇒ c = 1 − β)"
     );
     eprintln!("T35 ok: kp fb/wout round-trip exact; adam moments all-zero + t=0 after load");
+}
+
+/// T36 (appended fix wave; part3_review.md "NOT FULLY RE-DERIVABLE" item 3):
+/// a Frozen-containing KINDED learn window under `--adam` must count ONLY
+/// the non-Frozen learn steps — in `adam_t` (the host ordinal) AND in the
+/// ADAMC slots (Frozen slots stay all-zero — encode_window writes them only
+/// to keep the buffer initialized — and the Scored slots carry the GAP-FREE
+/// learn-step ordinals 1, 2, 3, … across calls). Structural proof (the
+/// gate and the dispatch share `learn_gates[t]`) pinned behaviorally:
+///   (i) kinds [F,S,F,S]: adam_t == 2 after the window; slots 0/2 all-zero;
+///       slots 1/3 carry the host c-pairs for ordinals 1 and 2;
+///   (ii) an ALL-Frozen learn window (targets None — the legal shape):
+///       adam_t UNCHANGED, every ADAMC slot still all-zero;
+///   (iii) a second [F,S,F,S] call: adam_t == 4 (streams across calls) and
+///       its Scored slots carry ordinals 3 and 4 (Frozen never consumed an
+///       ordinal in between).
+/// Non-vacuity: the host c-pair comparison uses the same 1e-6 powi
+/// tolerance as T32, and assertion (iii)'s ordinals 3/4 could only match if
+/// the Frozen steps of BOTH calls had not been counted (if Frozen steps
+/// counted, the second call's ordinals would be 5/6 and adam_t would be 6/8).
+#[test]
+fn t36_frozen_kinded_learn_counts_only_scored_steps() {
+    let _g = gpu_lock("t36");
+    let Some(mut e) = from_result(Engine::from_model_cfg(
+        t30_model(),
+        T30_BATCH,
+        T30_WINDOW,
+        0.0,
+        0x_F00D,
+        false,
+        gpu::OptimCfg {
+            adam: true,
+            ..gpu::OptimCfg::default()
+        },
+    )) else {
+        return;
+    };
+    assert_eq!(e.adam_t(), 0, "T36 precondition: a fresh engine starts t = 0");
+    let corpus = t30_corpus();
+    let (t, b) = (T30_WINDOW as usize, T30_BATCH as usize);
+    let mut bytes = vec![0u8; t * b];
+    let mut targets = vec![0u8; t * b];
+    for tt in 0..t {
+        for bb in 0..b {
+            bytes[tt * b + bb] = corpus[(tt * b + bb) % corpus.len()];
+            targets[tt * b + bb] = corpus[(tt * b + b + bb) % corpus.len()];
+        }
+    }
+    let slot_words = (gpu::STEP_STRIDE / 4) as usize;
+    let kind = |frozen: bool| {
+        if frozen {
+            StepKind::Frozen
+        } else {
+            StepKind::Scored
+        }
+    };
+    // (i) [Frozen, Scored, Frozen, Scored] learn window.
+    e.run_window_steps_kinds(
+        &bytes,
+        Some(&targets),
+        true,
+        &[kind(true), kind(false), kind(true), kind(false)],
+        t as u32,
+    )
+    .unwrap_or_else(|er| panic!("T36 (i) window: {er:?}"));
+    assert_eq!(
+        e.adam_t(),
+        2,
+        "T36 (i): adam_t must count ONLY the two non-Frozen learn steps"
+    );
+    let adamc = e
+        .read_adam_constants()
+        .unwrap_or_else(|er| panic!("T36 (i) read_adam_constants: {er:?}"));
+    // encode_window counts learn gates in step order — mirror that walk
+    // with the SAME running ordinal (the first learn step is t = 1).
+    let mut ord = 0u32;
+    for tt in 0..t {
+        let w = &adamc[tt * slot_words..(tt + 1) * slot_words];
+        if tt % 2 == 0 {
+            assert!(
+                w.iter().all(|&x| x == 0.0),
+                "T36 (i): the Frozen slot {tt} must stay ALL-ZERO (no \
+                 ordinal, no constants)"
+            );
+        } else {
+            ord += 1;
+            let want1 = 1.0f32 - 0.9f32.powi(ord as i32);
+            let want2 = 1.0f32 - 0.999f32.powi(ord as i32);
+            assert!(
+                (w[0] - want1).abs() < 1e-6 && (w[1] - want2).abs() < 1e-6,
+                "T36 (i): ADAMC slot {tt} carried c1 {} c2 {}, want the host \
+                 ordinal {ord} ({want1:e}/{want2:e}) (gap-free 1-based \
+                 counting across the Frozen gaps)",
+                w[0],
+                w[1]
+            );
+        }
+    }
+    assert_eq!(ord, 2, "T36 (i): exactly two learn constants were uploaded");
+    // (ii) the ALL-Frozen learn window must move NOTHING.
+    e.run_window_steps_kinds(&bytes, None, true, &[StepKind::Frozen; 4], t as u32)
+        .unwrap_or_else(|er| panic!("T36 (ii) window: {er:?}"));
+    assert_eq!(
+        e.adam_t(),
+        2,
+        "T36 (ii): an all-Frozen learn window must not advance adam_t"
+    );
+    let adamc = e
+        .read_adam_constants()
+        .unwrap_or_else(|er| panic!("T36 (ii) read_adam_constants: {er:?}"));
+    assert!(
+        adamc.iter().all(|&x| x == 0.0),
+        "T36 (ii): every ADAMC slot must still be zero after the all-Frozen \
+         window"
+    );
+    // (iii) a second [F,S,F,S] call — the ordinals stream across calls.
+    e.run_window_steps_kinds(
+        &bytes,
+        Some(&targets),
+        true,
+        &[kind(true), kind(false), kind(true), kind(false)],
+        t as u32,
+    )
+    .unwrap_or_else(|er| panic!("T36 (iii) window: {er:?}"));
+    assert_eq!(
+        e.adam_t(),
+        4,
+        "T36 (iii): adam_t must stream across calls (two scored steps per \
+         [F,S,F,S] window, Frozen never counting)"
+    );
+    let adamc = e
+        .read_adam_constants()
+        .unwrap_or_else(|er| panic!("T36 (iii) read_adam_constants: {er:?}"));
+    let mut ord = 2u32; // the first call already consumed ordinals 1, 2
+    for tt in 0..t {
+        let w = &adamc[tt * slot_words..(tt + 1) * slot_words];
+        if tt % 2 == 0 {
+            assert!(
+                w.iter().all(|&x| x == 0.0),
+                "T36 (iii): the Frozen slot {tt} must stay ALL-ZERO"
+            );
+        } else {
+            ord += 1;
+            let want1 = 1.0f32 - 0.9f32.powi(ord as i32);
+            let want2 = 1.0f32 - 0.999f32.powi(ord as i32);
+            assert!(
+                (w[0] - want1).abs() < 1e-6 && (w[1] - want2).abs() < 1e-6,
+                "T36 (iii): ADAMC slot {tt} must carry the CONTINUED ordinal \
+                 {ord} (got c1 {} c2 {}, want {want1:e}/{want2:e}) — if \
+                 Frozen steps had counted, this would be 5/6",
+                w[0],
+                w[1]
+            );
+        }
+    }
+    assert_eq!(ord, 4, "T36 (iii): the second call added ordinals 3 and 4");
+    eprintln!("T36 ok: Frozen never counts (t = 2 → 2 → 4; ordinals 1,2 then 3,4)");
 }
 
 

@@ -121,13 +121,13 @@ accepted set is a usage error, exit 2):
                          NOT saved in the model file — so a save/load or
                          model load warm-restarts m = v = 0 (t resets to 0)
                          (default off = the legacy clamped-SGD path;
-                         train, run)
+                         train, run, chat)
   --adam-beta1 F         Adam first-moment decay, finite in [0,1) (default
-                         0.9; train, run)
+                         0.9; train, run, chat)
   --adam-beta2 F         Adam second-moment decay, finite in [0,1) (default
-                         0.999; train, run)
+                         0.999; train, run, chat)
   --adam-eps F           Adam denominator epsilon, finite > 0 (default
-                         1e-8; train, run)
+                         1e-8; train, run, chat)
   --kp on|off            Kolen-Pollack feedback alignment (weight mirror):
                          every readout reduce step applies a = 1 -
                          --kp-decay and a*W - dw to BOTH WOUT and the
@@ -135,11 +135,11 @@ accepted set is a usage error, exit 2):
                          becomes learnable and the fixed-random-FB gradient
                          gap closes toward BPTT-quality signals. FB is
                          persisted in the model file as usual (section 3)
-                         (default off; train, run)
+                         (default off; train, run, chat)
   --kp-decay F           KP decay d, finite in [0,1) (default 0.001 — the
                          mirror step shrinks both matrices by 0.1% per
                          learn step and recenters them at their common
-                         fixed point; train, run)
+                         fixed point; train, run, chat)
   --len N                bytes to generate 1..=1000000 (generate; default 64)
   --temperature F        0 = argmax, > 0 = softmax sampling (default 0.0;
                          generate only)

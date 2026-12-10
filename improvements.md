@@ -74,7 +74,18 @@ Even with a faster engine, raw UTF-8 bytes and fixed random feedback struggle on
 > tests (p33_*), and the empirical three-arm validation harness
 > tests/adam_kp_e2e.rs (sgd vs --adam vs --adam --kp on the abcabc
 > fixture, batch_control_e2e protocol — trajectories dumped to
-> /tmp/lsnn_adam_kp_data.txt + ./target/adam_kp_mirrors). 3.1 BPE
+> /tmp/lsnn_adam_kp_data.txt + ./target/adam_kp_mirrors). Fix wave
+> (2026-12-10, per part3_review.md ACCEPT-WITH-FIXES): the 4 GiB
+> pre-flight guard now counts the six ALWAYS-allocated optimizer buffers
+> (T26 re-pinned on its guard fixture — true batch breakeven moved from
+> B = 23 to B = 18, the Adam constant is 675,400,704 B there); the
+> `--adam*`/`--kp*` help rows say "(train, run, chat)"; `adam_t`
+> saturates at u32::MAX (the bias corrections → 1.0 exactly at the
+> plateau, no wrap garbage); the 256 B dynamic-offset alignment is
+> construction-asserted; T36 pins that Frozen steps never consume an
+> Adam ordinal; suite = 240 green twice (the implementation wave's
+> claimed "239/239" was off by one: the observable pre-fix-wave count
+> was 238). 3.1 BPE
 > tokenizer: NOT implemented, the user explicitly declined it (2026-12-10);
 > the 256-byte input/readout width is untouched.
 

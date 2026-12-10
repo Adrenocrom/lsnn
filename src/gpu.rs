@@ -89,7 +89,10 @@
 //! include_str!'d WGSL and binds both variants into its own pipelines.
 //! Part 2 adds ZERO GPU buffers repo-wide (the 4 GiB pre-flight guard
 //! formula `DELW syn·4 + EPSA b·ceil(syn/2)·4 + DELWOUT b·osyn·4` is
-//! unchanged and pinned by T26).
+//! unchanged and pinned by T26; FIX wave 3.2/3.3 extended the guard with
+//! the six always-allocated optimizer buffers — ADAMC + Adam m/v planes —
+//! see the from_model_cfg guard comment; T26 was re-pinned in the same
+//! wave).
 //!
 //! Part 2 (2.3) K steps per byte (`--steps-per-byte K`, default 1 = the
 //! pre-2.3 engine): a fed byte occupies K simulation steps — the K−1 held
@@ -1386,10 +1389,17 @@ impl Engine {
         let topo = model.topology.clone();
         let meta = model.meta.clone();
         topo.validate().map_err(|e| GpuError::Validation(e.to_string()))?;
-        // A.2 pre-flight guard (re-enabled, post-A allocation): the SHARED
-        // DELW accumulator (syn × 4 bytes, no longer batch-scaled) + EPSA's
-        // packed f16 pairs (batch × ceil(syn/2) × 4) + the per-stream
-        // DELWOUT scratch (batch × osyn × 4) together stay ≤ 4 GiB.
+        // A.2 pre-flight guard (re-enabled, post-A allocation; FIX wave
+        // 3.2/3.3): the SHARED DELW accumulator (syn × 4 bytes, no longer
+        // batch-scaled) + EPSA's packed f16 pairs (batch × ceil(syn/2) × 4)
+        // + the per-stream DELWOUT scratch (batch × osyn × 4) + the SIX
+        // ALWAYS-allocated optimizer buffers (3.2/3.3, bindings 24..=29:
+        // ADAMC window·256 B, M_W + V_W 2·syn·4 B, M_WOUT + V_WOUT
+        // 2·osyn·4 B, M_IBX (2·n_out + 2·ht)·4 B — allocated unconditionally
+        // by Buffers::new even with the optimizer plane OFF) together stay
+        // ≤ 4 GiB. Per T26's pinned contract: any new buffer MUST extend
+        // this formula and the T26 pin (the T26 extension is sanctioned by
+        // that contract text for exactly this case).
         let guard_bytes = topo
             .synapse_count()
             .checked_mul(4)
@@ -1403,10 +1413,31 @@ impl Engine {
                     .and_then(|d| d.checked_mul(4))
                     .and_then(|out| acc.checked_add(out))
             })
+            // 3.2/3.3 optimizer planes (weights-proportional + ADAMC),
+            // always allocated (`window` is exactly the CLI/engine T —
+            // no conservative cap bound needed).
+            .and_then(|acc2| {
+                topo.synapse_count()
+                    .checked_mul(8)
+                    .and_then(|w| acc2.checked_add(w))
+            })
+            .and_then(|acc3| topo.out_syn_count().checked_mul(8).and_then(|w| acc3.checked_add(w)))
+            .and_then(|acc4| {
+                (u64::from(topo.readout))
+                    .checked_mul(2)
+                    .and_then(|p| p.checked_add(u64::from(topo.hidden_total()) * 2))
+                    .and_then(|bias| bias.checked_mul(4))
+                    .and_then(|b| acc4.checked_add(b))
+            })
+            .and_then(|acc5| {
+                u64::from(window)
+                    .checked_mul(STEP_STRIDE)
+                    .and_then(|c| acc5.checked_add(c))
+            })
             .ok_or(GpuError::Memory("batch × synapse count overflow"))?;
         if guard_bytes > 4 * 1024 * 1024 * 1024 {
             return Err(GpuError::Memory(
-                "combined DELW + EPSA + DELWOUT allocation exceeds the 4 GiB guard",
+                "combined DELW + EPSA + DELWOUT + always-allocated optimizer buffers (ADAMC, Adam m/v planes) allocation exceeds the 4 GiB guard",
             ));
         }
         let ctx = GpuCtx::new()?;
@@ -1492,6 +1523,25 @@ impl Engine {
         let n_out = u64::from(topology.readout);
         let slots = (window as u64) * (batch as u64);
 
+        // FIX-n5: the three dynamic-offset buffers (LOSS/STEPDATA/ADAMC)
+        // address their 256 B slots with `t * STEP_STRIDE` offsets — that
+        // is only ever valid while STEP_STRIDE is a multiple of BOTH
+        // dynamic-offset alignments (wgpu's default limits guarantee 256;
+        // a future `Limits` tightening would make every dynamic dispatch
+        // invalid). Construction-time insurance: cheap in dev builds, a
+        // no-op in release (never an error path).
+        let limits = device.limits();
+        debug_assert!(
+            STEP_STRIDE as u32 % limits.min_uniform_buffer_offset_alignment == 0
+                && STEP_STRIDE as u32 % limits.min_storage_buffer_offset_alignment == 0,
+            "STEP_STRIDE ({STEP_STRIDE}) is not a multiple of the device's \
+             dynamic-offset alignments (uniform {} / storage {}) — the \
+             t·STEP_STRIDE dynamic offsets on LOSS/STEPDATA/ADAMC would be \
+             invalid",
+            limits.min_uniform_buffer_offset_alignment,
+            limits.min_storage_buffer_offset_alignment,
+        );
+
         let bufs = Buffers::new(
             device,
             &ctx.queue,
@@ -1527,7 +1577,7 @@ impl Engine {
 
         // stagings — sized exactly once at construction (MAP_READ cannot
         // regrow). Window-scaled sizes use checked math with a 1 GiB guard
-        // (mirroring the DELW + EPSA + DELWOUT 4 GiB guard): a silly
+        // (mirroring the DELW + EPSA + DELWOUT + optimizer-buffers 4 GiB guard): a silly
         // batch×window×readout
         // request must be a CPU-side GpuError, not a driver OOM.
         let stage_y_bytes = slots
@@ -1846,9 +1896,25 @@ impl Engine {
     /// step has t = 1 ⇒ c = 1 − β, the standard Adam form — NOT the
     /// no-bias-correction shortcut). No pow() exists in WGSL, so this is
     /// why the constants travel per step (see `adam_constants`).
+    /// SATURATION (FIX-n4): `adam_t` counts with `u32::saturating_add`, so
+    /// `t` plateaus at u32::MAX instead of wrapping; the exponent here is
+    /// clamped to i32::MAX (identity for every u32 t ≤ i32::MAX — i.e. for
+    /// every reachable t below the plateau) so the cast can never produce a
+    /// NEGATIVE i32 at the plateau (u32::MAX reinterprets to i32 −1).
+    /// Verified by a temporary probe instrument (retired to the
+    /// comment-only tests/tmp_powi_guard_probe.rs): Rust f32 `powi` does
+    /// NOT follow IEEE pow's clamp
+    /// semantics — negative exponents compute algebraic reciprocals
+    /// (0.9^−1 = 1.111…), while `powi(i32::MAX)` — the clamped-plateau
+    /// exponent — underflows β^n to exactly +0.0 for 0 ≤ β < 1 (exact
+    /// square-and-multiply over ~2^31 doublings), giving 1 − 0.0 = 1.0
+    /// exactly. So at saturation c1 = c2 = 1.0 (the fully-corrected limit),
+    /// never β^(−t) garbage. Every t < u32::MAX keeps the pre-n4 bits:
+    /// both n4 edits are identity all the way to the plateau.
     fn adam_c_pair(&self, t: u32) -> (f32, f32) {
-        let c1 = 1.0 - self.adam_beta1.powi(t as i32);
-        let c2 = 1.0 - self.adam_beta2.powi(t as i32);
+        let e = t.min(i32::MAX as u32) as i32;
+        let c1 = 1.0 - self.adam_beta1.powi(e);
+        let c2 = 1.0 - self.adam_beta2.powi(e);
         (c1, c2)
     }
 
@@ -2569,7 +2635,13 @@ impl Engine {
                 let words: &mut [f32] = bytemuck::cast_slice_mut(&mut adam_data);
                 for (t, slot) in words.chunks_mut(slot_words).enumerate() {
                     if learn_gates[t] {
-                        counter += 1;
+                        // FIX-n4: saturate instead of wrapping — the ordinal
+                        // plateaus at u32::MAX (adam_c_pair's c1/c2 → 1.0
+                        // exactly there) rather than wrapping to 0 (a
+                        // wrapped t would re-run the biased warm-start
+                        // c < 1 constants — and t as i32 would even go
+                        // NEGATIVE). Identity for every t < u32::MAX.
+                        counter = counter.saturating_add(1);
                         let (c1, c2) = self.adam_c_pair(counter);
                         slot[0] = c1;
                         slot[1] = c2;

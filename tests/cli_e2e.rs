@@ -840,6 +840,61 @@ fn r_optimizer_flags_e2e_smoke() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// S fix-wave e2e pin (part3_review.md FIX-m6): the `--help` mode
+/// annotations of the six optimizer-plane flags (--adam, --adam-beta1,
+/// --adam-beta2, --adam-eps, --kp, --kp-decay) must name CHAT — the flags
+/// are chat-legal (CHAT_FLAGS is the RUN_FLAGS alias and the chat banner /
+/// engine carry the optimizer plane), so "(train, run)" rows are factually
+/// wrong and inconsistent with the --steps-per-byte house row
+/// ("train, run, chat, generate"). Asserted per row: the row's annotation
+/// block contains the exact triple "train, run, chat" — a stricter shape
+/// than contains("chat"), so a regression to "(train, run)" or a copy of
+/// the row elsewhere cannot satisfy it by accident. Generate continues to
+/// REJECT the plane (r_optimizer_flags_e2e_smoke (i) pins that governance;
+/// this test only pins the help TEXT). Mirrors the p2_steps_per_byte help
+/// convention; a NEW appended test (existing pin bodies untouched).
+#[test]
+fn s_optimizer_help_rows_say_chat() {
+    let (code, out) = run(&["--help"], None);
+    assert_eq!(code, 0, "--help must exit 0:\n{out}");
+    let mut checked = 6;
+    for arg in [
+        "--adam on|off",
+        "--adam-beta1",
+        "--adam-beta2",
+        "--adam-eps",
+        "--kp on|off",
+        "--kp-decay",
+    ] {
+        // The row start (first occurrence — each flag opens exactly one
+        // row; the hyperparameter keys are distinct prefixes).
+        let Some(start) = out.find(arg) else {
+            panic!("--help must document {arg}:\n{out}");
+        };
+        // The annotation tail of THIS row: scan to the next row start
+        // ("\n  --", the two-space-indented next row) or a hard cap; the
+        // annotation is the last "(...)" leaf inside the row text.
+        let rest = &out[start..];
+        let span_end = rest[1..]
+            .find("\n  --")
+            .map(|i| i + 1)
+            .unwrap_or(rest.len().min(1200));
+        let row = &rest[..span_end];
+        let Some(open) = row.rfind('(') else {
+            panic!("{arg}: the help row carries no annotation block:\n{row}");
+        };
+        let ann = &row[open..];
+        assert!(
+            ann.contains("train, run, chat"),
+            "{arg}: the help mode annotation must name chat (the flag is \
+             chat-legal — CHAT_FLAGS aliases RUN_FLAGS):\n{row}"
+        );
+        checked -= 1;
+    }
+    assert_eq!(checked, 0, "all six optimizer rows must be checked");
+    eprintln!("S ok: all 6 optimizer help rows name chat");
+}
+
 /// P7 B4 e2e smoke: the end-of-run init-relative drift summary. A tiny
 /// train run must print the `init drift (vs pinned init, ...)` block with
 /// the four family labels (W / WOUT / BIAS / HBIAS), each line carrying a

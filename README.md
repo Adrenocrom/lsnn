@@ -502,11 +502,16 @@ STEPDATA/LOSS use one 256 B slot per window step (dynamic offsets `t·256`,
 batch rows packed inside); readback stagings are sized once per engine.
 
 - The post-A pre-flight guard in `Engine::from_model` (shared DELW syn×4 B
-  + EPSA f16 pairs batch×ceil(syn/2)×4 B + DELWOUT batch×osyn×4 B ≤ 4 GiB)
-  is **active**: oversized `--batch × --hidden` combinations fail early
-  with a CPU-side `GpuError::Memory` instead of a driver-side allocation
-  error. The separate 1 GiB guard on the window×batch×readout readback
-  stagings is still active.
+  + EPSA f16 pairs batch×ceil(syn/2)×4 B + DELWOUT batch×osyn×4 B + the
+  always-allocated 3.2/3.3 optimizer buffers — ADAMC window×256 B plus the
+  Adam m/v planes 2×(syn×4 B) + 2×(osyn×4 B) + (2·n_out + 2·ht)×4 B —
+  ≤ 4 GiB) is **active**: oversized `--batch × --hidden` combinations fail
+  early with a CPU-side `GpuError::Memory` instead of a driver-side
+  allocation error. On the guard-scale [2048×7] fixture this moves the
+  batch breakeven from B = 23 to B = 18 (the six optimizer buffers are
+  ~0.63 GiB on that fixture — allocated even with `--adam`/`--kp` off).
+  The separate 1 GiB guard on the window×batch×readout readback stagings
+  is still active.
 - On a 16 GB-class GPU stay moderate: `[1024,2048]` at B = 32 holds
   40 MiB shared DELW + 640 MiB EPSA (f16 pairs) and trains comfortably;
   eligibility memory grows as ~2 B/synapse×batch (EPSA) and stays
@@ -634,8 +639,9 @@ load with a zero hidden bias.
 
 ## Tests
 
-`cargo test` runs five suites (**238** dev-binary tests after 3.2/3.3: 73 unit
-+ 55 CPU contract + 90 GPU contract (73 kept incl. the A.2-updated T14
+`cargo test` runs five suites (**240** dev-binary tests after the 3.2/3.3
+fix wave: 73 unit
++ 55 CPU contract + 91 GPU contract (73 kept incl. the A.2-updated T14
 shared-fixed-point rig + the new A.2 pins, + the 3.2/3.3 optimizer contract
 tests T30–T35: legacy bit-compat with both flags off (OFF-run == OFF-run
 bit-exact across all learned families and FB bit-identical to init), the
@@ -646,17 +652,24 @@ bias-correction ordinals via the ADAMC readback, FB bitwise-unchanged while
 `--kp` off across learn//frozen/reset windows, the KP mirror formula
 (same dw + decay to both matrices; bit-exact at a = 1) and the save/load
 round-trip with the Adam warm-restart (moments all-zero + t = 0 after
-load))
-+ 15 CLI e2e (12 run-mode + the 3 chat tests living here count as chat;
-the 3.2/3.3 flag-governance/banner/REPL smoke is `r_optimizer_flags_e2e_smoke`)
+load), + the fix-wave T36: a Frozen-containing kinded learn window under
+`--adam` counts ONLY the non-Frozen learn steps in adam_t and the ADAMC
+ordinals))
++ 16 CLI e2e (12 run-mode + the 3 chat tests living here count as chat;
+the 3.2/3.3 flag-governance/banner/REPL smoke is `r_optimizer_flags_e2e_smoke`,
++ the fix-wave `s_optimizer_help_rows_say_chat` pin: all six
+`--adam*`/`--kp*` help rows name chat)
 + 3 chat + 2 empirical validation harnesses (batch_control_e2e, the
 batch-mean control; adam_kp_e2e, the 3.2/3.3 three-arm sgd/adam/adam-kp
 trajectory experiment, ~35 s). Honesty note: earlier
 headline numbers ("219 tests, two harnesses"; a 66/15 unit+CLI split) could
 not be reproduced as per-binary observable counts on this working copy — the
 authoritative decomposition is
-73 unit + 3 chat + 15 CLI + 55 CPU + 90 GPU + 1 adam_kp e2e (+ 1 batch-control
-investigation harness) = 238 dev-binary; a headline
+73 unit + 3 chat + 16 CLI + 55 CPU + 91 GPU + 1 adam_kp e2e (+ 1 batch-control
+investigation harness) = 240 dev-binary; the 3.2/3.3
+implementation wave's claimed "239/239" was off by one against this
+decomposition (the pre-fix-wave observable count was 238 — the fix wave
+then added T36 + the s_ help pin); a headline
 number that does not decompose into the harness totals was replaced by these
 observable ones rather than kept uncritically):
 CPU contract (rng streams + salts incl. the P7 B2 SALT_NOISE registry note, topology
@@ -725,8 +738,9 @@ repeat-prior ceiling 1.0).
   marginal. Measured perf on an AMD 9070 XT (RADV/Vulkan, dev binary):
   [1024,2048] engine learns ≈13 windows/s (32 steps each) with 40 MiB
   SHARED DELW + 20 MiB/stream EPSA (f16 pairs, post-A layout); the post-A
-  pre-flight guard (shared DELW + EPSA pairs + DELWOUT ≤ 4 GiB) is active
-  in `src/gpu.rs`, so oversized batch×hidden combinations fail early at
+  pre-flight guard (shared DELW + EPSA pairs + DELWOUT + the always-allocated
+  3.2/3.3 optimizer buffers ≤ 4 GiB) is active in `src/gpu.rs`, so oversized
+  batch×hidden combinations fail early at
   construction with the guard's CPU-side message.
 - **P4 fixed e-prop bugs** (details + measured before/after in
   `plan.md` Risks): postsyn-for-presyn eligibility in `update_eprop`,
