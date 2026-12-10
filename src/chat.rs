@@ -54,7 +54,7 @@
 //! steps_trained stamped, full network state attached when cfg.state is on
 //! / stripped when off; the state cursor stays 0 — chat has no corpus).
 
-use crate::gpu::Engine;
+use crate::gpu::{Engine, StepKind};
 use crate::savefile::Model;
 use crate::topology::Topology;
 use crate::train::{load_or_build_model, param_drift_l1, print_banner, state_line};
@@ -88,6 +88,13 @@ pub struct ChatCfg {
     /// written to the model file and restored from it. Off ⇒ the saved
     /// model carries no state and a reload is a cold boot.
     pub state: bool,
+    /// Part 2 (2.3) `--steps-per-byte K` (default 1 = OFF): a fed byte
+    /// occupies K simulation steps — K−1 Frozen (held) + 1 Scored boundary
+    /// step (learn on) or all-Frozen (learn off); the frozen seam and the
+    /// frozen reply feed become K Frozen steps in one call each. Chat's
+    /// accepted flag set is EXACTLY run's (`const CHAT_FLAGS = RUN_FLAGS`),
+    /// so the flag rides that slice.
+    pub steps_per_byte: u32,
 }
 
 /// Alias keeping the cfg struct readable (same hyper block in all modes).
@@ -96,16 +103,23 @@ pub type TopoAlias = crate::topology::NeuronParams;
 /// Totals accumulated over the session (reset by /reset). Every counted
 /// turn bumps `turns`; `learned_turns` (turns run with learn on) drives the
 /// autosave interval.
-struct Totals {
+// FIX-C1/T27: `pub(crate)` here is a test hook ONLY: the gpu-contract T27
+// pin drives the REAL `feed_line` from the test target (which textually
+// includes this module), so the REPL bookkeeping has to be crate-visible.
+// Behavior-neutral — run_chat keeps the only production call path.
+pub(crate) struct Totals {
     turns: u64,
     learned_turns: u64,
     bytes: u64,
     hits: u64,
-    loss_sum: f64,
+    /// f64 sum of the f32 boundary-slot losses, accumulated in feed_line's
+    /// slot order. T27 compares its RAW BITS against the legacy-semantics
+    /// reference composition (the review's demanded loss-value pin).
+    pub(crate) loss_sum: f64,
 }
 
 impl Totals {
-    fn new() -> Totals {
+    pub(crate) fn new() -> Totals {
         Totals {
             turns: 0,
             learned_turns: 0,
@@ -359,6 +373,11 @@ pub fn run_chat(cfg: &ChatCfg) -> Result<(), String> {
                  only)",
                 MAX_REPLY_BYTES
             ),
+            format!(
+                "steps-per-byte: {} (each input byte held {} simulation steps; scored at the group boundary)",
+                cfg.steps_per_byte,
+                cfg.steps_per_byte
+            ),
             "commands: /help /save [path] /stats /reset /learn on|off /quit"
                 .to_string(),
         ],
@@ -451,7 +470,8 @@ pub fn run_chat(cfg: &ChatCfg) -> Result<(), String> {
             // the learn gate ON it is still a scored learn window, so its
             // temporal step joins the host-maintained steps_trained (the
             // same host accounting run.rs applies to its empty lines).
-            let trained = feed_line(&mut engine, &[], b'\n', learn_on, &mut totals, cfg.window, turn)?;
+            // 2.3: the byte is ONE K-group (§D.4).
+            let trained = feed_line(&mut engine, &[], b'\n', learn_on, &mut totals, cfg.window, turn, cfg.steps_per_byte)?;
             if let Some(steps) = trained {
                 trained_steps += steps;
             }
@@ -473,10 +493,14 @@ pub fn run_chat(cfg: &ChatCfg) -> Result<(), String> {
                 cfg.state,
             );
             let last = frozen_tail.expect("checked frozen_tail.is_some()");
+            // 2.3: the frozen tail byte is one whole Frozen K-group in ONE
+            // call (§D.4); its BOUNDARY step's pred seeds the reply.
+            let (exp, kinds) =
+                Engine::expand_steps_per_byte(&[last], cfg.steps_per_byte.max(1), StepKind::Frozen);
             let out = engine
-                .run_window_steps(&[last], None, false, 1)
+                .run_window_steps_kinds(&exp, None, false, &kinds, cfg.steps_per_byte.max(1))
                 .map_err(|e| e.to_string())?;
-            let reply = generate_reply(&mut engine, out.pred[0])?;
+            let reply = generate_reply(&mut engine, out.pred[out.pred.len() - 1], cfg.steps_per_byte)?;
             print_reply(turn, &reply);
         } else {
             // Normal newline-terminated turn, or the scored body of an
@@ -493,6 +517,7 @@ pub fn run_chat(cfg: &ChatCfg) -> Result<(), String> {
                 &mut totals,
                 cfg.window,
                 turn,
+                cfg.steps_per_byte,
             )?
             .expect("nonempty scored line is always counted");
             record_turn(
@@ -512,8 +537,20 @@ pub fn run_chat(cfg: &ChatCfg) -> Result<(), String> {
                     // engine's state advances past it (it is predicted),
                     // but with no successor it is neither a hit nor a miss
                     // and gets no tape symbol. Its pred seeds the reply.
+                    // 2.3: one whole Frozen K-group in ONE call (§D.4).
+                    let (exp, kinds) = Engine::expand_steps_per_byte(
+                        &[last],
+                        cfg.steps_per_byte.max(1),
+                        StepKind::Frozen,
+                    );
                     engine
-                        .run_window_steps(&[last], None, false, 1)
+                        .run_window_steps_kinds(
+                            &exp,
+                            None,
+                            false,
+                            &kinds,
+                            cfg.steps_per_byte.max(1),
+                        )
                         .map_err(|e| e.to_string())?
                 }
                 None => {
@@ -525,13 +562,25 @@ pub fn run_chat(cfg: &ChatCfg) -> Result<(), String> {
                     // the empty-line policy above already advanced the
                     // state through its own \n (scored when learn is on),
                     // so feeding a second terminator here would make the
-                    // stream lie.
+                    // stream lie. 2.3: the seam is one whole Frozen
+                    // K-group in ONE call (§D.4).
+                    let (exp, kinds) = Engine::expand_steps_per_byte(
+                        &[b'\n'],
+                        cfg.steps_per_byte.max(1),
+                        StepKind::Frozen,
+                    );
                     engine
-                        .run_window_steps(&[b'\n'], None, false, 1)
+                        .run_window_steps_kinds(
+                            &exp,
+                            None,
+                            false,
+                            &kinds,
+                            cfg.steps_per_byte.max(1),
+                        )
                         .map_err(|e| e.to_string())?
                 }
             };
-            let reply = generate_reply(&mut engine, out.pred[out.pred.len() - 1])?;
+            let reply = generate_reply(&mut engine, out.pred[out.pred.len() - 1], cfg.steps_per_byte)?;
             print_reply(turn, &reply);
         }
         let _ = std::io::stdout().flush();
@@ -562,7 +611,12 @@ pub fn run_chat(cfg: &ChatCfg) -> Result<(), String> {
 /// frozen turn still reports predictions against its real targets. A
 /// NONEMPTY line prints the turn-prefixed chat tape line; the EMPTY feed
 /// prints the plain run-format line (an empty line counts no turn).
-fn feed_line(
+///
+/// `pub(crate)` (FIX-C1/T27): the gpu-contract pin drives this REAL
+/// production feed path from its own textual include (it also drives the
+/// run.rs twin), so the REPL's per-line entry must be crate-visible.
+/// Behavior-neutral: run_chat remains the only production call site.
+pub(crate) fn feed_line(
     engine: &mut Engine,
     line: &[u8],
     tail_target: u8,
@@ -570,25 +624,51 @@ fn feed_line(
     totals: &mut Totals,
     window: u32,
     turn: u64,
+    steps_per_byte: u32,
 ) -> Result<Option<u64>, String> {
+    let k = steps_per_byte.max(1);
     if line.is_empty() {
         debug_assert_eq!(tail_target, b'\n', "empty feeds are newline-terminated");
+        // 2.3: the empty-line feed is ONE byte group (§D.4). FIX-M1: the
+        // expansion input is the SINGLE b'\n' byte — expand_steps_per_byte
+        // turns it into exactly the ONE K-group (K expanded steps), so the
+        // declared `steps` (k) and the expanded lengths agree (feeding the
+        // k-byte repeat here expanded to K·K steps against a declared k
+        // and hit the engine's bytes-length guard, aborting chat sessions
+        // with --steps-per-byte > 1 on every empty line).
+        let (exp, kinds) = Engine::expand_steps_per_byte(
+            &[b'\n'],
+            k,
+            if learn { StepKind::Scored } else { StepKind::Frozen },
+        );
+        // FIX-C1 target rule for the empty line: the group's scored
+        // boundary step predicts the byte that FOLLOWS the group — the
+        // documented feed_line contract gives the empty feed tail_target
+        // = b'\n', which is exactly the boundary entry below. The
+        // held-step entries are inert on learn paths (the engine uploads
+        // NO_TARGET for a learn-path Frozen step) and carry the fed byte
+        // for the length/range validation only.
+        let targets = if learn { vec![b'\n'; k as usize] } else { Vec::new() };
         let out = engine
-            .run_window_steps(
-                &[b'\n'],
-                if learn { Some(&[b'\n'][..]) } else { None },
+            .run_window_steps_kinds(
+                &exp,
+                if learn { Some(&targets[..]) } else { None },
                 learn,
-                1,
+                &kinds,
+                k,
             )
             .map_err(|e| e.to_string())?;
         if !learn {
             // Frozen empty feed: state advanced, nothing scored.
             return Ok(None);
         }
-        let hit = out.pred[0] == b'\n';
+        // The scored byte's loss/pred at the group's BOUNDARY slot (the
+        // boundary of group 0 = expanded step K−1; batch = 1).
+        let slot = k as usize - 1;
+        let hit = out.pred[slot] == b'\n';
         totals.bytes += 1;
         totals.hits += u64::from(hit);
-        let loss = out.losses[0] as f64;
+        let loss = out.losses[slot] as f64;
         totals.loss_sum += loss;
         let tape = if hit { "." } else { "x" };
         println!(
@@ -601,36 +681,97 @@ fn feed_line(
     }
     // bytes[i] fed at step i; target(i) = bytes[i+1], and the line's last
     // byte targets `tail_target` (the stream's real follow-up byte).
+    // 2.3: each byte is fed as ONE group of K simulation steps (§D.4); the
+    // tape/loss iterate the BOUNDARY slots only (per-byte semantics
+    // unchanged at any K); the per-call chunk is BYTES_PER_CALL =
+    // window / K (floor) so the expanded call stays ≤ window steps.
     let n = line.len();
     let mut targets = Vec::with_capacity(n);
     targets.extend_from_slice(&line[1..]);
     targets.push(tail_target);
-    let w = window as usize;
+    let bytes_per_call = (window as usize / k as usize).max(1);
     let mut hits = 0u64;
     let mut loss_sum = 0.0f64;
     let mut tape = String::new();
     let mut done = 0usize;
     while done < n {
-        let steps = w.min(n - done);
+        let n_bytes = bytes_per_call.min(n - done);
+        let chunk = &line[done..done + n_bytes];
+        let kind = if learn { StepKind::Scored } else { StepKind::Frozen };
+        let (exp, kinds) = Engine::expand_steps_per_byte(chunk, k, kind);
+        // FIX-C1 (legacy semantics, train.rs:597-shaped): the scored
+        // boundary step of byte group m learns to predict the byte that
+        // FOLLOWS the group in the stream — for in-line groups that is
+        // the NEXT fed byte, and for the line's very last byte it is
+        // tail_target (the line's real '\n', or the stream's follow-up
+        // byte). The fed byte itself is NEVER its own target
+        // (self-prediction corrupted the learning signal at every K
+        // including the default K = 1). Interior chunk ends take the
+        // next chunk's FIRST byte (exactly what the legacy full-line
+        // target vector carried across chunk boundaries — targets were
+        // built once from `line[1..] + tail_target` and chunk-sliced).
+        // Held-step entries ride along inert on learn paths (the engine
+        // uploads NO_TARGET for a learn-path Frozen step — §D.2(4)) and
+        // satisfy the length and readout-range validation only; the SAME
+        // slice is passed for frozen calls (learn = false), where the
+        // legacy rule uploads the caller's target bytes on every step
+        // (the frozen tail arm) and the host recompute scores them —
+        // the legacy frozen tape.
+        let next_after_chunk = if done + n_bytes < n {
+            Some(line[done + n_bytes])
+        } else {
+            None
+        };
+        let exp_targets: Vec<u8> = {
+            let mut t = Vec::with_capacity(exp.len());
+            for (ts, &b) in exp.iter().enumerate() {
+                let last_of_group = ts % k as usize == k as usize - 1;
+                if last_of_group {
+                    // The boundary step's target: the byte AFTER the
+                    // group — at batch B = 1 the group's fed byte is
+                    // chunk[ts / k], so its follower is the next chunk
+                    // entry, or the stream's real follow-up byte.
+                    t.push(if ts + 1 < exp.len() {
+                        exp[ts + 1]
+                    } else if let Some(nb) = next_after_chunk {
+                        nb
+                    } else {
+                        // The final expanded slot of the final chunk:
+                        // the line's real follow-up byte — never an
+                        // invented byte.
+                        tail_target
+                    });
+                } else {
+                    // Held (Frozen) slot: inert on learn paths; the fed
+                    // byte keeps the slice in-range for validation.
+                    t.push(b);
+                }
+            }
+            t
+        };
         let out = engine
-            .run_window_steps(
-                &line[done..done + steps],
-                Some(&targets[done..done + steps]),
+            .run_window_steps_kinds(
+                &exp,
+                Some(&exp_targets[..]),
                 learn,
-                steps as u32,
+                &kinds,
+                n_bytes as u32 * k,
             )
             .map_err(|e| e.to_string())?;
-        for (s, p) in out.pred.iter().enumerate() {
-            let hit = *p == targets[done + s];
+        for (m, &slot) in Engine::boundary_slots(n_bytes as u32 * k, k)
+            .iter()
+            .enumerate()
+        {
+            let hit = out.pred[slot] == targets[done + m];
             if hit {
                 hits += 1;
                 tape.push('.');
             } else {
                 tape.push('x');
             }
-            loss_sum += out.losses[s] as f64;
+            loss_sum += out.losses[slot] as f64;
         }
-        done += steps;
+        done += n_bytes;
     }
     totals.bytes += n as u64;
     totals.hits += hits;
@@ -657,26 +798,39 @@ fn in_suffix(learn: bool) -> &'static str {
 }
 
 /// Frozen argmax reply generation (gen.rs's loop shape, byte-capped): the
-/// seed byte is pushed and fed back with a 1-step frozen call; its pred
+/// seed byte is pushed and fed back with a 1-byte FROZEN call; its pred
 /// feeds the next byte; the terminator b'\n' IS pushed and fed (it is the
 /// stream's real terminator). Learning NEVER happens on reply bytes
 /// (learn=false): the network's own output bytes are not targets — training
 /// on them would make scoring self-fulfilling and reinforce attractors.
-fn generate_reply(engine: &mut Engine, seed: u8) -> Result<Vec<u8>, String> {
+/// 2.3: each fed byte is one whole Frozen K-group in ONE call
+/// (`run_window_steps_kinds(&[next × K], None, false, &kinds, K)`); the
+/// next argmax pick reads the BOUNDARY (last, index K−1) step's pred.
+fn generate_reply(
+    engine: &mut Engine,
+    seed: u8,
+    steps_per_byte: u32,
+) -> Result<Vec<u8>, String> {
+    let k = steps_per_byte.max(1);
     let mut reply: Vec<u8> = Vec::new();
     let mut next = seed;
     loop {
         // Every byte is pushed BEFORE it is fed (terminator included).
         reply.push(next);
+        // The byte fed as one whole Frozen K-group (one call, byte repeated
+        // K times in the expanded row).
+        let (exp, kinds) = Engine::expand_steps_per_byte(&[next], k, StepKind::Frozen);
         let out = engine
-            .run_window_steps(std::slice::from_ref(&next), None, false, 1)
+            .run_window_steps_kinds(&exp, None, false, &kinds, k)
             .map_err(|e| e.to_string())?;
         // The argmax chain relies on the EXACTLY-1-BYTE-PER-ITERATION
-        // invariant (steps = 1, batch = 1), like gen.rs's generation loop.
-        if out.pred.len() != 1 {
+        // invariant (steps = K, batch = 1), like gen.rs's generation loop —
+        // the K-group's BOUNDARY (last, index K−1) step's pred is the
+        // next-byte prediction (§D.4).
+        if out.pred.len() != k as usize {
             return Err(
                 "internal error: chat reply argmax chain needs exactly one \
-                 prediction per iteration (steps 1, batch 1)"
+                 K-group per iteration (steps K, batch 1)"
                     .to_string(),
             );
         }
@@ -688,7 +842,7 @@ fn generate_reply(engine: &mut Engine, seed: u8) -> Result<Vec<u8>, String> {
         if next == b'\n' {
             break;
         }
-        next = out.pred[0];
+        next = out.pred[k as usize - 1];
     }
     Ok(reply)
 }

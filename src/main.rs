@@ -105,6 +105,13 @@ accepted set is a usage error, exit 2):
                          parameters; the bias is ALWAYS applied — its
                          saved values — even when learning is off)
                          (default off; train only)
+  --steps-per-byte K     each input byte occupies K simulation steps: K-1
+                         held (frozen) steps + 1 scored group-boundary step
+                         (each mode's banner states the schedule; NOT
+                         persisted with the model — a K != 1 run against a
+                         K = 1-trained model changes the temporal input
+                         pattern, which is the user's explicit choice)
+                         (default 1 = off; train, run, chat, generate)
   --len N                bytes to generate 1..=1000000 (generate; default 64)
   --temperature F        0 = argmax, > 0 = softmax sampling (default 0.0;
                          generate only)
@@ -174,17 +181,18 @@ const TRAIN_FLAGS: &[&str] = &[
     "--eta-out", "--lambda-reg", "--tau-a", "--beta", "--alif-fraction",
     "--refrac", "--r-target", "--fb-scale", "--seed", "--load", "--save",
     "--allow-big", "--state", "--burn-in", "--reset-every", "--reset-jitter",
-    "--noise-std", "--learn-bias",
+    "--noise-std", "--learn-bias", "--steps-per-byte",
 ];
 const RUN_FLAGS: &[&str] = &[
     "--load", "--save", "--learn", "--autosave-k", "--window", "--state",
+    "--steps-per-byte",
 ];
 /// Chat shares run's surface exactly (same flags, same REPL commands plus
 /// /help) — an alias, not a copy, so the two sets cannot drift apart.
 const CHAT_FLAGS: &[&str] = RUN_FLAGS;
 const GEN_FLAGS: &[&str] = &[
     "--load", "--prompt", "--source", "--len", "--temperature", "--seed",
-    "--state",
+    "--state", "--steps-per-byte",
 ];
 /// Every flag this parser knows (anything else is "unknown flag").
 const KNOWN_FLAGS: &[&str] = &[
@@ -193,7 +201,7 @@ const KNOWN_FLAGS: &[&str] = &[
     "--alif-fraction", "--refrac", "--r-target", "--fb-scale", "--seed",
     "--load", "--save", "--autosave-k", "--len", "--temperature", "--prompt",
     "--learn", "--state", "--burn-in", "--reset-every", "--reset-jitter",
-    "--noise-std", "--learn-bias",
+    "--noise-std", "--learn-bias", "--steps-per-byte",
 ];
 
 /// Upper bounds enforced by the single validation pass (clear ranges in the
@@ -201,6 +209,8 @@ const KNOWN_FLAGS: &[&str] = &[
 const MAX_WINDOW: u32 = 4096;
 const MAX_STEPS: u32 = 10_000_000;
 const MAX_LEN: u32 = 1_000_000;
+/// Part 2 (2.3): `--steps-per-byte` cap (1..=16, §D.3).
+const MAX_STEPS_PER_BYTE: u32 = 16;
 
 fn mode_flagset(mode: Mode) -> &'static [&'static str] {
     match mode {
@@ -391,6 +401,7 @@ fn dispatch(cfg: Cfg) -> Result<(), String> {
                 reset_jitter: f.reset_jitter,
                 noise_std: f.noise_std,
                 learn_bias: f.learn_bias,
+                steps_per_byte: f.steps_per_byte,
             };
             train::run_train(&cfg)
         }
@@ -417,6 +428,7 @@ fn dispatch(cfg: Cfg) -> Result<(), String> {
                 learn: f.learn_runtime,
                 autosave_k: f.autosave_k,
                 state: f.state_runtime,
+                steps_per_byte: f.steps_per_byte,
             };
             run::run_repl(&cfg)
         }
@@ -443,6 +455,7 @@ fn dispatch(cfg: Cfg) -> Result<(), String> {
                 learn: f.learn_runtime,
                 autosave_k: f.autosave_k,
                 state: f.state_runtime,
+                steps_per_byte: f.steps_per_byte,
             };
             chat::run_chat(&cfg)
         }
@@ -474,6 +487,7 @@ fn dispatch(cfg: Cfg) -> Result<(), String> {
                 len: f.len,
                 temperature: f.temperature,
                 state: f.state_runtime,
+                steps_per_byte: f.steps_per_byte,
             };
             textgen::run_generate(&cfg)
         }
@@ -533,6 +547,15 @@ struct Flags {
     /// ALWAYS exists and is ALWAYS applied (zeros ⇒ the bit-exact pre-B3
     /// run); only LEARNING it is gated. Default off (bit-identical legacy).
     learn_bias: bool,
+    /// Part 2 (2.3) `--steps-per-byte K` (default 1 = OFF, the pre-2.3
+    /// engine): a fed byte occupies K simulation steps — K−1 Frozen (held)
+    /// steps + 1 scored group-boundary step. Train-schedule flag class
+    /// (like `--noise-std`): NOT persisted in the savefile. Validation
+    /// (the single pass): `K ∈ 1..=16` AND `K ≤ --window` (the `≤ window`
+    /// bound makes `bytes_per_call = window/K ≥ 1` hold in the mode loops,
+    /// §D.3). The mode banner states the temporal-pattern change for a
+    /// K ≠ 1 run against a K = 1-trained model.
+    steps_per_byte: u32,
 }
 
 impl Default for Flags {
@@ -578,6 +601,10 @@ impl Default for Flags {
             // exists + applies; zeros keep the trajectory bit-identical to
             // the pre-B3 engine).
             learn_bias: false,
+            // Part 2 (2.3): K steps per byte OFF by default (1 = the exact
+            // pre-2.3 engine — one scored step per byte, one engine call
+            // per window, bit-identical command streams on every path).
+            steps_per_byte: 1,
         }
     }
 }
@@ -669,6 +696,9 @@ fn parse_flags(argv: &[String], mode: Mode) -> Result<Flags, FlagError> {
                 f.reset_jitter = Some(num_u32(key, &take_val(&mut i, key)?)?)
             }
             "--noise-std" => f.noise_std = num_f32(key, &take_val(&mut i, key)?)?,
+            "--steps-per-byte" => {
+                f.steps_per_byte = num_u32(key, &take_val(&mut i, key)?)?
+            }
             "--learn-bias" => {
                 let v = take_val(&mut i, key)?;
                 match v.as_str() {
@@ -799,6 +829,24 @@ fn validate_flags(f: &mut Flags) -> Result<(), String> {
     // and with the conventional message shape).
     if !f.noise_std.is_finite() || f.noise_std < 0.0 {
         return Err(format!("--noise-std must be finite >= 0, got {}", f.noise_std));
+    }
+    // Part 2 (2.3): --steps-per-byte must sit in 1..=16 AND not exceed the
+    // window (the `≤ window` bound is what makes the mode loops'
+    // `bytes_per_call = window / K` (floor) ≥ 1, i.e. every engine call
+    // stays ≤ window steps, §D.2(5)/§D.3). House error shape (the same
+    // "must be in …, got …" convention as the other range checks).
+    if f.steps_per_byte == 0 || f.steps_per_byte > MAX_STEPS_PER_BYTE {
+        return Err(format!(
+            "--steps-per-byte must be in 1..={MAX_STEPS_PER_BYTE}, got {}",
+            f.steps_per_byte
+        ));
+    }
+    if f.steps_per_byte > f.window {
+        return Err(format!(
+            "--steps-per-byte must not exceed --window (bytes_per_call = \
+             window/K must stay >= 1), got K {} > window {}",
+            f.steps_per_byte, f.window
+        ));
     }
     // An explicitly empty --prompt is a usage error in generate mode (its
     // only valid mode): fail here (exit 2) instead of reaching the

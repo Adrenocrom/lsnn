@@ -79,6 +79,10 @@ fn defaults_match_contract() {
     // P7 B3 default: hidden-bias LEARNING off (the IBIAS buffer still
     // exists + applies all-zeros ⇒ the bit-exact pre-B3 trajectory).
     assert!(!f.learn_bias, "hidden-bias learning off by default");
+    // Part 2 (2.3) default: K steps per byte OFF (1 = the exact pre-2.3
+    // engine — one scored step per byte, one engine call per window,
+    // bit-identical command streams on every path).
+    assert_eq!(f.steps_per_byte, 1);
 }
 
 #[test]
@@ -249,10 +253,14 @@ fn bad_flags_and_ranges() {
 #[test]
 fn mode_governance_rejects_foreign_flags() {
     // --save is meaningless in generate mode (produce text, no save file).
+    // (Part 2 2.3: --steps-per-byte joins generate's accepted set — the
+    // governance message lists it, so the expected literal follows the
+    // flag list; the pin's semantic, a foreign flag rejected with the
+    // accepted list, is unchanged.)
     assert_eq!(
         mode_err(Mode::Generate, &["--save", "out.lsnn"]),
         "--save is not valid in generate mode (accepted: --load, --prompt, \
-         --source, --len, --temperature, --seed, --state)"
+         --source, --len, --temperature, --seed, --state, --steps-per-byte)"
     );
     // --learn is run-only.
     assert!(
@@ -567,6 +575,17 @@ fn run_help_contains_table() {
             || usage.contains("bias current I_bias"),
         "usage must carry the I_bias rationale:\n{usage}"
     );
+    // Part 2 (2.3): --steps-per-byte documented (default 1 = off, the K
+    // range and the scored-boundary semantics named).
+    assert!(usage.contains("--steps-per-byte K"));
+    assert!(
+        usage.contains("default 1 = off"),
+        "usage must document the --steps-per-byte default:\n{usage}"
+    );
+    assert!(
+        usage.contains("scored group-boundary step"),
+        "usage must carry the K-group boundary semantics:\n{usage}"
+    );
 }
 
 // ---- P7 B4: init-relative drift stats (pure CPU math) ---------------------
@@ -664,4 +683,102 @@ fn train_cfg_corpus_fixture_matches_e2e() {
     assert_eq!(bytes[0 + 0 * b], b'a');
     assert_eq!(bytes[(t - 1) * b], b'b');
     assert_eq!(bytes[t * b], b'c');
+}
+
+// ---- Part 2 (2.3): the --steps-per-byte flag (train/run/chat/generate) ----
+//
+// Pins appended per the wave-2 part-2 assignment (C):
+//   * default off (1) in defaults_match_contract's style (additive field);
+//   * values parse through num_u32 and validate 1..=16 AND K <= window
+//     (the single validation pass, house error shape);
+//   * governance: accepted in all four modes (RUN_FLAGS carries it and
+//     CHAT_FLAGS aliases RUN_FLAGS — the alias discipline means chat
+//     cannot drift from run), governance-rejected nowhere else is
+//     affected; the mode_flagsets_match_contract / chat_flagset pins
+//     above stay green by construction.
+#[test]
+fn p2_steps_per_byte_parse_default_values_and_governance() {
+    // Default: 1 = OFF (the exact pre-2.3 engine — every path bit-identical;
+    // T25's plumbing-identity pin covers the engine side, this pins the
+    // flag side).
+    let f = parse_ok(&[]);
+    assert_eq!(f.steps_per_byte, 1);
+
+    // Values parse in TRAIN mode (the num_u32 arm).
+    let f = parse_ok(&["--steps-per-byte", "3"]);
+    assert_eq!(f.steps_per_byte, 3);
+    let f = parse_ok(&["--steps-per-byte", "1"]);
+    assert_eq!(f.steps_per_byte, 1);
+    let f = parse_ok(&["--steps-per-byte", "16"]);
+    assert_eq!(f.steps_per_byte, 16);
+
+    // ... and in every other governed mode (train/run/chat/generate all
+    // carry it: GEN_FLAGS explicitly, run via RUN_FLAGS, chat via the
+    // CHAT_FLAGS = RUN_FLAGS const alias).
+    for mode in [Mode::Train, Mode::Run, Mode::Chat, Mode::Generate] {
+        let f = parse_flags(
+            &[
+                "--load", "m.lsnn", "--steps-per-byte", "5",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>(),
+            mode,
+        )
+        .unwrap_or_else(|e| panic!("{mode:?} --steps-per-byte failed: {}", flag_err_str(e)));
+        assert_eq!(f.steps_per_byte, 5, "{mode:?} must accept --steps-per-byte");
+    }
+
+    // Validation: 0 is out of range (1..=16), 17 is over the cap — the
+    // house error shape ("--X must be in 1..=N, got V").
+    assert_eq!(
+        parse_err(&["--steps-per-byte", "0"]),
+        "--steps-per-byte must be in 1..=16, got 0"
+    );
+    assert_eq!(
+        parse_err(&["--steps-per-byte", "17"]),
+        "--steps-per-byte must be in 1..=16, got 17"
+    );
+    // The K <= window bound: K must not exceed --window (the mode loops'
+    // bytes_per_call = window/K floor must stay >= 1). A separate message
+    // shape so the two constraints are distinguishable in failures.
+    assert_eq!(
+        parse_err(&["--steps-per-byte", "4", "--window", "2"]),
+        "--steps-per-byte must not exceed --window (bytes_per_call = \
+         window/K must stay >= 1), got K 4 > window 2"
+    );
+    // K == window is the largest legal value (one byte group per call).
+    let f = parse_ok(&["--steps-per-byte", "16", "--window", "16"]);
+    assert_eq!(f.steps_per_byte, 16);
+
+    // Missing value (the flag-swallow guard reports the next flag).
+    assert!(parse_err(&["--steps-per-byte", "--eta"]).contains("needs a value"));
+    // Non-numeric / u32-range messages ride num_u32's shapes.
+    assert!(parse_err(&["--steps-per-byte", "x"]).contains("not a valid u32"));
+    assert_eq!(
+        parse_err(&["--steps-per-byte", "4294967296"]),
+        "flag --steps-per-byte: '4294967296' is not a valid u32 (range 0..=4294967295)"
+    );
+}
+
+#[test]
+fn p2_steps_per_byte_governed_flags_mode_sets() {
+    // The flag is IN the train + run + generate sets and chat shares run's
+    // slice (the alias means the chat set carries it automatically).
+    for mode in [Mode::Train, Mode::Run, Mode::Chat, Mode::Generate] {
+        assert!(
+            crate::mode_flagset(mode).contains(&"--steps-per-byte"),
+            "{mode:?} flagset must contain --steps-per-byte"
+        );
+        assert!(
+            crate::KNOWN_FLAGS.contains(&"--steps-per-byte"),
+            "KNOWN_FLAGS must contain --steps-per-byte"
+        );
+    }
+    // Chat's flagset is STILL the same slice as run's (the alias must not
+    // have been broken by the flag addition).
+    assert!(
+        std::ptr::eq(crate::mode_flagset(Mode::Chat), crate::mode_flagset(Mode::Run)),
+        "chat's flagset must remain the SAME slice as run's (const alias)"
+    );
 }

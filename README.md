@@ -70,10 +70,10 @@ below. Accepted flag sets (exact, per the governance lists in `src/main.rs`):
 
 | mode | accepted flags |
 |---|---|
-| `train` | `--source` `--hidden` `--batch` `--window` `--steps` `--eta` `--eta-out` `--lambda-reg` `--tau-a` `--beta` `--alif-fraction` `--refrac` `--r-target` `--fb-scale` `--seed` `--load` `--save` `--allow-big` `--state` `--burn-in` `--reset-every` `--reset-jitter` `--noise-std` `--learn-bias` |
-| `run` | `--load` `--save` `--learn` `--autosave-k` `--window` `--state` |
-| `chat` | `--load` `--save` `--learn` `--autosave-k` `--window` `--state` (same set as `run`) |
-| `generate` | `--load` `--prompt` `--source` `--len` `--temperature` `--seed` `--state` |
+| `train` | `--source` `--hidden` `--batch` `--window` `--steps` `--eta` `--eta-out` `--lambda-reg` `--tau-a` `--beta` `--alif-fraction` `--refrac` `--r-target` `--fb-scale` `--seed` `--load` `--save` `--allow-big` `--state` `--burn-in` `--reset-every` `--reset-jitter` `--noise-std` `--learn-bias` `--steps-per-byte` |
+| `run` | `--load` `--save` `--learn` `--autosave-k` `--window` `--state` `--steps-per-byte` |
+| `chat` | `--load` `--save` `--learn` `--autosave-k` `--window` `--state` `--steps-per-byte` (same set as `run`) |
+| `generate` | `--load` `--prompt` `--source` `--len` `--temperature` `--seed` `--state` `--steps-per-byte` |
 
 ### `lsnn train`
 
@@ -127,6 +127,7 @@ per-window RECENT drift line that re-baselines after every state reset.
 | `--reset-jitter J` | off | u32, windows | J < K; requires `--reset-every` |
 | `--noise-std S` | 0.0 | f32 | finite >= 0 (0 = off, an accepted no-op) |
 | `--learn-bias on\|off` | `off` | literal `on`/`off` | LEARN the per-hidden-neuron bias current I_bias (always applied; only learning is gated) |
+| `--steps-per-byte K` | 1 | u32, sim steps per input byte | 1..=16 and `K <= --window` (1 = off) |
 | `--state on\|off` | `on` | literal `on`/`off` | persist/restore the full network state with the model file |
 
 Mechanism:
@@ -289,6 +290,7 @@ mean window loss) runs regardless of the learn gate.
 | `--learn on\|off` | `on` | literal `on`/`off` | startup learn gate; runtime `/learn on\|off` |
 | `--autosave-k N` | 0 = off | u32, counted learned lines | save every Nth learned line |
 | `--window T` | 32 | 1..=4096 | line-chunk length (steps per feed) |
+| `--steps-per-byte K` | 1 | u32, sim steps per input byte | 1..=16 and `K <= --window` (1 = off) |
 | `--state on\|off` | `on` | literal `on`/`off` | restore/persist the full network state with the model file |
 
 `/reset` clears state + counters and re-baselines the `/stats` drift
@@ -320,6 +322,7 @@ not semantics.
 | `--learn on\|off` | `on` | literal `on`/`off` | startup learn gate (user input only); runtime `/learn on\|off` |
 | `--autosave-k N` | 0 = off | u32, counted learned turns | save every Nth learned turn |
 | `--window T` | 32 | 1..=4096 | message-chunk length (steps per feed) |
+| `--steps-per-byte K` | 1 | u32, sim steps per input byte | 1..=16 and `K <= --window` (1 = off) |
 | `--state on\|off` | `on` | literal `on`/`off` | restore/persist the full network state with the model file |
 
 Commands (`/help` prints this list; `/q` alias for `/quit`; EOF also ends
@@ -348,12 +351,52 @@ prints as one LOSSY UTF-8 line — multibyte characters may split at the
 | `--len N` | 64 | u32 bytes, 1..=1,000,000 | number of bytes to generate |
 | `--temperature F` | 0.0 | f32, finite ≥ 0 | 0 = engine argmax; > 0 = softmax sampling |
 | `--seed N` | 42 | u64 | seeds the temperature sampler |
+| `--steps-per-byte K` | 1 | u32, sim steps per input byte | 1..=16 and `K <= --window` (1 = off) |
 | `--state on\|off` | `on` | literal `on`/`off` | restore/persist the full network state with the model file |
 
 Prompt precedence: `--prompt` string > `--source` head > a deterministic
 1-byte default context (`a`). With `--temperature T > 0` each byte is drawn
 from `p_k ∝ exp((y_k − max)/T)` over the readout logits, one SplitMix64 draw
 per byte; `--temperature 0` follows the argmax prediction chain.
+
+### `--steps-per-byte K` semantics (Part 2, default 1 = off)
+
+`--steps-per-byte K` (all four modes) feeds each input byte as a group of `K`
+simulation steps instead of one: the first `K−1` steps of every byte group are
+held **Frozen** (the reduced pass set only — membrane `v/a/z/psi`, readout
+integrator `Y`, the rate EMA AND the recurrent eligibility trace `NEUR.x1`
+run on every step including held ones (`x1 = α·x1 + z`; the `traces` kernel
+is dispatched unconditionally); only the input trace `X1IN` and the adaptive
+eligibility `EPSA` pause on held steps, because their kernels (`trace_input`,
+`update_eprop`) are learning passes — so the boundary step's eligibility
+`e = ψ·(x1^{t−1} − β·ε_a)` includes trace history accumulated ACROSS the held
+steps of its group; deterministic, and noise off (`--noise-std 0`, the
+default) keeps every K>1 stream deterministic exactly like K=1) and the
+group-boundary step is **Scored** when learning (real target column + the
+full pass set P0..P8) or Frozen in frozen callers (run/chat/generate). Held
+steps are never
+`MaskedLearn`: a learn pass on a no-target step consumes stale DELTA and
+would re-teach the previous boundary's readout error `K−1` extra times per
+group. Burn-in composes at byte-group granularity (`--burn-in B` masks the
+first `min(B, T)` byte GROUPS — their whole K-group runs learn passes with
+the sentinel target, exactly the pre-2.3 masked-step semantics applied K
+times). With K > 1 one training window is still `T` BYTES (= the ring window,
+`pos0` advances by `T·B` as today), fed as `ceil(T / (window/K))` engine
+calls of `window/K` byte groups each; `window`/`--batch`/savefile format and
+`steps_trained` (counted in scored macro-steps = bytes) are all unchanged, and
+`K ≤ --window` keeps every engine call within the window grid. The default
+`K = 1` is bit-identical to the pre-2.3 engine on every path (pinned by the
+gpu-contract K=1 plumbing-identity test); a `K ≠ 1` run against a `K = 1`
+-trained model changes the temporal input pattern — the user's explicit
+choice, stated in each mode's banner line `steps-per-byte: K …` — and is
+never persisted with the model file (`--noise-std` flag class). Noise
+substream cadence note (FIX-m2-doc): the seeded noise field keys on the
+engine CALL ordinal (`noise_window_index` advances once per `encode_window`);
+at K > 1 a window is `ceil(T / (window/K))` calls instead of one, so the
+SplitMix64 noise substream advances PER CHUNK, not per window — deterministic
+and self-consistent, but a `--noise-std > 0` K = 3 run keys a different
+substream schedule than a K = 1 run of the same corpus (K = 1 is identical
+to the legacy cadence).
 
 ### Learning-rate scaling
 

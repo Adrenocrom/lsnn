@@ -1085,3 +1085,75 @@ fn j_state_survives_save_load() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// FIX-M1 e2e pin (part2_review.md M1): an empty line followed by a normal
+/// line at `--steps-per-byte 3` must NOT error. The pre-fix feed built a
+/// k-byte group vector (`vec![b'\n'; k]`), expanded it to k·K steps against
+/// the declared K, and the engine's bytes-length guard aborted the whole
+/// REPL session on every empty line (`bytes length must be steps*batch`).
+/// Pinned exit 0, full output, tape lines for both feeds, the banner's
+/// steps-per-byte line and steps_trained movement (learn on).
+#[test]
+fn q_run_k3_empty_line_does_not_error() {
+    let dir = temp_dir("k3empty");
+    let Some(model) = train_fixture(&dir, "k3empty") else {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+    // Empty line FIRST (the M1 trigger), then a normal line (K=3 chunking
+    // on 4 bytes), then /stats + /quit. The fixture's window is 8 ≥ 3.
+    let (code, out) = run(
+        &[
+            "run",
+            "--load",
+            model.to_str().unwrap(),
+            "--window",
+            "8",
+            "--steps-per-byte",
+            "3",
+            "--save",
+            dir.join("k3.lsnn").to_str().unwrap(),
+        ],
+        Some("\nabcd\n/stats\n/quit\n"),
+    );
+    if skipped(code, &out) {
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!("SKIP e2e q (K=3 empty line): no GPU adapter");
+        return;
+    }
+    assert_eq!(code, 0, "K=3 run with an empty line failed:\n{out}");
+    assert!(
+        !out.contains("bytes length must be steps*batch"),
+        "the M1 engine error leaked into the session:\n{out}"
+    );
+    assert!(
+        out.contains("steps-per-byte: 3"),
+        "the banner must state the K schedule:\n{out}"
+    );
+    // The empty line's scored tape (1 byte → "acc 1/1" or "acc 0/1") and
+    // the normal line's 4-byte tape both printed.
+    let tape_lines: Vec<&str> = out
+        .lines()
+        .filter(|l| {
+            l.contains("acc ")
+                && (l.contains("/1 ") || l.contains("/4 "))
+        })
+        .collect();
+    assert!(
+        tape_lines.iter().any(|l| l.contains("/1 ")),
+        "the empty line's 1-byte tape is missing:\n{out}"
+    );
+    assert!(
+        tape_lines.iter().any(|l| l.contains("/4 ")),
+        "the 4-byte line's tape is missing:\n{out}"
+    );
+    // Learning ran (learn on): steps_trained counts scored bytes (1 + 4).
+    let trained = stats_steps_trained(&out).expect("stats line missing");
+    assert!(
+        trained >= 5,
+        "expected >= 5 trained steps (1 empty + 4 line bytes), got {trained}:\n{out}"
+    );
+    assert!(out.contains("run done:"), "missing summary:\n{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

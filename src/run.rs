@@ -30,7 +30,7 @@
 //! ("drift since reset"). Model state persists across lines (streaming
 //! context); the running counters serve the `/stats` drift/accuracy report.
 
-use crate::gpu::Engine;
+use crate::gpu::{Engine, StepKind};
 use crate::savefile::Model;
 use crate::topology::Topology;
 use crate::train::{load_or_build_model, param_drift_l1, print_banner, state_line};
@@ -59,22 +59,36 @@ pub struct RunCfg {
     /// written to the model file and restored from it. Off ⇒ the saved
     /// model carries no state and a reload is a cold boot.
     pub state: bool,
+    /// Part 2 (2.3) `--steps-per-byte K` (default 1 = OFF): a fed byte
+    /// occupies K simulation steps — K−1 Frozen (held) + 1 Scored boundary
+    /// step (learn on) or all-Frozen (learn off). Chat shares run's flag
+    /// set ("--steps-per-byte" rides RUN_FLAGS/CHAT_FLAGS); gen passes it
+    /// through its own GenCfg.
+    pub steps_per_byte: u32,
 }
 
 /// Alias keeping the cfg struct readable (same hyper block in all modes).
 pub type TopoAlias = crate::topology::NeuronParams;
 
 /// Totals accumulated over the session (reset by /reset).
-struct Totals {
+// FIX-C1/T27: `pub(crate)` here (struct, constructor, loss accumulator) is a
+// test hook ONLY: the gpu-contract T27 pin drives the REAL `feed_line` from
+// the test target (which textually includes this module), so the REPL
+// bookkeeping has to be crate-visible. Behavior-neutral — run_repl keeps the
+// only production call path and no field values change.
+pub(crate) struct Totals {
     lines: u64,
     learned_lines: u64,
     bytes: u64,
     hits: u64,
-    loss_sum: f64,
+    /// f64 sum of the f32 boundary-slot losses, accumulated in feed_line's
+    /// slot order. T27 compares its RAW BITS against the legacy-semantics
+    /// reference composition (the review's demanded loss-value pin).
+    pub(crate) loss_sum: f64,
 }
 
 impl Totals {
-    fn new() -> Totals {
+    pub(crate) fn new() -> Totals {
         Totals {
             lines: 0,
             learned_lines: 0,
@@ -292,6 +306,11 @@ pub fn run_repl(cfg: &RunCfg) -> Result<(), String> {
             format!("save: {}", cfg.save.display()),
             format!("learn: {}", on_off(cfg.learn)),
             state_line(engine.restored_streams()),
+            format!(
+                "steps-per-byte: {} (each input byte held {} simulation steps; scored at the group boundary)",
+                cfg.steps_per_byte,
+                cfg.steps_per_byte
+            ),
             "commands: /save [path] /stats /reset /learn on|off /quit".to_string(),
         ],
     );
@@ -371,7 +390,7 @@ pub fn run_repl(cfg: &RunCfg) -> Result<(), String> {
             // Single empty-line policy: a real empty line is a legitimate
             // 1-byte feed of b'\n' (frozen step when learn is off — nothing
             // scored/printed/counted; scored learn window with target b'\n'
-            // when learn is on).
+            // when learn is on). 2.3: the byte is ONE K-group (per §D.4).
             match feed_line(
                 &mut engine,
                 &[],
@@ -379,6 +398,7 @@ pub fn run_repl(cfg: &RunCfg) -> Result<(), String> {
                 learn_on,
                 &mut totals,
                 cfg.window,
+                cfg.steps_per_byte,
             )? {
                 Some(trained) => record_line(
                     &mut totals,
@@ -406,6 +426,7 @@ pub fn run_repl(cfg: &RunCfg) -> Result<(), String> {
                 learn_on,
                 &mut totals,
                 cfg.window,
+                cfg.steps_per_byte,
             )? {
                 Some(trained) => record_line(
                     &mut totals,
@@ -425,9 +446,21 @@ pub fn run_repl(cfg: &RunCfg) -> Result<(), String> {
             // FROZEN final byte of an EOF-terminated line: the engine's
             // state advances past it (it is predicted), but with no
             // successor it is neither a hit nor a miss and gets no tape
-            // symbol.
+            // symbol. 2.3: the byte is one whole Frozen group (K steps in
+            // ONE call — §D.4).
+            let (exp, kinds) = Engine::expand_steps_per_byte(
+                &[last],
+                cfg.steps_per_byte.max(1),
+                StepKind::Frozen,
+            );
             engine
-                .run_window_steps(&[last], None, false, 1)
+                .run_window_steps_kinds(
+                    &exp,
+                    None,
+                    false,
+                    &kinds,
+                    cfg.steps_per_byte.max(1),
+                )
                 .map_err(|e| e.to_string())?;
         }
         let _ = std::io::stdout().flush();
@@ -456,32 +489,71 @@ pub fn run_repl(cfg: &RunCfg) -> Result<(), String> {
 /// with `n` = number of temporal (learn) steps fed = scored byte count.
 /// Scoring (tape/hits/losses) happens regardless of the learn gate — a
 /// frozen line still reports predictions against its real targets.
-fn feed_line(
+///
+/// `pub(crate)` (FIX-C1/T27): the gpu-contract pin drives this REAL
+/// production feed path from its own textual include (it also drives the
+/// chat.rs twin), so the REPL's per-line entry must be crate-visible.
+/// Behavior-neutral: run_repl remains the only production call site.
+pub(crate) fn feed_line(
     engine: &mut Engine,
     line: &[u8],
     tail_target: u8,
     learn: bool,
     totals: &mut Totals,
     window: u32,
+    steps_per_byte: u32,
 ) -> Result<Option<u64>, String> {
+    let k = steps_per_byte.max(1);
     if line.is_empty() {
         debug_assert_eq!(tail_target, b'\n', "empty feeds are newline-terminated");
+        // 2.3: the empty-line feed is ONE byte group — K−1 Frozen held
+        // steps + the boundary step (Scored on learn paths, Frozen when
+        // frozen), in ONE call (§D.4: "empty-line feed becomes one
+        // K-step group"). FIX-M1: the expansion input is the SINGLE b'\n'
+        // byte — expand_steps_per_byte turns it into exactly the ONE
+        // K-group (K expanded steps), so the declared `steps` (k) and the
+        // expanded lengths agree. Feeding the k-byte repeat here expanded
+        // to K·K steps against a declared k and died on the engine's
+        // bytes-length guard, aborting every session that fed an empty
+        // line with --steps-per-byte > 1.
+        let (exp, kinds) = Engine::expand_steps_per_byte(
+            &[b'\n'],
+            k,
+            if learn { StepKind::Scored } else { StepKind::Frozen },
+        );
+        // FIX-C1 target rule for the empty line: the group's scored
+        // boundary step predicts the byte that FOLLOWS the group — the
+        // documented feed_line contract gives the empty feed tail_target
+        // = b'\n' ("the line's own \n terminator … (and for the
+        // empty-line feed)"), which is exactly the boundary entry below.
+        // The held-step entries are inert on learn paths (the engine
+        // uploads NO_TARGET for a learn-path Frozen step) and carry the
+        // fed byte for the length/range validation only.
+        let targets = if learn { vec![b'\n'; k as usize] } else { Vec::new() };
         let out = engine
-            .run_window_steps(
-                &[b'\n'],
-                if learn { Some(&[b'\n'][..]) } else { None },
+            .run_window_steps_kinds(
+                &exp,
+                if learn { Some(&targets[..]) } else { None },
                 learn,
-                1,
+                &kinds,
+                k,
             )
             .map_err(|e| e.to_string())?;
         if !learn {
             // Frozen empty feed: state advanced, nothing scored.
             return Ok(None);
         }
-        let hit = out.pred[0] == b'\n';
+        // The scored byte's loss/pred live at the group's BOUNDARY slot:
+        // the slot index of the boundary step of group 0 (= K−1 expanded
+        // steps × batch of 1). `boundary_slots` maps the whole call's slots
+        // to boundary indices — one group ⇒ the single slot [K−1].
+        let slots = Engine::boundary_slots(k, k);
+        debug_assert_eq!(slots, vec![k as usize - 1], "one K-group's boundary");
+        let slot = (k as usize - 1) * 1; // batch = 1: slot = step index
+        let hit = out.pred[slot] == b'\n';
         totals.bytes += 1;
         totals.hits += u64::from(hit);
-        let loss = out.losses[0] as f64;
+        let loss = out.losses[slot] as f64;
         totals.loss_sum += loss;
         let tape = if hit { "." } else { "x" };
         println!(
@@ -494,36 +566,104 @@ fn feed_line(
     }
     // bytes[i] fed at step i; target(i) = bytes[i+1], and the line's last
     // byte targets `tail_target` (the stream's real follow-up byte).
+    // 2.3: each byte is fed as ONE group of K simulation steps (§D.4) —
+    // held (Frozen) steps + the boundary step; the tape/tape-indices key on
+    // the BOUNDARY slots only (per-byte semantics unchanged at any K). The
+    // per-call chunk `steps` below is BYTES_PER_CALL = window / K (floor),
+    // so the expanded call never exceeds the window grid (§D.2(5); the CLI
+    // validation guarantees K ≤ window).
     let n = line.len();
     let mut targets = Vec::with_capacity(n);
     targets.extend_from_slice(&line[1..]);
     targets.push(tail_target);
-    let w = window as usize;
+    let bytes_per_call = (window as usize / k as usize).max(1);
     let mut hits = 0u64;
     let mut loss_sum = 0.0f64;
     let mut tape = String::new();
     let mut done = 0usize;
     while done < n {
-        let steps = w.min(n - done);
+        let n_bytes = bytes_per_call.min(n - done);
+        // Expand the chunk per byte: the expanded row interleave is
+        // byte-major per stream (batch B = 1 in run mode): group m's K
+        // steps live at [m·K, m·K + K).
+        let chunk = &line[done..done + n_bytes];
+        let kind = if learn { StepKind::Scored } else { StepKind::Frozen };
+        let (exp, kinds) = Engine::expand_steps_per_byte(chunk, k, kind);
+        // FIX-C1 (legacy semantics, train.rs:597-shaped): the scored
+        // boundary step of byte group m learns to predict the byte that
+        // FOLLOWS the group in the stream — for in-line groups that is
+        // the NEXT fed byte, and for the line's very last byte it is
+        // tail_target (the line's real '\n', or the stream's follow-up
+        // byte). The fed byte itself is NEVER its own target
+        // (self-prediction corrupted the learning signal at every K
+        // including the default K = 1). Interior chunk ends take the
+        // next chunk's FIRST byte (exactly what the legacy full-line
+        // target vector sliced `targets[done..]` carried across chunk
+        // boundaries — targets were built once from `line[1..] +
+        // tail_target` and chunk-sliced). Held-step entries ride along
+        // inert on learn paths (the engine uploads NO_TARGET for a
+        // learn-path Frozen step — §D.2(4)) and satisfy the length and
+        // readout-range validation only; the SAME slice is passed for
+        // frozen calls (learn = false), where the legacy rule uploads
+        // the caller's target bytes on every step (the frozen tail arm)
+        // and the host recompute scores them — the legacy frozen tape.
+        let next_after_chunk = if done + n_bytes < n {
+            Some(line[done + n_bytes])
+        } else {
+            None
+        };
+        let exp_targets: Vec<u8> = {
+            let mut t = Vec::with_capacity(exp.len());
+            for (ts, &b) in exp.iter().enumerate() {
+                let last_of_group = ts % k as usize == k as usize - 1;
+                if last_of_group {
+                    // The boundary step's target: the byte AFTER the
+                    // group — at batch B = 1 the group's fed byte is
+                    // chunk[ts / k], so its follower is the next chunk
+                    // entry, or the stream's real follow-up byte.
+                    t.push(if ts + 1 < exp.len() {
+                        exp[ts + 1]
+                    } else if let Some(nb) = next_after_chunk {
+                        nb
+                    } else {
+                        // The final expanded slot of the final chunk:
+                        // the line's real follow-up byte — never an
+                        // invented byte.
+                        tail_target
+                    });
+                } else {
+                    // Held (Frozen) slot: inert on learn paths; the fed
+                    // byte keeps the slice in-range for validation.
+                    t.push(b);
+                }
+            }
+            t
+        };
         let out = engine
-            .run_window_steps(
-                &line[done..done + steps],
-                Some(&targets[done..done + steps]),
+            .run_window_steps_kinds(
+                &exp,
+                Some(&exp_targets[..]),
                 learn,
-                steps as u32,
+                &kinds,
+                n_bytes as u32 * k,
             )
             .map_err(|e| e.to_string())?;
-        for (s, p) in out.pred.iter().enumerate() {
-            let hit = *p == targets[done + s];
+        // Tape/loss iterate the BOUNDARY slots only (per byte, as at K = 1;
+        // the targets indices for the boundary of group m = done + m).
+        for (m, &slot) in Engine::boundary_slots(n_bytes as u32 * k, k)
+            .iter()
+            .enumerate()
+        {
+            let hit = out.pred[slot] == targets[done + m];
             if hit {
                 hits += 1;
                 tape.push('.');
             } else {
                 tape.push('x');
             }
-            loss_sum += out.losses[s] as f64;
+            loss_sum += out.losses[slot] as f64;
         }
-        done += steps;
+        done += n_bytes;
     }
     totals.bytes += n as u64;
     totals.hits += hits;

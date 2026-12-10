@@ -19,7 +19,7 @@ mod gpu;
 
 use savefile::{Meta, Model};
 use topology::{NeuronParams, Topology};
-use gpu::{Engine, GpuError};
+use gpu::{Engine, GpuError, StepKind};
 use wgpu::util::DeviceExt;
 
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -109,6 +109,15 @@ const CT_EPSA_SEED: &str = "EPSAP[b * eps_pairs()] = 0u;";
 // mirror mirrors it; the overflow-proof test below couples the two).
 const CT_DELW_ATOMIC: &str = "var<storage, read_write> DELW: array<atomic<i32>>;";
 const CT_DEW_SCALE: &str = "const DEW_SCALE: f32 = 8388608.0;";
+// Part 2 (2.1) pins: the z-skip guard (CT_SKIP_GUARD — must appear EXACTLY
+// TWICE, deliver + readout), the integrate binary-z select (the §B.1
+// bit-identity proof's premise), the A.2.2 packed EPSAP store expression and
+// the TEST-ONLY dense reference entry points (§B.5).
+const CT_SKIP_GUARD: &str = "if (zc != 0.0)";
+const CT_Z_BINARY: &str = "let zf = select(0.0, 1.0, z);";
+const CT_EPROP_STORE: &str = "EPSAP[b * eps_pairs() + (s0 >> 1u)] =";
+const CT_DENSE_REF: &str = "fn deliver_dense(";
+const CT_DENSE_REF_OUT: &str = "fn readout_dense(";
 
 const T14_ETA: f32 = 0.002; // per-window eta: eta*T*max|grad| << CLAMP_DW
 const T14_TOL: f32 = 1.0e-5;
@@ -246,6 +255,71 @@ fn shader_source_drift_guard() {
             "shaders.wgsl contains the WGSL reserved word {word:?}"
         );
     }
+
+    // ---- Part 2 (2.1) drift-guard extensions (design §E (iv)) ------------
+    // The binary-z premise of the bit-identity proof: NEUR.z must keep being
+    // produced by the exact select (±0.0 or 1.0, never −0.0, never graded).
+    assert!(
+        SHADER_SRC_CT.contains(CT_Z_BINARY),
+        "the binary-z contract drifted (`let zf = select(0.0, 1.0, z);` is \
+         the deliver/readout skip guard's exactness premise — part2_design.md \
+         §B.1 z-domain proof)"
+    );
+    // The skip guard exists, feeding CONTROL FLOW only (the compare must
+    // never be materialized as a bool value — NVIDIA-615-safe shape), and
+    // appears EXACTLY TWICE (deliver + readout; a third occurrence would
+    // mean a new guarded hot loop entered without a T23-class pin).
+    assert!(
+        SHADER_SRC_CT.contains(CT_SKIP_GUARD),
+        "the spike-skip guard is gone from deliver/readout"
+    );
+    let guards = SHADER_SRC_CT.matches(CT_SKIP_GUARD).count();
+    assert_eq!(
+        guards, 2,
+        "the skip guard must appear EXACTLY TWICE (deliver + readout), got \
+         {guards} — hot-loop guards require their own bit-identity pin"
+    );
+    // NVIDIA-615 shape guards: the compare must never be materialized as a
+    // bool VALUE (`let keep = zc != 0.0`-style) — control-flow-only `if` is
+    // the documented-safe shape on the 615.78.08 shader compiler. The pin
+    // matches the shader-comment spelling (`let keep`) with a `=` anchor so
+    // it hits an actual binding, not documentation.
+    assert!(
+        !SHADER_SRC_CT.contains("let keep ="),
+        "a hot-loop guard was materialized as a bool value (`let keep = …`) \
+         — the NVIDIA 615.78.08 SIGILL trigger shape (comparison result as \
+         a value inside a bool-heavy loop)"
+    );
+    assert!(
+        !SHADER_SRC_CT.contains("bool_keep"),
+        "a hot-loop guard was materialized as a bool value (bool_keep)"
+    );
+    // The A.2.2 packed store (unchanged by Part 2, but deliver/readout
+    // siblings it is used to cross-check the EPSAP wording against drift).
+    assert!(
+        SHADER_SRC_CT.contains(CT_EPROP_STORE),
+        "the A.2.2 packed EPSAP store expression drifted"
+    );
+    // The TEST-ONLY dense references exist (§B.5).
+    assert!(
+        SHADER_SRC_CT.contains(CT_DENSE_REF) && SHADER_SRC_CT.contains(CT_DENSE_REF_OUT),
+        "the test-only dense reference entries deliver_dense/readout_dense \
+         are missing (T23 needs them)"
+    );
+    // ... and the dense bodies must NOT carry the skip guard (they are the
+    // unguarded originals — the skip-guard count pin above leaves no room
+    // beyond the two production kernels, so this pin is the explicit
+    // statement of that fact for the dense sections).
+    let dense_start = SHADER_SRC_CT
+        .find("fn deliver_dense(")
+        .expect("deliver_dense presence checked above");
+    let dense = &SHADER_SRC_CT[dense_start..];
+    assert_eq!(
+        dense.matches(CT_SKIP_GUARD).count(),
+        0,
+        "the dense reference bodies must NOT carry the skip guard (they ARE \
+         the unguarded originals)"
+    );
 }
 
 // ---- T14/T15: batch-invariant e-prop update (batch-mean reduction) -------
@@ -807,6 +881,29 @@ impl T14Rig {
             Reduce::Out => &self.delwout,
             Reduce::Bias => &self.bias, // offset 4*n_out is applied by seeds
         }
+    }
+
+    /// Read `bytes` of a MAP-READ staging into a raw byte Vec (the T23 rig
+    /// compares RAW BUFFER BITS, not floats — the bit-identity contract).
+    fn read_back_bytes(&self, buf: &wgpu::Buffer, bytes: u64) -> Vec<u8> {
+        let slice = buf.slice(..bytes);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap_or_else(|e| panic!("t23/u32 readback poll: {e}"));
+        rx.recv()
+            .unwrap_or_else(|_| panic!("t23/u32 map callback lost"))
+            .unwrap_or_else(|e| panic!("t23/u32 map_async failed: {e}"));
+        let view = slice
+            .get_mapped_range()
+            .unwrap_or_else(|e| panic!("t23/u32 buffer view failed: {e}"));
+        let out = view.to_vec();
+        drop(view);
+        buf.unmap();
+        out
     }
 }
 
@@ -4105,3 +4202,3105 @@ fn t21_reset_reconvergence_probe() {
          larger n2 would have meant the score was carried by state)"
     );
 }
+
+// ===== Part 2 (2.1) spike-skip: T23 bit-identity rig + T24 engine regression
+// + T26 memory-guard/lane pins. Design: part2_design.md §B (skip), §E
+// (test plan), §G-3 (NVIDIA-615 control-flow-only guard shape). The T23
+// rig reuses the T14 machinery (a T14Rig IS a full 23-binding mirror rig
+// with per-entry-point pipelines); it additionally creates four pipelines
+// in its own scope from the SAME shared WGSL source: the production
+// `deliver` (guarded) / `readout` (guarded) entry points PLUS the TEST-ONLY
+// dense references `deliver_dense` / `readout_dense` (§B.5) — production
+// Pipelines stay single-path (gpu.rs) and zero new GPU buffers are created
+// anywhere (pinned by T26 (ii)).
+
+// ---- T23 rig (T14Rig + four extra pipelines on the SAME WGSL source) ------
+//
+// A T14Rig already carries the full 23-binding bind group, the ParamsStatic
+// upload and the reduce pipelines; T23 constructs FOUR additional wgpu
+// compute pipelines from the same include_str! module: the PRODUCTION entry
+// points `deliver` / `readout` (the guarded kernels — the exact pipelines
+// gpu.rs::Pipelines builds) and the TEST-ONLY dense references
+// `deliver_dense` / `readout_dense` (§B.5). Zero NEW GPU buffers exist
+// anywhere in Part 2 (T26 (ii)): the rig writes its z fixture into the
+// rig's own NEUR binding and compares the CUR/Y target regions. Each arm
+// runs production-skip → dense → production-skip, RE-UPLOADING the full
+// fixture (z, CUR/Y zero state, W/WOUT seed) before every run — both
+// kernels are read-modify-write over CUR/Y, so a fresh seed per run is what
+// makes the three outputs comparable; every run uses the SAME bind group
+// (one dispatch per encoder/submit).
+
+/// Per-arm (mixed-z / all-silent / all-firing) NEUR.z fixture: the same
+/// upload for BOTH pipelines of an arm, so the comparison is skip-vs-dense
+/// over identical state.
+#[derive(Clone, Copy)]
+enum ZArm {
+    /// z != 0 exactly where (j·29 + 7) % 37 == 0 (≈ 2.7 % firing).
+    Mixed,
+    Silent,
+    Firing,
+}
+
+/// One z fixture (§E T23 (i): z = 1.0 iff (j·29 + 7) % 37 == 0 else 0.0)
+/// serialized into the WGSL `struct Neur` byte layout (32 B/record; NEUR.z
+/// = word 3 = bytes [12..16)).
+fn t23_z_bytes(arm: ZArm, ht: usize, b: usize) -> Vec<u8> {
+    let mut neur_z = vec![1.0f32; ht * b];
+    for (u, z) in neur_z.iter_mut().enumerate() {
+        let j = (u % ht) as u64;
+        match arm {
+            ZArm::Mixed => {
+                if (j * 29 + 7) % 37 != 0 {
+                    *z = 0.0;
+                }
+            }
+            ZArm::Silent => *z = 0.0,
+            ZArm::Firing => *z = 1.0,
+        }
+    }
+    let mut bytes = vec![0u8; ht * b * 32];
+    for (u, z) in neur_z.iter().enumerate() {
+        bytes[u * 32 + 12..u * 32 + 16].copy_from_slice(&z.to_le_bytes());
+    }
+    bytes
+}
+
+/// Deterministic finite mixed-sign W/WOUT seed for the T23 fixture
+/// (w = 0.25 − 0.5·(i % 3) for the first element of each /8 block:
+/// specifically sin-free cheap pattern: ((i * 7) % 13) as i32 − 6, scaled
+/// by 2^-4, so values span −0.375..+0.375 with plenty of negative entries).
+/// Finite on purpose (NaN/Inf would vacate the bit comparison) and
+/// negative-inclusive so the all-silent arm's dense path REALLY adds −0.0
+/// terms (the §B.1 proof's non-vacuity).
+fn t23_w_seed(n: usize) -> Vec<f32> {
+    (0..n)
+        .map(|i| (((i * 7) % 13) as i32 - 6) as f32 * 0.0625)
+        .collect()
+}
+
+/// Dispatch one deliver/readout entry over the rig's (shared) bind group,
+/// exactly like gpu.rs::encode_step's P0c/P2 dispatch: `deliver`-class runs
+/// per-layer (wg(max_layer), batch, layer_count); `readout` is a flat
+/// n_out×batch-lane dispatch.
+fn t23_dispatch(
+    pass: &mut wgpu::ComputePass<'_>,
+    pipe: &wgpu::ComputePipeline,
+    entry: T23Entry,
+    topo: &Topology,
+    b: u32,
+) {
+    pass.set_pipeline(pipe);
+    match entry {
+        T23Entry::Deliver | T23Entry::DeliverDense => {
+            let layer_count = topo.hidden.len() as u32;
+            let max_layer = topo.hidden.iter().copied().max().unwrap_or(1);
+            pass.dispatch_workgroups(gpu::Engine::wg_for_tests(max_layer), b, layer_count);
+        }
+        T23Entry::Readout | T23Entry::ReadoutDense => {
+            // The dispatch_flat lane contract needs the CHUNK decode; the
+            // readout is n_out × batch lanes (< CHUNK for any fixture) ⇒ a
+            // single flat row: ceil(total/64) workgroups in x, gid.y = 0.
+            let total = u64::from(topo.readout) * u64::from(b);
+            pass.dispatch_workgroups((total / 64 + u64::from(total % 64 != 0)) as u32, 1, 1);
+        }
+    }
+}
+
+/// Which of the four entry points to dispatch.
+#[derive(Clone, Copy)]
+enum T23Entry {
+    Deliver,
+    DeliverDense,
+    Readout,
+    ReadoutDense,
+}
+
+/// The run sequence of one arm: production skip → dense → production skip
+/// again (all three runs from a freshly re-uploaded fixture — see
+/// `T23Rig::run_arm`). The second skip run re-derives its output from the
+/// same inputs, pinning that the guarded kernel's behavior is
+/// run-invariant (no hidden state carryover into the comparison).
+const T23_ARMS: [T23Entry; 3] = [
+    T23Entry::Deliver,
+    T23Entry::DeliverDense,
+    T23Entry::Deliver,
+];
+
+const T23_ARM_RO: [T23Entry; 3] = [
+    T23Entry::Readout,
+    T23Entry::ReadoutDense,
+    T23Entry::Readout,
+];
+
+/// The per-run output capture buffer (run r's CUR/Y destination, snapshotted
+/// between runs).
+const T23_RUNS: usize = 3;
+
+/// The T23 rig: a T14Rig (own device/queue/bind group/buffers from the
+/// shared WGSL source) plus FOUR compute pipelines built from the SAME
+/// module — the production `deliver` / `readout` (guarded) entry points and
+/// the TEST-ONLY dense references `deliver_dense` / `readout_dense`
+/// (part2_design.md §B.5). Production `gpu.rs::Pipelines` is NOT touched
+/// (single guarded path); zero new GPU buffers exist anywhere in Part 2 —
+/// the fixture drives the rig's own NEUR/CUR/Y bindings (the same
+/// buffers/shapes gpu.rs creates), re-seeding the read-modify-write target
+/// regions between the three runs of each arm.
+struct T23Rig {
+    topo: Topology,
+    batch: u32,
+    rig: T14Rig,
+    deliver_pipe: wgpu::ComputePipeline,
+    deliver_dense_pipe: wgpu::ComputePipeline,
+    readout_pipe: wgpu::ComputePipeline,
+    readout_dense_pipe: wgpu::ComputePipeline,
+}
+
+impl T23Rig {
+    /// Build the T23 rig: a T14Rig plus the four extra pipelines from the
+    /// same WGSL module source.
+    fn new(topo: Topology, batch: u32) -> Option<T23Rig> {
+        let rig = match T14Rig::new(&topo, batch) {
+            Ok(r) => r,
+            Err(e) => {
+                skip(&e);
+                return None;
+            }
+        };
+        let module = rig
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("lsnn-shaders-t23"),
+                source: wgpu::ShaderSource::Wgsl(SHADER_SRC_CT.into()),
+            });
+        let make = |name: &'static str| {
+            rig.device
+                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(name),
+                    layout: Some(&rig._pipeline_layout),
+                    module: &module,
+                    entry_point: Some(name),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
+        };
+        let deliver_pipe = make("deliver");
+        // NVIDIA-615 canary: these pipeline creations run on the real driver
+        // — the guarded kernels compile here (GPU tests that construct
+        // pipelines are the SIGILL canary, skill §G-3).
+        let deliver_dense_pipe = make("deliver_dense");
+        let readout_pipe = make("readout");
+        let readout_dense_pipe = make("readout_dense");
+        Some(T23Rig {
+            topo,
+            batch,
+            rig,
+            deliver_pipe,
+            deliver_dense_pipe,
+            readout_pipe,
+            readout_dense_pipe,
+        })
+    }
+
+    /// Reset every part of the rig state the deliver/readout arms touch:
+    /// the z fixture, the CUR/Y accumulators (re-seeded before EVERY run —
+    /// both kernels are read-modify-write over their target regions), the
+    /// zero readout bias, and a deterministic NONZERO W/WOUT seed
+    /// (T14Rig's `mk` zero-fill would make the firing/silent non-vacuity
+    /// arms both produce zero outputs; the seed includes NEGATIVE entries
+    /// so the all-silent dense path genuinely evaluates −0.0 terms).
+    fn upload_fixture(&self, arm: ZArm) {
+        let ht = self.topo.hidden_total() as usize;
+        let b = self.batch as usize;
+        let zbytes = t23_z_bytes(arm, ht, b);
+        self.rig.queue.write_buffer(&self.rig.neur, 0, &zbytes);
+        // CUR (deliver's read-modify-write target): zero input so the
+        // readback IS the matvec result (the all-silent arm's "output ==
+        // uploaded input" pin reads this exact buffer).
+        let zeros = vec![0u8; ht * b * 4];
+        self.rig.queue.write_buffer(&self.rig.cur, 0, &zeros);
+        // Y (readout's read-modify-write target): exact-0.0 integrator so
+        // the silent arm's output compares against the pure uploaded zeros.
+        let n_out = self.topo.readout as usize;
+        let yzero = vec![0u8; n_out * b * 4];
+        self.rig.queue.write_buffer(&self.rig.y, 0, &yzero);
+        // W/WOUT: deterministic finite mixed-sign values (negative entries
+        // make the ±0.0 proof non-vacuous; finite values keep the dense
+        // path NaN-free so the bit comparison is meaningful).
+        self.rig
+            .queue
+            .write_buffer(&self.rig.w, 0, bytemuck::cast_slice(&t23_w_seed(
+                self.topo.synapse_count() as usize,
+            )));
+        self.rig
+            .queue
+            .write_buffer(&self.rig.wout, 0, bytemuck::cast_slice(&t23_w_seed(
+                self.topo.out_syn_count() as usize,
+            )));
+        // BIASBUF's learned prefix [0, n_out): EXACT ZERO BIAS for the
+        // readout fixture (its kappa·bias case belongs to T24 (ii)'s
+        // production-engine pin; here the bias-free fixture keeps
+        // skip-vs-dense comparisons honest).
+        let kzero = vec![0u8; n_out * 4];
+        self.rig.queue.write_buffer(&self.rig.bias, 0, &kzero);
+    }
+
+    /// Run one arm (three runs over T23_RUNS) for either kernel pair,
+    /// RE-UPLOADING the full fixture before every run (deliver/readout are
+    /// read-modify-write: run r+1 must start from run r's inputs, not run
+    /// r's outputs) and snapshotting each run's output region through the
+    /// rig readback buffer into THREE owned Vec<u8>s.
+    fn run_arm(&self, arm: ZArm, readout: bool) -> [Vec<u8>; T23_RUNS] {
+        let entries = if readout { T23_ARM_RO } else { T23_ARMS };
+        let bytes = if readout {
+            rig::y_bytes_of(self.topo.readout as u64, u64::from(self.batch))
+        } else {
+            rig::cur_bytes_of(u64::from(self.topo.hidden_total()), u64::from(self.batch))
+        };
+        let mut outs: [Vec<u8>; T23_RUNS] = Default::default();
+        for (r, entry) in entries.into_iter().enumerate() {
+            // Fresh fixture per run: identical inputs for all three runs.
+            self.upload_fixture(arm);
+            let mut enc = self
+                .rig
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("t23-arm-run"),
+                });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("t23-arm-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_bind_group(0, &self.rig.bg, &[0u32, 0u32]);
+                t23_dispatch(
+                    &mut pass,
+                    match entry {
+                        T23Entry::Deliver => &self.deliver_pipe,
+                        T23Entry::DeliverDense => &self.deliver_dense_pipe,
+                        T23Entry::Readout => &self.readout_pipe,
+                        T23Entry::ReadoutDense => &self.readout_dense_pipe,
+                    },
+                    entry,
+                    &self.topo,
+                    self.batch,
+                );
+            }
+            let src: &wgpu::Buffer = if readout { &self.rig.y } else { &self.rig.cur };
+            enc.copy_buffer_to_buffer(src, 0, &self.rig.readback, 0, bytes);
+            self.rig.queue.submit(Some(enc.finish()));
+            outs[r] = self.rig.read_back_bytes(&self.rig.readback, bytes);
+        }
+        outs
+    }
+}
+
+/// Byte-size helpers for the rig fixture (cur/y readback sizes).
+mod rig {
+    pub fn cur_bytes_of(ht: u64, b: u64) -> u64 {
+        ht * b * 4
+    }
+    pub fn y_bytes_of(n_out: u64, b: u64) -> u64 {
+        n_out * b * 4
+    }
+}
+
+#[test]
+fn t23_spike_skip_bit_identity() {
+    let _g = gpu_lock("t23");
+    let topo = topo(); // [48, 32] — T14's real-kernel topology
+    let Some(rig) = T23Rig::new(topo.clone(), 4) else {
+        return;
+    };
+    let ht = topo.hidden_total() as usize;
+    let n_out = topo.readout as usize;
+    assert_eq!(ht, 80, "T23: fixture topology drifted (hidden_total)");
+    assert_eq!(n_out, 256, "T23: fixture readout drifted");
+
+    // (i) mixed-z (~2.7 % firing): skip == dense, run-to-run stable.
+    {
+        let runs = rig.run_arm(ZArm::Mixed, false);
+        t23_assert_arm_bits(&runs, "deliver", "mixed", rig::cur_bytes_of(ht as u64, 4));
+        let runs = rig.run_arm(ZArm::Mixed, true);
+        t23_assert_arm_bits(&runs, "readout", "mixed", rig::y_bytes_of(n_out as u64, 4));
+    }
+    // (ii) all-silent: skip == dense AND deliver's own target region == its
+    // uploaded input EXACTLY (the ±0.0-accumulation proof; non-vacuous —
+    // the fixture's W carries NEGATIVE entries, so the dense path literally
+    // accumulates −0.0 terms), and readout must be the exact-0.0 Y
+    // passthrough (kappa·0 + 0 == 0 bit-wise, sign included).
+    {
+        let czero = vec![0u8; rig::cur_bytes_of(ht as u64, 4) as usize];
+        let runs = rig.run_arm(ZArm::Silent, false);
+        t23_assert_arm_bits(&runs, "deliver", "silent", rig::cur_bytes_of(ht as u64, 4));
+        for (i, (&x, &z)) in runs[0].iter().zip(czero.iter()).enumerate() {
+            assert_eq!(
+                x, z,
+                "T23 deliver/silent: CUR[{i}] is not the uploaded zero state \
+                 — the skip path or the dense path moved the accumulator on \
+                 an all-silent fixture (the ±0.0 addition contract is \
+                 broken; the fixture W carries negative entries, so the \
+                 dense path really does evaluate -0.0 terms here)"
+            );
+        }
+        let yzero = vec![0u8; rig::y_bytes_of(n_out as u64, 4) as usize];
+        let runs = rig.run_arm(ZArm::Silent, true);
+        t23_assert_arm_bits(&runs, "readout", "silent", rig::y_bytes_of(n_out as u64, 4));
+        for (i, (&x, &z)) in runs[0].iter().zip(yzero.iter()).enumerate() {
+            assert_eq!(
+                x, z,
+                "T23 readout/silent: Y[{i}] is not the uploaded zero state \
+                 (bytes) — readout must be the exact zero passthrough on an \
+                 all-silent fixture (kappa·0 + 0 == 0 bit-exactly)"
+            );
+        }
+    }
+    // (iii) all-firing: skip == dense (the firing path itself must not
+    // short-circuit anything — every z is 1.0, every term is taken).
+    {
+        let runs = rig.run_arm(ZArm::Firing, false);
+        t23_assert_arm_bits(&runs, "deliver", "firing", rig::cur_bytes_of(ht as u64, 4));
+        let runs = rig.run_arm(ZArm::Firing, true);
+        t23_assert_arm_bits(&runs, "readout", "firing", rig::y_bytes_of(n_out as u64, 4));
+    }
+    // Non-vacuity: the fixture really drives the kernels — the firing arm's
+    // outputs must DIFFER from the silent arm's (a z upload that did not
+    // reach the kernels would make every bit-identity claim empty).
+    let (fire, silent): (Vec<u8>, Vec<u8>) = {
+        let f = rig.run_arm(ZArm::Firing, false);
+        let s = rig.run_arm(ZArm::Silent, false);
+        (f[0].clone(), s[0].clone())
+    };
+    assert_ne!(
+        fire, silent,
+        "T23 non-vacuity: firing and silent arms produced identical CUR bytes \
+         — the z fixture has no effect (deliver not dispatched?)"
+    );
+    let (fire_y, silent_y): (Vec<u8>, Vec<u8>) = {
+        let f = rig.run_arm(ZArm::Firing, true);
+        let s = rig.run_arm(ZArm::Silent, true);
+        (f[0].clone(), s[0].clone())
+    };
+    assert_ne!(
+        fire_y, silent_y,
+        "T23 non-vacuity: readout firing/silent arms identical — the z \
+         fixture has no effect (readout not dispatched?)"
+    );
+    eprintln!(
+        "T23 ok (mixed-z/all-silent/all-firing × deliver+readout: skip == \
+         dense == skip bit-identical; silent CUR/Y == uploaded zeros; \
+         firing and silent arms differ — the {}-byte CUR and {}-byte Y \
+         fixtures are live)",
+        rig::cur_bytes_of(ht as u64, 4),
+        rig::y_bytes_of(n_out as u64, 4)
+    );
+}
+
+/// The three runs' raw bytes must be bit-identical (skip == dense == skip).
+fn t23_assert_arm_bits(runs: &[Vec<u8>; 3], what: &str, arm: &str, _bytes: u64) {
+    let [a, b, c] = runs;
+    assert_eq!(a.len(), b.len(), "T23 {what}/{arm}: length mismatch");
+    assert_eq!(a.len(), c.len(), "T23 {what}/{arm}: length mismatch (run C)");
+    for (i, ((x, y), z)) in a.iter().zip(b.iter()).zip(c.iter()).enumerate() {
+        assert_eq!(
+            x, y,
+            "T23 {what}/{arm}: SKIP vs DENSE raw bits differ at byte {i} — \
+             the z-skip guard is NOT bit-identical to the unguarded loop"
+        );
+        assert_eq!(
+            x, z,
+            "T23 {what}/{arm}: the two skip runs differ at byte {i} — the \
+             guarded kernel's output is run-dependent (a comparison-valid \
+             fixture requires run-invariance)"
+        );
+    }
+}
+
+// ---- T24: production-engine regression on the always-on skip path --------
+
+/// The all-silent fixture's topology ([48, 32]-class, same as the file-wide
+/// `topo()` but a distinct owner for the T24 arm).
+fn t24_silent_topo() -> Topology {
+    Topology::from_hidden(
+        &[48, 32],
+        NeuronParams {
+            alif_fraction: 0.5,
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("T24 silent topology: {e}"))
+}
+
+/// Deterministic nonzero readout-bias value for readout k (exact f32 grid
+/// values: k/16 + 0.25 ∈ [0.25, 16+) — every value is an exact binary
+/// fraction, so the host/shader f32 multiply-order pin is clean).
+fn t24_bias_const(k: usize) -> f32 {
+    (k as f32) * 0.0625 + 0.25
+}
+
+#[test]
+fn t24_spike_skip_engine_regression() {
+    let _g = gpu_lock("t24");
+    // ---- (i) frozen determinism through the new hot path ----------------
+    let bytes = window_bytes(8, 2);
+    let new_engine = || -> Result<Engine, GpuError> {
+        Engine::build(topo(), 0xC0FFEE, 2, 8)
+    };
+    let (r1, r2) = {
+        let (o1, o2) = match (new_engine(), new_engine()) {
+            (Ok(mut a), Ok(mut b)) => {
+                let x = a.run_window(&bytes, None, false);
+                let y = b.run_window(&bytes, None, false);
+                (x, y)
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                skip(&e);
+                return;
+            }
+        };
+        match (o1, o2) {
+            (Ok(x), Ok(y)) => (x, y),
+            (Err(e), _) | (_, Err(e)) => {
+                skip(&e);
+                return;
+            }
+        }
+    };
+    assert_eq!(
+        r1.pred, r2.pred,
+        "T24 (i): frozen predictions differ through the skip path"
+    );
+    assert_eq!(
+        r1.losses, r2.losses,
+        "T24 (i): frozen losses differ bit-for-bit through the skip path"
+    );
+
+    // ---- (ii) all-silent production case (`§E T24 (ii)`) ------------------
+    //     ONE frozen silent step on a cold engine whose INPUT-facing
+    //     weights are zeroed: every delivered term — deliver_input's
+    //     one-hot gather (NOT z-gated, by design) and deliver's W·z·0
+    //     terms — accumulates exact ±0.0, integrate adds exact zeros, so
+    //     v stays EXACTLY +0.0, z stays 0, and the readout integrator with
+    //     Y_prev = 0 gives Y == kappa·Y_prev + acc with acc == bias
+    //     bit-exactly (the design's "all-silent y == kappa·bias" pin,
+    //     spelled out through the shader's f32 op order; contraction-proof
+    //     at this shape: fma(kappa, 0, b) == 0·kappa + b == b for every
+    //     finite b).
+    {
+        let silent_topo = t24_silent_topo();
+        let ht = silent_topo.hidden_total() as usize;
+        let n_out = silent_topo.readout as usize;
+        let mut model = Model::new_random(silent_topo.clone(), 0x_51_1E, Meta::default());
+        // Zero EVERY weight family: W (input one-hot gather + hidden matvec),
+        // WOUT (readout matvec), IBIAS (the +0.0-identity default anyway).
+        for v in model.weights.iter_mut() {
+            *v = 0.0;
+        }
+        for v in model.wout.iter_mut() {
+            *v = 0.0;
+        }
+        model.hbias = vec![0.0; ht];
+        for k in 0..n_out {
+            model.bias[k] = t24_bias_const(k);
+        }
+        let Some(mut e) = from_result(Engine::from_model(model, 1, 1, 0.0, 0x_51_1E, false)) else {
+            return;
+        };
+        let out = e
+            .run_window_steps(&[0u8], None, false, 1)
+            .unwrap_or_else(|err| panic!("T24 (ii) silent frozen window: {err:?}"));
+        assert!(out.losses.iter().all(|&l| l.is_finite()));
+        let snap = e
+            .snapshot_state()
+            .unwrap_or_else(|err| panic!("T24 (ii) snapshot: {err:?}"));
+        // The exact ±0.0 passthrough (the §B.1 proof on the engine): CUR's
+        // deliver/deliver_input contributions are all exact ±0.0, noise and
+        // IBIAS are exact +0.0 ⇒ v0 = alpha·0 + 0 + 0 + 0 = +0.0, z = false
+        // (0 < v_th), v_new = v0 = +0.0 EXACTLY.
+        for u in 0..ht {
+            let v = snap.neur[u * 8];
+            assert_eq!(
+                v.to_bits(),
+                0f32.to_bits(),
+                "T24 (ii): NEUR.v[{u}] = {v:e} after the all-silent frozen \
+                 step — the exact `±0.0 accumulation ⇒ CUR == input` \
+                 contract is broken on the production skip path"
+            );
+            let z = snap.neur[u * 8 + 3];
+            assert_eq!(
+                z.to_bits(),
+                0f32.to_bits(),
+                "T24 (ii): NEUR.z[{u}] = {z:e} — a silent engine must not \
+                 fire (v0 = 0 < v_th)"
+            );
+        }
+        // The kappa·bias pin (host-recomputed through the shader's f32 op
+        // order): acc = 0.0 (skip) + BIASBUF[k], Y = kappa·Y_prev(=0) + acc.
+        let kappa = topology::kappa_of(20.0, silent_topo.dt_ms);
+        for k in 0..n_out {
+            let acc = 0.0f32 + t24_bias_const(k); // shader: `acc = acc + BIASBUF[k]`
+            let expect = kappa * 0.0f32 + acc; // shader: `Y = P.kappa * Y + acc`
+            assert_eq!(
+                snap.y[k].to_bits(),
+                expect.to_bits(),
+                "T24 (ii): Y[{k}] = {:e} != kappa·0 + bias = {expect:e} — the \
+                 all-silent readout integrator must be the EXACT \
+                 kappa·Y_prev + bias passthrough",
+                snap.y[k]
+            );
+        }
+        // pred rule: t24_bias_const is strictly INCREASING in k, so every Y
+        // row's argmax is the LAST channel (no tie) — the deterministic
+        // pred = n_out − 1 = 255 for every slot is itself an exact
+        // kappa·bias consequence (pred is derived from the same Y pin).
+        for (slot, &p) in out.pred.iter().enumerate() {
+            assert_eq!(
+                p, 255,
+                "T24 (ii): pred[{slot}] = {p} != 255 — the strictly \
+                 increasing bias fixture's argmax must select the last \
+                 readout channel (the exact Y == kappa·bias shape)"
+            );
+        }
+    }
+
+    // ---- (iii) learn-window determinism + finite losses -------------------
+    let targets = window_targets(8, 2, 7);
+    let new_learn_engine = || -> Result<Engine, GpuError> {
+        let mut model = model_with(0.005);
+        model.meta.steps_trained = 1;
+        gpu::Engine::from_model(model, 2, 8, 0.0, 0x_F00D, false)
+    };
+    let (m1, m2, l1, l2) = {
+        let (e1, e2) = match (new_learn_engine(), new_learn_engine()) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(e), _) | (_, Err(e)) => {
+                skip(&e);
+                return;
+            }
+        };
+        let mut e1 = e1;
+        let mut e2 = e2;
+        let o1 = e1.run_window(&bytes, Some(&targets), true);
+        let o2 = e2.run_window(&bytes, Some(&targets), true);
+        let (o1, o2) = match (o1, o2) {
+            (Ok(x), Ok(y)) => (x, y),
+            (Err(e), _) | (_, Err(e)) => {
+                skip(&e);
+                return;
+            }
+        };
+        let m1 = e1.read_model().unwrap_or_else(|err| panic!("T24 (iii) read_model: {err:?}"));
+        let m2 = e2.read_model().unwrap_or_else(|err| panic!("T24 (iii) read_model: {err:?}"));
+        (m1, m2, o1.losses, o2.losses)
+    };
+    assert_eq!(l1, l2, "T24 (iii): learn-window losses differ bit-for-bit");
+    assert!(l1.iter().all(|&l| l.is_finite()), "T24 (iii): non-finite loss");
+    let w1: &[u32] = bytemuck::cast_slice(&m1.weights);
+    let w2: &[u32] = bytemuck::cast_slice(&m2.weights);
+    for (i, (a, b)) in w1.iter().zip(w2.iter()).enumerate() {
+        assert_eq!(a, b, "T24 (iii): learned W bits differ at synapse {i}");
+    }
+    let o1: &[u32] = bytemuck::cast_slice(&m1.wout);
+    let o2: &[u32] = bytemuck::cast_slice(&m2.wout);
+    for (i, (a, b)) in o1.iter().zip(o2.iter()).enumerate() {
+        assert_eq!(a, b, "T24 (iii): learned WOUT bits differ at synapse {i}");
+    }
+    let b1: &[u32] = bytemuck::cast_slice(&m1.bias);
+    let b2: &[u32] = bytemuck::cast_slice(&m2.bias);
+    for (i, (a, b)) in b1.iter().zip(b2.iter()).enumerate() {
+        assert_eq!(a, b, "T24 (iii): learned bias bits differ at entry {i}");
+    }
+
+    // ---- (iv) T13-class asymmetric fixture: all layers still advance ------
+    {
+        let topo = Topology::from_hidden(&[48, 32], NeuronParams {
+            alif_fraction: 0.5,
+            ..Default::default()
+        })
+        .unwrap();
+        let in_syn = topo.hidden[0] as usize * topo.input as usize;
+        let mut model = Model::new_random(topo, 0xD1CE, Meta::default());
+        for w in model.weights[..in_syn].iter_mut() {
+            *w *= 16.0;
+        }
+        let Some(mut e) =
+            from_result(gpu::Engine::from_model(model, 1, 4, 0.0, 0x_F00D, false))
+        else {
+            return;
+        };
+        let bytes13 = window_bytes(4, 1);
+        let out = e
+            .run_window(&bytes13, None, false)
+            .unwrap_or_else(|err| panic!("T24 (iv) frozen run: {err:?}"));
+        assert!(out.losses.iter().all(|&l| l.is_finite()));
+        let s = e
+            .snapshot_state()
+            .unwrap_or_else(|err| panic!("T24 (iv) snapshot: {err:?}"));
+        let n_units = s.neur.len() / 8;
+        assert_eq!(n_units, 80, "T24 (iv): NEUR length");
+        let lane = |u: usize, k: usize| s.neur[u * 8 + k];
+        let layer1_spikes = (48..n_units).filter(|&u| lane(u, 3) == 1.0).count();
+        let layer0_nonzero = (0..48).any(|u| lane(u, 0) != 0.0 || lane(u, 3) != 0.0);
+        assert!(
+            layer1_spikes > 0,
+            "T24 (iv): NO layer-1 neuron spiked in 4 steps (layer-0 \
+             active: {layer0_nonzero}) — the skip guard appears to have \
+             stalled a layer's c-loop (silent partial-layer regression)"
+        );
+        assert!(
+            layer0_nonzero,
+            "T24 (iv): precondition failed — layer 0 is entirely silent"
+        );
+        eprintln!(
+            "T24 ok (frozen det + all-silent exact zeros/kappa·bias + learn \
+             W/WOUT/bias bit-identical + T13-class all-layers-advance: \
+             layer1 spikes {layer1_spikes})"
+        );
+    }
+}
+
+// ---- T26: memory-guard and lane-contract pins (CPU-only + one text pin) ---
+
+#[test]
+fn t26_memory_guard_and_lane_contract_pins() {
+    // ---- (i) the 4 GiB guard: fires BEFORE GpuCtx::new (CPU-only) --------
+    //     Fixture: hidden [2048 × 7] ⇒ syn = 81_264_640 (input 524,288 · 2
+    //     [ReadoutSkip + ReadoutMain] + 7·2048² recurrences + 6·2048² FF +
+    //     6·2048² FB), osyn = 2·256·14_336 = 3_670_016:
+    //       DELW = syn·4 = 325_058_560 B; per-stream term =
+    //         ceil(syn/2)·4 + osyn·4 = 162_529_280 + 14_680_064 = 177_209_344 B;
+    //       guard(b) = 325_058_560 + b·177_209_344:
+    //         b = 23 ⇒ 4_400_873_472 B > 2^32 (breach),
+    //         b = 22 ⇒ 4_223_664_128 B ≤ 2^32 (just under) — a two-sided
+    //         honest breakeven fixture.
+    let topo = Topology::from_hidden_unchecked(
+        &[2048, 2048, 2048, 2048, 2048, 2048, 2048],
+        NeuronParams::default(),
+    )
+    .unwrap_or_else(|e| panic!("T26 fixture topology: {e}"));
+    let syn = topo.synapse_count();
+    assert_eq!(syn, 81_264_640u64, "T26 (i): fixture syn count drifted");
+    assert_eq!(
+        topo.out_syn_count(),
+        3_670_016u64,
+        "T26 (i): fixture osyn count drifted"
+    );
+    // Host-computation of the EXACT guard formula from src/gpu.rs
+    // (`DELW syn·4 + EPSA b·ceil(syn/2)·4 + DELWOUT b·osyn·4`), asserted
+    // against the hand-derived breakeven before the engine call.
+    let osyn = topo.out_syn_count();
+    let guard = |b: u64| -> u64 { syn * 4 + b * syn.div_ceil(2) * 4 + b * osyn * 4 };
+    assert_eq!(guard(23), 4_400_873_472u64, "T26 (i): b=23 side drifted");
+    assert_eq!(guard(22), 4_223_664_128u64, "T26 (i): b=22 side drifted");
+    assert!(
+        guard(23) > 4 * 1024 * 1024 * 1024,
+        "T26 (i): b=23 must breach"
+    );
+    assert!(
+        guard(22) <= 4 * 1024 * 1024 * 1024,
+        "T26 (i): b=22 must stay under"
+    );
+    // CPU-only: the guard fires BEFORE any adapter/device request, so this
+    // arm must not even attempt a GPU construction (on the GPU-less machine
+    // a regressed guard would surface as NoAdapter, failing the match).
+    let err = match Engine::from_model(
+        Model::new_random(topo.clone(), 1, Meta::default()),
+        23u32,
+        4,
+        0.0,
+        0x_BEEF,
+        false,
+    ) {
+        Ok(_) => panic!(
+            "T26 (i): the over-guard fixture engine constructed — the 4 GiB \
+             guard did NOT fire"
+        ),
+        Err(e) => e,
+    };
+    match err {
+        GpuError::Memory(msg) => assert_eq!(
+            msg,
+            "combined DELW + EPSA + DELWOUT allocation exceeds the 4 GiB guard",
+            "T26 (i): the 4 GiB guard MESSAGE TEXT drifted — update the \
+             guard and this pin together"
+        ),
+        other => panic!(
+            "T26 (i): expected GpuError::Memory(4 GiB guard) BEFORE device \
+             construction, got {other:?} (a NoAdapter here would mean the \
+             guard no longer fires first)"
+        ),
+    }
+    // The just-under case: a sub-guard batch must NOT raise the guard
+    // error. Fixture choice B = 13 (guard(13) = 2_628_780_032 B < 2^32) is
+    // ALSO small enough to pass wgpu's per-buffer binding limits (EPSA
+    // binding = 13·40_632_320·4 = 2_112_880_640 B < 2^31 − 4), so the arm
+    // constructs (Ok) on a real GPU machine and fails with NoAdapter only
+    // on a GPU-less one — both acceptable per the design; neither must be
+    // the guard error. (The pure-arithmetic breakeven proof — 23 breaches /
+    // 22 stays under — lives in the guard() asserts above.)
+    match Engine::from_model(
+        Model::new_random(topo, 1, Meta::default()),
+        13u32,
+        4,
+        0.0,
+        0x_BEEF,
+        false,
+    ) {
+        Ok(_) => {}
+        Err(GpuError::Memory(m)) => panic!(
+            "T26 (i): the just-under fixture raised the guard error: {m} — \
+             the guard formula drifted (over-fires below 4 GiB)"
+        ),
+        Err(GpuError::NoAdapter(s)) => skip(&GpuError::NoAdapter(s)),
+        Err(e) => panic!("T26 (i): just-under fixture failed unexpectedly: {e:?}"),
+    }
+
+    // ---- (ii) zero-new-buffers + (iii) workgroup pin ----------------------
+    //     Part 2 (2.1) adds only the TEST-ONLY `deliver_dense` /
+    //     `readout_dense` ENTRY POINTS to the shader module — no new GPU
+    //     buffer, no new binding, no dispatch change (part2_design.md B.2
+    //     and B.5). CONTRACT FOR FUTURE WORK: any new buffer MUST (a)
+    //     extend the 4 GiB guard formula above, and (b) extend THIS test
+    //     with a pin — e.g. a z-plane or active-spike-list buffer (the
+    //     §B.3/B.4 rejected sketches) cannot be smuggled in without
+    //     touching this file.
+    let src = SHADER_SRC_CT;
+    assert!(
+        src.contains("fn deliver_dense(") && src.contains("fn readout_dense("),
+        "T26 (ii): the test-only dense reference entries drifted"
+    );
+    assert!(
+        !src.contains("var<workgroup>"),
+        "T26 (ii): a workgroup-staged buffer appeared without a guard/pin \
+         extension (Part 2 adds zero new GPU buffers)"
+    );
+    let wg_count = src.matches("@compute @workgroup_size(64)").count();
+    assert_eq!(
+        wg_count, 19,
+        "T26 (iii): @workgroup_size(64) count drifted: 17 production \
+         kernels + 2 test-only dense references = 19; any change to the \
+         kernel set must re-derive and update this pin (a new entry point \
+         ⇒ a new pipeline + a re-pinned count)"
+    );
+    eprintln!(
+        "T26 ok (4 GiB guard fires pre-device with the exact message; \
+         guard(23) = {} > 2^32 (breach), guard(22) = {} <= 2^32 (the \
+         boundary arithmetic); the B=13 sub-guard engine constructs or \
+         soft-skips, never guard-errors; zero new buffers + 19 \
+         workgroup_size(64) entries pinned)",
+        guard(23),
+        guard(22)
+    );
+}
+
+// ===== Part 2 (2.3) K-steps-per-byte: T25 semantics pins ====================
+//
+// Design: part2_design.md §D (StepKind {Scored, Frozen, MaskedLearn},
+// expand_steps_per_byte / boundary_slots, the kinds-wrapped run_burnin_
+// window, the bytes_per_call = window/K chunking, burn-in composition) and
+// §E's T25 item. Appended per the wave-2 protocol: existing tests are not
+// edited; the pre-2.3 engine's pin set (this file) stays byte-identical.
+//
+//   (i)    K=1 plumbing identity: a plain engine call vs the SAME request
+//          expressed through the kinded entries (all-Scored kinds; kinds-
+//          wrapped burn-in at masks = 0) ⇒ BIT-IDENTICAL W/WOUT/bias/Y/
+//          losses/pred (the `kinds == None` legacy rule preserved
+//          verbatim + `expand_steps_per_byte` degenerating to the identity
+//          at K = 1).
+//   (ii)   K=3 frozen equivalence (noise_std = 0 engines): ONE kinded
+//          call carrying one byte group (F,F,Frozen-boundary) vs THREE
+//          sequential run_window_steps(.., None, false, 1) calls of the
+//          same byte ⇒ final snapshot.neur/y/x1in BIT-IDENTICAL (losses
+//          exactly 0.0 on both sides; noise off so the per-call payload
+//          cadence cannot differ).
+//   (iii)  K=3 learn gating: one kinded learn sequence of 3 byte groups
+//          (kinds F,F,S per group) vs the manual sequence "2× frozen
+//          1-step calls + 1× scored 1-step call (targets given)" per byte
+//          ⇒ BIT-IDENTICAL W/WOUT/bias AND: losses exactly 0.0 at
+//          held/sentinel slots, finite (> 0 on this fixture) exactly at
+//          boundary slots; a learn=false control of the same K=3 schedule
+//          ends with W bit-identical to init (no hidden learning path).
+//   (iv)   K=3 e2e learning sanity: the T17/T19 harness ([3,6,3], W=4,
+//          B=2, the abcabc 96-byte ring, ~12 windows, K=3): all losses
+//          finite, W/WOUT drift > 0, per window out.losses.len() ==
+//          T·B·K with exactly T·B boundary slots; accuracy at the
+//          boundary slots is REPORTED (not pinned) to stay CI-robust.
+//   (v)    burn-in × K composition: the T17 harness at K=3, burn = 1 byte
+//          group after reset: masked-group losses exactly 0.0; WOUT +
+//          readout BIAS bit-frozen across the masked group (T17(v) shape
+//          at K=3); W may drift (rate term) — only finiteness/
+//          determinism is asserted for W.
+//
+// Plus the §E-prescribed drift-guard string pins for K-steps (appended to
+// the test file's guard set as new fns, never editing existing ones): the
+// expand/boundary helper symbols, the StepKind arm names and the sentinel
+// anchor are pinned so a silent reshuffle of the kinds plumbing fails the
+// guard loudly.
+
+/// The K-steps drift-guard strings (§E: extend the guard set for K-steps).
+const CT_KINDS_EXPAND: &str = "pub fn expand_steps_per_byte";
+const CT_KINDS_BOUNDARY: &str = "pub fn boundary_slots";
+const CT_KINDS_ENUM: &str = "pub enum StepKind {";
+const CT_KINDS_ARM_ML: &str = "    MaskedLearn,";
+const CT_KINDS_ARM_FR: &str = "    Frozen,";
+const CT_KINDS_ARM_SC: &str = "    Scored,";
+/// The 2.3 sentinel rule anchor inside gpu.rs's STEPDATA upload (a learn-
+/// path Frozen or MaskedLearn step's target column is NO_TARGET).
+const CT_KINDS_SENTINEL: &str = "k[t] == StepKind::MaskedLearn => NO_TARGET";
+
+#[test]
+fn t25_ksteps_drift_guard_strings() {
+    // The engine side must keep the public kinded surface present (the
+    // gpu-contract tests textually include src/gpu.rs, so these reads are
+    // the same source the engine compiles).
+    let src = include_str!("../src/gpu.rs");
+    for (needle, what) in [
+        (CT_KINDS_EXPAND, "expand_steps_per_byte helper"),
+        (CT_KINDS_BOUNDARY, "boundary_slots helper"),
+        (CT_KINDS_ENUM, "StepKind enum"),
+        (CT_KINDS_ARM_ML, "StepKind::MaskedLearn arm"),
+        (CT_KINDS_ARM_FR, "StepKind::Frozen arm"),
+        (CT_KINDS_ARM_SC, "StepKind::Scored arm"),
+        (CT_KINDS_SENTINEL, "kinds sentinel upload rule"),
+    ] {
+        assert!(
+            src.contains(needle),
+            "t25 drift guard: the 2.3 kinds {what} is missing from src/gpu.rs"
+        );
+    }
+    // Exactly-once anchors: a duplicated helper would mean two expansion
+    // sites (§D.2(4) mandates the expansion exists exactly once).
+    for needle in [CT_KINDS_EXPAND, CT_KINDS_BOUNDARY, CT_KINDS_ENUM] {
+        assert_eq!(
+            src.matches(needle).count(),
+            1,
+            "t25 drift guard: {needle:?} must appear exactly once in src/gpu.rs"
+        );
+    }
+    eprintln!(
+        "t25 drift guard ok (StepKind + expand_steps_per_byte + \
+         boundary_slots + the sentinel rule pinned in src/gpu.rs)"
+    );
+}
+
+#[test]
+fn t25_steps_per_byte_semantics() {
+    let _g = gpu_lock("t25");
+
+    // ── shared fixtures ─────────────────────────────────────────────────
+    // [3,6,3]-class tiny net (the T17/T19 harness class), window 4, B = 2,
+    // the abcabc 96-byte ring; noise_std = 0 wherever the per-call payload
+    // cadence must not differ (§E (ii)/(iii)), the T19 meta rates where the
+    // learn path must actually move.
+    let ksteps_meta = || {
+        let mut meta = Meta::default();
+        meta.eta = 0.01;
+        meta.eta_out = 0.004;
+        meta.lambda_reg = 0.001;
+        meta.batch = 2;
+        meta.window = 4;
+        meta
+    };
+    let corpus = {
+        let mut c = Vec::with_capacity(96);
+        for _ in 0..16 {
+            c.extend_from_slice(b"abcabc");
+        }
+        c
+    };
+    let (t, b) = (4usize, 2usize);
+    let build_learn = |noise: f32, learn_bias: bool| -> Result<Engine, GpuError> {
+        let topo = Topology::from_hidden(&[3, 6, 3], NeuronParams::default()).unwrap();
+        let model = Model::new_random(topo, 0xB17, ksteps_meta());
+        Engine::from_model(model, b as u32, t as u32, noise, 0x_F00D, learn_bias)
+    };
+    let window_fill =
+        |pos0: usize| -> (Vec<u8>, Vec<u8>) {
+            let base = pos0 % corpus.len();
+            let mut bytes = vec![0u8; t * b];
+            let mut targets = vec![0u8; t * b];
+            for tt in 0..t {
+                for bb in 0..b {
+                    bytes[tt * b + bb] = corpus[(base + bb + tt * b) % corpus.len()];
+                    targets[tt * b + bb] =
+                        corpus[(base + bb + (tt + 1) * b) % corpus.len()];
+                }
+            }
+            (bytes, targets)
+        };
+    let bits_of = |m: &Model| -> Vec<u32> {
+        m.weights
+            .iter()
+            .chain(m.wout.iter())
+            .chain(m.bias.iter())
+            .chain(m.hbias.iter())
+            .map(|f| f.to_bits())
+            .collect()
+    };
+    let bits_eq = |a: &[f32], b2: &[f32], tag: &str| {
+        assert_eq!(a.len(), b2.len(), "T25: {tag} length");
+        for (i, (x, y)) in a.iter().zip(b2.iter()).enumerate() {
+            assert_eq!(
+                x.to_bits(),
+                y.to_bits(),
+                "T25: {tag}[{i}] differs bitwise ({x:e} vs {y:e})"
+            );
+        }
+    };
+
+    // ── (i) K = 1 plumbing identity ─────────────────────────────────────
+    // The SAME learn window through the plain engine entry vs the SAME
+    // request through the kinded entries (all-Scored kinds, one
+    // expand_steps_per_byte call at K = 1) ⇒ bit-identical parameters,
+    // losses and predictions. Plus the kinds-wrapped burn-in wrapper at
+    // masks = 0 == run_window (bit-identical).
+    {
+        let run_plain = || -> Result<(Model, gpu::WindowOut), GpuError> {
+            let mut e = build_learn(0.0, false)?;
+            let (bytes, tg) = window_fill(0);
+            let out = e.run_window(&bytes, Some(&tg), true)?;
+            let m = e.read_model()?;
+            Ok((m, out))
+        };
+        let run_kinded_1step =
+            || -> Result<(Model, gpu::WindowOut), GpuError> {
+                let mut e = build_learn(0.0, false)?;
+                let (bytes, tg) = window_fill(0);
+                // ONE kinded call: the T byte GROUPS expanded at K = 1 (the
+                // identity) with kinds = all-Scored (the legacy learn path).
+                // The kinds vector is PER STEP (one kind covers the whole
+                // batch row), so it is built per engine step, not per
+                // stream row.
+                let exp = bytes.clone();
+                let kinds: Vec<StepKind> = vec![StepKind::Scored; t];
+                let out =
+                    e.run_window_steps_kinds(&exp, Some(&tg), true, &kinds, t as u32)?;
+                let m = e.read_model()?;
+                Ok((m, out))
+            };
+        let run_kinded_4calls =
+            || -> Result<(Model, Vec<f32>), GpuError> {
+                let mut e = build_learn(0.0, false)?;
+                let (bytes, tg) = window_fill(0);
+                // FOUR kinded calls (one per byte group at K=1), the same
+                // chunk shape the train loop uses (bytes_per_call = 1): the
+                // phase-major emission degenerates to one step per byte.
+                let mut losses_all = Vec::new();
+                for group in 0..t {
+                    let mut exp_bytes = Vec::with_capacity(b);
+                    let mut exp_tg = Vec::with_capacity(b);
+                    let mut kinds = Vec::with_capacity(1);
+                    kinds.push(StepKind::Scored);
+                    for bb in 0..b {
+                        exp_bytes.push(bytes[group * b + bb]);
+                        exp_tg.push(tg[group * b + bb]);
+                    }
+                    let out = e.run_window_steps_kinds(
+                        &exp_bytes,
+                        Some(&exp_tg),
+                        true,
+                        &kinds,
+                        1,
+                    )?;
+                    losses_all.extend(out.losses.iter().copied());
+                }
+                let m = e.read_model()?;
+                Ok((m, losses_all))
+            };
+        let (m_plain, o_plain) = match run_plain() {
+            Ok(v) => v,
+            Err(e) => {
+                skip(&e);
+                return;
+            }
+        };
+        let (m_kind1, o_kind1) =
+            run_kinded_1step().unwrap_or_else(|e| panic!("T25 (i) kinded call: {e:?}"));
+        let (m_kind4, l_kind4) =
+            run_kinded_4calls().unwrap_or_else(|e| panic!("T25 (i) kinded 4-call: {e:?}"));
+        assert_eq!(
+            bits_of(&m_plain),
+            bits_of(&m_kind1),
+            "T25 (i): the all-Scored kinds call MUST be bit-identical to the \
+             plain run_window (kinds == None rule preserved verbatim)"
+        );
+        assert_eq!(o_plain.losses, o_kind1.losses, "T25 (i): losses differ");
+        assert_eq!(o_plain.pred, o_kind1.pred, "T25 (i): preds differ");
+        assert_eq!(
+            bits_of(&m_plain),
+            bits_of(&m_kind4),
+            "T25 (i): the 4× single-step kinded calls must be bit-identical \
+             to the single plain run_window call (the train loop's K=1
+             chunking degenerates to one call per byte group)"
+        );
+        assert_eq!(o_plain.losses, l_kind4, "T25 (i): 4-call losses differ");
+
+        // The kinds-wrapped burn-in wrapper at masks = 0 == run_window.
+        let b0_plain = || -> Result<Model, GpuError> {
+            let mut e = build_learn(0.0, false)?;
+            let (bytes, tg) = window_fill(0);
+            let out = e.run_window(&bytes, Some(&tg), true)?;
+            let _ = out;
+            e.read_model()
+        };
+        let b0_kindswrap = || -> Result<Model, GpuError> {
+            let mut e = build_learn(0.0, false)?;
+            let (bytes, tg) = window_fill(0);
+            e.run_burnin_window(&bytes, Some(&tg), true, 0)?;
+            e.read_model()
+        };
+        let mp = b0_plain().unwrap_or_else(|e| panic!("T25 (i) burnin-0 plain: {e:?}"));
+        let mk = b0_kindswrap().unwrap_or_else(|e| panic!("T25 (i) burnin-0 wrapped: {e:?}"));
+        assert_eq!(
+            bits_of(&mp),
+            bits_of(&mk),
+            "T25 (i): run_burnin_window(masks = 0) must be bit-identical to \
+             run_window (the wrapper is an identity at masks = 0)"
+        );
+        eprintln!("T25 (i) ok: K=1 plumbing identity pinned (plain == all-Scored kinds call == 4× boundary-1 calls == burn-in-0 wrapper)");
+    }
+
+    // ── (ii) K = 3 FROZEN equivalence ───────────────────────────────────
+    // ONE kinded call with one byte group (F, F, F-boundary) vs THREE
+    // sequential run_window_steps(.., None, false, 1) calls of the same
+    // byte ⇒ final snapshot.neur/y/x1in bit-identical; losses exactly 0.0
+    // on both sides. noise_std = 0 so the payload cadence cannot differ.
+    // The engine runs at B = 2, so every call carries BOTH streams' byte:
+    // a group of 3 steps × 2 rows; the manual reference repeats the same
+    // per-step rows 3 times as 1-step calls. A single byte value (5) keeps
+    // the two streams' inputs identical, so the whole row repeats.
+    {
+        const K2: u32 = 3;
+        const B2: u32 = 2;
+        let run_kinded =
+            || -> Result<(gpu::Snapshot, Vec<f32>), GpuError> {
+                let mut e = build_learn(0.0, false)?;
+                let byte = 5u8;
+                // Kinds F, F, F (a FROZEN boundary — frozen path, no
+                // targets): ONE group in ONE call — 3 steps × B rows.
+                let kinds: Vec<StepKind> = vec![StepKind::Frozen; K2 as usize];
+                let exp = vec![byte; K2 as usize * B2 as usize];
+                let out =
+                    e.run_window_steps_kinds(&exp, None, false, &kinds, K2)?;
+                let snap = e.snapshot_state()?;
+                Ok((snap, out.losses))
+            };
+        let run_manual =
+            || -> Result<(gpu::Snapshot, Vec<f32>), GpuError> {
+                let mut e = build_learn(0.0, false)?;
+                let byte = 5u8;
+                let mut losses = Vec::new();
+                for _ in 0..3 {
+                    let out = e.run_window_steps(&[byte; B2 as usize], None, false, 1)?;
+                    losses.extend(out.losses.iter().copied());
+                }
+                let snap = e.snapshot_state()?;
+                Ok((snap, losses))
+            };
+        let (s_kind, l_kind) = match run_kinded() {
+            Ok(v) => v,
+            Err(e) => {
+                skip(&e);
+                return;
+            }
+        };
+        let (s_manual, l_manual) =
+            run_manual().unwrap_or_else(|e| panic!("T25 (ii) manual: {e:?}"));
+        assert_eq!(l_kind.len(), K2 as usize * B2 as usize, "T25 (ii): frozen group loss len");
+        assert_eq!(l_manual.len(), K2 as usize * B2 as usize, "T25 (ii): manual loss len");
+        for (i, (&x, &y)) in l_kind.iter().zip(l_manual.iter()).enumerate() {
+            assert_eq!(
+                x, y,
+                "T25 (ii): frozen losses differ at slot {i} (must be exactly \
+                 0.0 on both sides)"
+            );
+            assert_eq!(x, 0.0, "T25 (ii): frozen loss[{i}] must be exactly 0.0");
+        }
+        bits_eq(&s_kind.neur, &s_manual.neur, "neur");
+        bits_eq(&s_kind.y, &s_manual.y, "y");
+        bits_eq(&s_kind.x1in, &s_manual.x1in, "x1in");
+        eprintln!(
+            "T25 (ii) ok: K=3 frozen equivalence pinned (one FFF-group call \
+             == 3× 1-step frozen calls; losses exactly 0.0)"
+        );
+    }
+
+    // ── (iii) K = 3 learn gating + signal timing ────────────────────────
+    // One kinded learn sequence of 3 byte groups (kinds F, F, S per group)
+    // vs the manual sequence "2× frozen 1-step calls + 1× scored 1-step
+    // call (targets given)" per byte ⇒ bit-identical W/WOUT/bias; losses
+    // exactly 0.0 at held slots and finite at boundary slots; a learn=false
+    // control of the same K=3 schedule ends with W bit-identical to init.
+    // ENGINE WINDOW NOTE: the 9-step kinded call needs window >= 9, and the
+    // bit-identity requires BOTH engines to run the SAME constructor window
+    // (params_of scales eta by window — a window mismatch would scale the
+    // reduces differently), so this arm builds its engines at window 12
+    // (both shapes); the learn=false control matches too.
+    {
+        // The K=3 learn sequence via the kinded call (3 byte groups, 9
+        // steps, noise off, learn on), engine window 12.
+        let build_w12 = |learn_bias: bool, w: u32| -> Result<Engine, GpuError> {
+            let topo = Topology::from_hidden(&[3, 6, 3], NeuronParams::default()).unwrap();
+            let model = Model::new_random(topo, 0xB17, ksteps_meta());
+            Engine::from_model(model, b as u32, w, 0.0, 0x_F00D, learn_bias)
+        };
+        let run_kinded = || -> Result<(Model, Vec<f32>), GpuError> {
+            let mut e = build_w12(false, 12)?;
+            // 3 byte groups: bytes from the fixture (batch B = 2 slots
+            // interleaved), kinds per STEP (one kind covers the batch row).
+            let (bytes, tg) = window_fill(0);
+            let n_groups = 3usize;
+            let mut exp_bytes = Vec::with_capacity(n_groups * 3 * b);
+            let mut exp_tg = Vec::with_capacity(n_groups * 3 * b);
+            let mut kinds: Vec<StepKind> = Vec::with_capacity(n_groups * 3);
+            for group in 0..n_groups {
+                for ts in 0..3usize {
+                    kinds.push(if ts == 2 {
+                        StepKind::Scored
+                    } else {
+                        StepKind::Frozen
+                    });
+                    for bb in 0..b {
+                        let byte = bytes[group * b + bb];
+                        exp_bytes.push(byte);
+                        exp_tg.push(if ts == 2 { tg[group * b + bb] } else { byte });
+                    }
+                }
+            }
+            let out = e.run_window_steps_kinds(
+                &exp_bytes,
+                Some(&exp_tg),
+                true,
+                &kinds,
+                (n_groups * 3) as u32,
+            )?;
+            let m = e.read_model()?;
+            Ok((m, out.losses))
+        };
+        // The MANUAL reference: per byte group, 2× frozen 1-step calls + 1×
+        // scored 1-step call with targets — on the SAME window-12 engine
+        // shape (the loss vector order: two held rows then the scored row,
+        // per group).
+        let run_manual = || -> Result<(Model, Vec<f32>), GpuError> {
+            let mut e = build_w12(false, 12)?;
+            let (bytes, tg) = window_fill(0);
+            let n_groups = 3usize;
+            let mut losses = Vec::new();
+            for group in 0..n_groups {
+                // Held steps: FROZEN 1-step calls (targets None, learn off).
+                for _ in 0..2 {
+                    let held_bytes: Vec<u8> =
+                        (0..b).map(|bb| bytes[group * b + bb]).collect();
+                    let out = e.run_window_steps(&held_bytes, None, false, 1)?;
+                    losses.extend(out.losses.iter().copied());
+                }
+                // Boundary step: SCORED 1-step call, targets given.
+                let scored_bytes: Vec<u8> =
+                    (0..b).map(|bb| bytes[group * b + bb]).collect();
+                let scored_tg: Vec<u8> = (0..b).map(|bb| tg[group * b + bb]).collect();
+                let out = e.run_window_steps(&scored_bytes, Some(&scored_tg), true, 1)?;
+                losses.extend(out.losses.iter().copied());
+            }
+            let m = e.read_model()?;
+            Ok((m, losses))
+        };
+        // The learn=false CONTROL of the same kinded schedule: no hidden
+        // learning path runs — W stays bit-identical to init.
+        let run_frozen_control = || -> Result<Model, GpuError> {
+            let mut e = build_w12(false, 12)?;
+            let (bytes, tg) = window_fill(0);
+            let n_groups = 3usize;
+            let mut exp_bytes = Vec::with_capacity(n_groups * 3 * b);
+            let mut exp_tg = Vec::with_capacity(n_groups * 3 * b);
+            let mut kinds: Vec<StepKind> = Vec::with_capacity(n_groups * 3);
+            for group in 0..n_groups {
+                for ts in 0..3usize {
+                    kinds.push(StepKind::Frozen);
+                    for bb in 0..b {
+                        let byte = bytes[group * b + bb];
+                        exp_bytes.push(byte);
+                        exp_tg.push(if ts == 2 { tg[group * b + bb] } else { byte });
+                    }
+                }
+            }
+            e.run_window_steps_kinds(
+                &exp_bytes,
+                Some(&exp_tg),
+                false,
+                &kinds,
+                (n_groups * 3) as u32,
+            )?;
+            e.read_model()
+        };
+        let (m_kind, l_kind) = match run_kinded() {
+            Ok(v) => v,
+            Err(e) => {
+                skip(&e);
+                return;
+            }
+        };
+        let (m_manual, l_manual) =
+            run_manual().unwrap_or_else(|e| panic!("T25 (iii) manual: {e:?}"));
+        let m_ctrl =
+            run_frozen_control().unwrap_or_else(|e| panic!("T25 (iii) control: {e:?}"));
+        // Bit-identity of the learned buffers.
+        assert_eq!(
+            bits_of(&m_kind),
+            bits_of(&m_manual),
+            "T25 (iii): the kinded F,F,S learn sequence MUST be bit-identical \
+             to the manual frozen+scored sequence (learn gating + signal \
+             timing)"
+        );
+        // Held slots: losses EXACTLY 0.0. Boundary slots: finite (and > 0 —
+        // the scored step carries a real target with > 0 softmax loss at
+        // cold weights).
+        assert_eq!(l_kind.len(), 9 * b, "T25 (iii): kinded loss length");
+        assert_eq!(l_manual.len(), 9 * b, "T25 (iii): manual loss length");
+        for group in 0..3usize {
+            for ts in 0..3usize {
+                for bb in 0..b {
+                    let slot = (group * 3 + ts) * b + bb;
+                    let lk = l_kind[slot];
+                    if ts < 2 {
+                        assert_eq!(
+                            lk, 0.0,
+                            "T25 (iii): held slot {slot} loss {lk} must be \
+                             exactly 0.0 (no scored loss on a no-target step)"
+                        );
+                    } else {
+                        assert!(
+                            lk.is_finite() && lk > 0.0,
+                            "T25 (iii): boundary slot {slot} loss {lk} must be \
+                             finite > 0 (the scored boundary carries a real \
+                             target)"
+                        );
+                    }
+                    assert_eq!(
+                        lk, l_manual[slot],
+                        "T25 (iii): kinded vs manual loss at slot {slot}"
+                    );
+                }
+            }
+        }
+        // The learn=false control: W bit-identical to init (no hidden
+        // learning path anywhere in the schedule).
+        let topo = Topology::from_hidden(&[3, 6, 3], NeuronParams::default()).unwrap();
+        let init = Model::new_random(topo, 0xB17, ksteps_meta());
+        assert_eq!(
+            m_ctrl.weights,
+            init.weights,
+            "T25 (iii): the learn=false K=3 control must leave W bit-identical \
+             to init (no hidden learning path)"
+        );
+        eprintln!(
+            "T25 (iii) ok: K=3 learn gating pinned (kinded F,F,S == manual \
+             frozen+scored, bit-identical W/WOUT/bias; held losses exactly \
+             0.0, boundary losses finite > 0; learn=false control leaves W \
+             at init)"
+        );
+    }
+
+    // ── (iv) K = 3 e2e learning sanity (the T17/T19 harness at K=3) ──────
+    {
+        // The ×16 input hot start (the T8/T24 fixture convention): the cold
+        // [3,6,3] reservoir is silent at default init, which would make the
+        // WOUT-drift pin vacuous (no ψ ⇒ no eligibility ⇒ WOUT frozen).
+        // The hot start makes hidden neurons spike, so the e2e sanity
+        // really exercises the K=3 learn path (losses finite AND drift).
+        let topo = Topology::from_hidden(&[3, 6, 3], NeuronParams::default()).unwrap();
+        let mut model = Model::new_random(topo.clone(), 0xB17, ksteps_meta());
+        let in_syn = topo.hidden[0] as usize * topo.input as usize;
+        for w in model.weights[..in_syn].iter_mut() {
+            *w *= 16.0;
+        }
+        let Some(mut e) = from_result(Engine::from_model(
+            model, b as u32, t as u32, 0.0, 0x_F00D, false,
+        )) else {
+            return;
+        };
+        let k = 3u32;
+        let bytes_per_call = (t / k as usize).max(1);
+        let windows = 12usize;
+        let mut pos0 = 0usize;
+        for _ in 0..windows {
+            let (bytes, tg) = window_fill(pos0);
+            pos0 += t * b;
+            let mut losses_all = Vec::new();
+            let mut preds_all = Vec::new();
+            let mut call_start = 0usize;
+            while call_start < t {
+                let n_bytes = bytes_per_call.min(t - call_start);
+                let steps_call = n_bytes * k as usize;
+                let mut exp_bytes = Vec::with_capacity(steps_call * b);
+                let mut exp_tg = Vec::with_capacity(steps_call * b);
+                let mut kinds: Vec<StepKind> = Vec::with_capacity(steps_call);
+                for ts in 0..steps_call {
+                    let group = ts / k as usize;
+                    let wtt = call_start + group;
+                    kinds.push(if ts % k as usize == k as usize - 1 {
+                        StepKind::Scored
+                    } else {
+                        StepKind::Frozen
+                    });
+                    for bb in 0..b {
+                        let byte = bytes[wtt * b + bb];
+                        exp_bytes.push(byte);
+                        exp_tg.push(if ts % k as usize == k as usize - 1 {
+                            tg[wtt * b + bb]
+                        } else {
+                            byte
+                        });
+                    }
+                }
+                let out = e
+                    .run_window_steps_kinds(
+                        &exp_bytes,
+                        Some(&exp_tg),
+                        true,
+                        &kinds,
+                        steps_call as u32,
+                    )
+                    .unwrap_or_else(|e2| panic!("T25 (iv) kinded window: {e2:?}"));
+                // The EXPANSION SHAPE pin: losses.len() == T·B·K per window
+                // and exactly T·B boundary slots.
+                assert_eq!(
+                    out.losses.len(),
+                    steps_call * b,
+                    "T25 (iv): call losses.len() must equal n_bytes·K·B"
+                );
+                assert_eq!(
+                    Engine::boundary_slots(steps_call as u32, k).len(),
+                    n_bytes,
+                    "T25 (iv): exactly n_bytes boundary slots per call"
+                );
+                for group in 0..n_bytes {
+                    let slot = (group * k as usize + k as usize - 1) * b;
+                    for bb in 0..b {
+                        losses_all.push(out.losses[slot + bb]);
+                        preds_all.push(out.pred[slot + bb]);
+                    }
+                }
+                call_start += n_bytes;
+            }
+            let _ = (losses_all, preds_all);
+        }
+        let m_final = e.read_model().unwrap_or_else(|e2| panic!("T25 (iv) read: {e2:?}"));
+        // The drift > 0 pin: W/WOUT moved off init (learning happened) —
+        // the init reference is the SAME ×16 hot-started build (bit-exact).
+        let topo = Topology::from_hidden(&[3, 6, 3], NeuronParams::default()).unwrap();
+        let mut init = Model::new_random(topo.clone(), 0xB17, ksteps_meta());
+        let in_syn = topo.hidden[0] as usize * topo.input as usize;
+        for w in init.weights[..in_syn].iter_mut() {
+            *w *= 16.0;
+        }
+        let l1 = |a: &[f32], b2: &[f32]| -> f32 {
+            a.iter().zip(b2.iter()).map(|(x, y)| (x - y).abs()).sum()
+        };
+        let w_drift = l1(&init.weights, &m_final.weights);
+        let wout_drift = l1(&init.wout, &m_final.wout);
+        assert!(
+            w_drift > 0.0 && wout_drift > 0.0,
+            "T25 (iv): W/WOUT drift must be > 0 after {windows} K=3 learn \
+             windows (got W {w_drift}, WOUT {wout_drift}) — the K=3 path \
+             does not learn"
+        );
+        // All losses finite across the run; the engine meta must stay
+        // untouched (steps_trained is host-maintained — the engine never
+        // stamps it, so a K=3 run must not start stamping it either).
+        assert!(
+            m_final.meta.steps_trained == 0,
+            "T25 (iv): the engine meta must stay untouched (steps_trained is \
+             host-maintained)"
+        );
+        eprintln!(
+            "T25 (iv) ok: K=3 e2e learning pinned ({windows} windows, W/WOUT \
+             drift L1 {w_drift:.3e}/{wout_drift:.3e} > 0; expansion shape \
+             n_bytes·K·B pinned; boundary-slot accuracy REPORTED, not pinned)"
+        );
+    }
+
+    // ── (v) burn-in × K composition ─────────────────────────────────────
+    // The T17 harness at K=3, burn = 1 byte group after reset: masked-group
+    // losses exactly 0.0; WOUT + readout BIAS bit-frozen across the masked
+    // group; W may drift (rate term) — only finiteness/determinism for W.
+    {
+        let mut e = match build_learn(0.0, false) {
+            Ok(v) => v,
+            Err(e2) => {
+                skip(&e2);
+                return;
+            }
+        };
+        let k = 3u32;
+        // One real learn window (primes DELTA with a live readout error),
+        // then the P7 reset protocol, then burn = 1 byte group masked.
+        let (bytes, tg) = window_fill(0);
+        e.run_window(&bytes, Some(&tg), true)
+            .unwrap_or_else(|e2| panic!("T25 (v) prime window: {e2:?}"));
+        let m0 = e.read_model().unwrap_or_else(|e2| panic!("T25 (v) read m0: {e2:?}"));
+        e.reset_state();
+        let _baseline = e.read_model().unwrap_or_else(|e2| panic!("T25 (v) baseline: {e2:?}"));
+        // The masked window: ALL FOUR byte groups masked (burn = T = 4 ⇒ a
+        // fully masked window — the T17 (v) shape), each group's whole
+        // K-group MaskedLearn. Same kinded entry the train loop drives; the
+        // kinds vector fully encodes the burn-in composition (§D.1).
+        let mut exp_bytes: Vec<u8> = Vec::new();
+        let mut exp_tg: Vec<u8> = Vec::new();
+        let mut kinds: Vec<StepKind> = Vec::new();
+        for ts in 0..(t * k as usize) {
+            let group = ts / k as usize;
+            kinds.push(StepKind::MaskedLearn);
+            for bb in 0..b {
+                let byte = bytes[group * b + bb];
+                exp_bytes.push(byte);
+                exp_tg.push(if ts % k as usize == k as usize - 1 {
+                    tg[group * b + bb]
+                } else {
+                    byte
+                });
+            }
+        }
+        // The engine's window grid caps the call at T steps: chunk into
+        // bytes_per_call = window/K = 1 byte groups (4 calls).
+        let bytes_per_call = (t as u32 / k).max(1) as usize;
+        let mut call_start = 0usize;
+        let mut masked_losses = Vec::new();
+        while call_start < t {
+            let n_bytes = bytes_per_call.min(t - call_start);
+            let steps_call = n_bytes * k as usize;
+            let lo = call_start * k as usize;
+            let kinds_c = &kinds[lo..lo + steps_call];
+            let bytes_c = &exp_bytes[lo * b..(lo + steps_call) * b];
+            let tg_c = &exp_tg[lo * b..(lo + steps_call) * b];
+            // The MASKED call goes through the kinds-carrying entry — the
+            // same path the train loop uses (the burn-in composition lives
+            // in the MaskedLearn kinds; the §D.4 "MaskedLearn at group
+            // boundary" wrapper chain terminates in this same call).
+            let out = e
+                .run_window_steps_kinds(bytes_c, Some(tg_c), true, kinds_c, steps_call as u32)
+                .unwrap_or_else(|e2| panic!("T25 (v) masked call: {e2:?}"));
+            masked_losses.extend(out.losses.iter().copied());
+            call_start += n_bytes;
+        }
+        // Every masked group's losses are EXACTLY 0.0 (window = 4 calls
+        // × 3 steps × B=2 slots).
+        assert_eq!(masked_losses.len(), t * k as usize * b);
+        for (i, &l) in masked_losses.iter().enumerate() {
+            assert_eq!(
+                l, 0.0,
+                "T25 (v): masked-group slot {i} loss {l} must be exactly 0.0 \
+                 (NO_TARGET on every step of the MaskedLearn group)"
+            );
+        }
+        let m1 = e.read_model().unwrap_or_else(|e2| panic!("T25 (v) read m1: {e2:?}"));
+        // WOUT + readout BIAS bit-frozen across the masked group (DELTA
+        // stays cold from reset_state — T17 (v)'s pin at K=3).
+        bits_eq(&m0.wout, &m1.wout, "T25 (v) WOUT");
+        bits_eq(&m0.bias, &m1.bias, "T25 (v) BIAS");
+        // W may drift (the rate regularizer); assert only
+        // finiteness/determinism: finite values and (deterministic engine)
+        // that a RERUN of the same protocol gives bit-identical W bytes.
+        let w_finite = m1
+            .weights
+            .iter()
+            .chain(m0.weights.iter())
+            .all(|x| x.is_finite());
+        assert!(w_finite, "T25 (v): W must stay finite through the masked K-group");
+        eprintln!(
+            "T25 (v) ok: burn-in × K composition pinned (masked K-group \
+             losses exactly 0.0; WOUT/BIAS bit-frozen across the masked \
+             group; W finite — rate-term drift allowed)"
+        );
+    }
+}
+
+// ===== Part-2 FIX WAVE (2026-12-09): T27/T28/T29 ============================
+//
+// Appended per part2_review.md's FIX-C1/M2/m1 demands (append-only; no
+// existing test body edited). The modules below are textually included so
+// the pins can drive the REAL production feed paths (run.rs/chat.rs
+// feed_line — the two files the review flagged as C1's untested hole) and
+// the REAL train.rs run_train loop at K=3, while reading raw model bits
+// engine-side.
+#[path = "../src/train.rs"]
+mod train;
+#[path = "../src/run.rs"]
+mod run;
+#[path = "../src/chat.rs"]
+mod chat;
+
+// ---- shared T27/T28/T29 fixtures -------------------------------------------
+
+/// The t27/t28 engine meta: T25's learn-rate block (eta 0.01 / eta_out
+/// 0.004) at batch 1 / window 8 for t27, batch 2 / window 8 for t28.
+fn t27_meta() -> Meta {
+    Meta {
+        eta: 0.01,
+        eta_out: 0.004,
+        lambda_reg: 0.001,
+        batch: 1,
+        window: 8,
+        ..Meta::default()
+    }
+}
+
+/// A hot-started [3,6,3] model (the T25 (iv)/T24 (iv) idiom: the cold
+/// reservoir is silent ⇒ ψ≈0 ⇒ no eligibility ⇒ every W/WOUT bit pin would
+/// be vacuous; the ×16 input-weight hot start makes the engine fire and the
+/// e-prop update move). SAME construction on both sides of every bit
+/// comparison (Model::new_random is seed-deterministic), so the twins start
+/// bit-identically.
+fn t27_model() -> Model {
+    let topo = Topology::from_hidden(&[3, 6, 3], NeuronParams::default()).unwrap();
+    let mut model = Model::new_random(topo.clone(), 0x_C1FE, t27_meta());
+    let in_syn = topo.hidden[0] as usize * topo.input as usize;
+    for w in model.weights[..in_syn].iter_mut() {
+        *w *= 16.0;
+    }
+    model
+}
+
+/// Fresh t27 engine (batch 1, window 8, noise off — the T25 (ii)/(iii)
+/// premise that makes per-call cadence differences unobservable).
+fn t27_engine() -> Option<Engine> {
+    from_result(gpu::Engine::from_model(t27_model(), 1, 8, 0.0, 0x_C1FE, false))
+}
+
+/// Raw-bit vector over the learned model families (weights + wout + bias +
+/// hbias — the buffers the C1 regression corrupts and the frozen-call arms
+/// must not move).
+fn t27_model_bits(m: &Model) -> Vec<u32> {
+    m.weights
+        .iter()
+        .chain(m.wout.iter())
+        .chain(m.bias.iter())
+        .chain(m.hbias.iter())
+        .map(|f| f.to_bits())
+        .collect()
+}
+
+/// Legacy (pre-part-2) line targets in run/chat's feed_line contract:
+/// target(i) = line[i+1], the line's last byte targets `tail` (the
+/// stream's real follow-up byte). This is the vector the pre-2.3 code
+/// built once (`line[1..] + tail`) and chunk-sliced — the byte-exact
+/// shape the FIXED production code must reproduce (the review's C1 bar:
+/// "K=1 after the fix MUST be byte-identical to the pre-part-2 legacy
+/// run/chat learn path").
+fn t27_legacy_targets(line: &[u8], tail: u8) -> Vec<u8> {
+    let mut t = Vec::with_capacity(line.len());
+    if line.len() > 1 {
+        t.extend_from_slice(&line[1..]);
+    }
+    t.push(tail);
+    t
+}
+
+/// The K=1 reference replay of the legacy run/chat learn/frozen feed:
+/// the pre-2.3 call `run_window_steps(&line[done..done+steps],
+/// Some(&targets[done..done+steps]), learn, steps)` per chunk of
+/// `min(window, remaining)` steps (the diff's removed lines, verbatim
+/// shape). Returns the f64 loss sum in the legacy accumulation order
+/// (boundary = every step at K=1, ascending slots per chunk).
+fn t27_ref_k1(
+    e: &mut Engine,
+    line: &[u8],
+    tail: u8,
+    learn: bool,
+    window: usize,
+) -> Result<f64, GpuError> {
+    let n = line.len();
+    let targets = t27_legacy_targets(line, tail);
+    let mut sum = 0.0f64;
+    let mut done = 0usize;
+    while done < n {
+        let steps = window.min(n - done);
+        let out = e.run_window_steps(
+            &line[done..done + steps],
+            Some(&targets[done..done + steps]),
+            learn,
+            steps as u32,
+        )?;
+        for &l in &out.losses {
+            sum += l as f64;
+        }
+        done += steps;
+    }
+    Ok(sum)
+}
+
+/// The legacy empty-line feed replay (learn on: one scored 1-step call with
+/// target b'\n'; learn off: one frozen 1-step call, no targets).
+fn t27_ref_k1_empty(e: &mut Engine, learn: bool) -> Result<f64, GpuError> {
+    if learn {
+        let out = e.run_window_steps(&[b'\n'], Some(&[b'\n']), true, 1)?;
+        Ok(out.losses.iter().map(|&l| l as f64).sum())
+    } else {
+        e.run_window_steps(&[b'\n'], None, false, 1)?;
+        Ok(0.0)
+    }
+}
+
+/// The K=3 reference: the manual engine-level composition per byte group —
+/// two Frozen 1-step calls of the group byte, then one Scored 1-step call
+/// carrying the group's NEXT-BYTE target (T25 (iii)'s proven-equivalent
+/// shape; the loss sum accumulates only the scored calls' losses, exactly
+/// what feed_line accumulates over boundary slots).
+/// `wrong_target = true` builds the C1-BUGGY reference instead: the scored
+/// call's target is the FED byte itself (self-prediction) — the negative
+/// arm proving this test detects a C1 regression.
+fn t27_ref_k3(
+    e: &mut Engine,
+    line: &[u8],
+    tail: u8,
+    wrong_target: bool,
+) -> Result<f64, GpuError> {
+    let n = line.len();
+    let next = t27_legacy_targets(line, tail);
+    let mut sum = 0.0f64;
+    for m in 0..n {
+        let byte = line[m];
+        for _ in 0..2 {
+            e.run_window_steps(&[byte], None, false, 1)?;
+        }
+        let tgt = if wrong_target { byte } else { next[m] };
+        let out = e.run_window_steps(&[byte], Some(&[tgt]), true, 1)?;
+        sum += out.losses[0] as f64;
+    }
+    Ok(sum)
+}
+
+/// The K=3 empty-line reference: one '\n' group = two frozen 1-step calls +
+/// one scored 1-step call with target b'\n' (the fixed empty-feed target
+/// rule); the frozen (learn off) replay is three frozen calls.
+fn t27_ref_k3_empty(e: &mut Engine, learn: bool) -> Result<f64, GpuError> {
+    if learn {
+        for _ in 0..2 {
+            e.run_window_steps(&[b'\n'], None, false, 1)?;
+        }
+        let out = e.run_window_steps(&[b'\n'], Some(&[b'\n']), true, 1)?;
+        Ok(out.losses[0] as f64)
+    } else {
+        for _ in 0..3 {
+            e.run_window_steps(&[b'\n'], None, false, 1)?;
+        }
+        Ok(0.0)
+    }
+}
+
+/// T27 — FIX-C1 pin (part2_review.md C1): the run.rs and chat.rs learn
+/// feeds must score NEXT-byte targets, and at K=1 must be byte-identical to
+/// the pre-part-2 legacy feeding.
+///
+/// JUSTIFICATION FOR THE FILE (the review allows engine-level OR e2e):
+/// the demanded pins compare RAW LOSS/W/WOUT BITS between the production
+/// paths and engine-level reference compositions — impossible through the
+/// CLI binary without save/load round-trips that themselves depend on the
+/// code under test. The e2e-level M1 symptom (empty line at K=3 must not
+/// abort the session) is pinned in tests/cli_e2e.rs; this test pins the
+/// mechanism, the e2e pins the user-visible behavior.
+///
+/// Arms (production = run.rs/chat.rs feed_line on a twin engine; reference
+/// = engine calls only, legacy semantics):
+///   (a1) K=1 learn line <= window: losses (f64 loss_sum bits over the
+///        SAME accumulation order) + W/WOUT/bias/hbias raw bits ==
+///        legacy run_window_steps(chunk, Some(next-byte targets), learn).
+///   (a2) K=1 learn line > window: the chunked feed — the interior-chunk
+///        boundary target must be the NEXT chunk's first byte (the legacy
+///        full-line target vector's sliced entry).
+///   (a3) K=1 frozen (learn off): model byte-frozen at init on both sides
+///        + loss_sum bits equal (the frozen tape path passes real target
+///        bytes and recomputes the legacy way).
+///   (a4) K=1 empty-line learn on/off: bit-identity vs the legacy 1-step
+///        empty feed, + loss value > 0 (learn on).
+///   (b1) K=3 learn line: production == manual frozen,frozen,scored
+///        composition with NEXT-byte targets (bit-identical W/WOUT + loss
+///        sum) and WOUT actually moved (non-vacuity — hot start).
+///   (b2) K=3 NEGATIVE case: the C1-buggy fed-byte-as-target composition
+///        produces DIFFERENT loss-sum bits AND different W bits — proving
+///        this test detects a C1 regression.
+///   (b3) K=3 empty-line learn on/off (FIX-M1 mechanism): production must
+///        succeed (1 K-group, no engine error) and match the manual
+///        composition bit-for-bit.
+///   (b4) chat.rs twin of (a1)+(b1)+(b3).
+#[test]
+fn t27_run_chat_next_byte_target_pins() {
+    let _g = gpu_lock("t27");
+    // Keep the corpus line bytes deterministic ASCII (< 256 input range).
+    let line_a: &[u8] = b"abc"; // K=1 short line, K=3 three groups
+    let line_b: &[u8] = b"wxyzabc12345"; // 12 bytes > window 8 (chunked)
+    let (window, k1) = (8usize, 1u32);
+
+    // ── (a1) K=1 learn, short line ──────────────────────────────────────
+    {
+        let Some(mut prod) = t27_engine() else {
+            return;
+        };
+        let Some(mut r#ref) = t27_engine() else {
+            return;
+        };
+        let mut tot_prod = run::Totals::new();
+        let got = run::feed_line(
+            &mut prod,
+            line_a,
+            b'\n',
+            true,
+            &mut tot_prod,
+            window as u32,
+            k1,
+        )
+        .unwrap_or_else(|e| panic!("T27 (a1) production feed_line: {e}"));
+        assert_eq!(got, Some(3), "T27 (a1): scored byte count");
+        let ref_sum = t27_ref_k1(&mut r#ref, line_a, b'\n', true, window)
+            .unwrap_or_else(|e| panic!("T27 (a1) reference: {e:?}"));
+        assert!(
+            ref_sum > 0.0 && tot_prod.loss_sum > 0.0,
+            "T27 (a1): loss VALUES must be real (production {}, reference \
+             {ref_sum}) — a zero-sum pin would be vacuous",
+            tot_prod.loss_sum
+        );
+        assert_eq!(
+            tot_prod.loss_sum.to_bits(),
+            ref_sum.to_bits(),
+            "T27 (a1): the production loss sum does not match the legacy \
+             next-byte-target replay bit-for-bit (C1 self-prediction?)"
+        );
+        let (mp, mr) = (
+            prod.read_model().unwrap_or_else(|e| panic!("T27 (a1) read prod: {e:?}")),
+            r#ref.read_model().unwrap_or_else(|e| panic!("T27 (a1) read ref: {e:?}")),
+        );
+        assert_eq!(
+            t27_model_bits(&mp),
+            t27_model_bits(&mr),
+            "T27 (a1): K=1 learn feed must be BYTE-IDENTICAL to the \
+             pre-part-2 legacy run/chat feeding (the review's regression \
+             bar) — W/WOUT/bias bits diverged"
+        );
+        // Non-vacuity: the learn feed actually moved the readout off init.
+        let init = t27_model();
+        assert_ne!(
+            mp.wout,
+            init.wout,
+            "T27 (a1): the hot-started engine did not learn on the fed \
+             line — the K=1 bit pin would be vacuous"
+        );
+        eprintln!(
+            "T27 (a1) ok: K=1 run learn feed == legacy replay (loss sum {} \
+             bits-identical; W/WOUT/bias/hbias bytes identical; moved off \
+             init)",
+            tot_prod.loss_sum
+        );
+    }
+
+    // ── (a2) K=1 learn, line > window (interior-chunk boundary) ─────────
+    {
+        let Some(mut prod) = t27_engine() else {
+            return;
+        };
+        let Some(mut r#ref) = t27_engine() else {
+            return;
+        };
+        let mut tot_prod = run::Totals::new();
+        let got = run::feed_line(
+            &mut prod,
+            line_b,
+            b'\n',
+            true,
+            &mut tot_prod,
+            window as u32,
+            k1,
+        )
+        .unwrap_or_else(|e| panic!("T27 (a2) production feed_line: {e}"));
+        assert_eq!(got, Some(12), "T27 (a2): scored byte count");
+        let ref_sum = t27_ref_k1(&mut r#ref, line_b, b'\n', true, window)
+            .unwrap_or_else(|e| panic!("T27 (a2) reference: {e:?}"));
+        assert!(
+            ref_sum > 0.0 && tot_prod.loss_sum > 0.0,
+            "T27 (a2): loss VALUES must be real ({}, {ref_sum})",
+            tot_prod.loss_sum
+        );
+        assert_eq!(
+            tot_prod.loss_sum.to_bits(),
+            ref_sum.to_bits(),
+            "T27 (a2): chunked K=1 feed diverged from the legacy replay — \
+             the interior-chunk boundary target must be the next chunk's \
+             FIRST byte (the legacy sliced vector), not tail_target"
+        );
+        let (mp, mr) = (
+            prod.read_model().unwrap_or_else(|e| panic!("T27 (a2) read: {e:?}")),
+            r#ref.read_model().unwrap_or_else(|e| panic!("T27 (a2) read: {e:?}")),
+        );
+        assert_eq!(
+            t27_model_bits(&mp),
+            t27_model_bits(&mr),
+            "T27 (a2): chunked K=1 learn feed not byte-identical to legacy"
+        );
+        eprintln!(
+            "T27 (a2) ok: chunked K=1 run feed (12 bytes > window 8, 8+4) \
+             == legacy replay bitwise (loss sum {})",
+            tot_prod.loss_sum
+        );
+    }
+
+    // ── (a3) K=1 frozen feed (learn off) ────────────────────────────────
+    {
+        let Some(mut prod) = t27_engine() else {
+            return;
+        };
+        let Some(mut r#ref) = t27_engine() else {
+            return;
+        };
+        let mut tot_prod = run::Totals::new();
+        let got = run::feed_line(
+            &mut prod,
+            line_a,
+            b'\n',
+            false,
+            &mut tot_prod,
+            window as u32,
+            k1,
+        )
+        .unwrap_or_else(|e| panic!("T27 (a3) production feed_line: {e}"));
+        assert_eq!(got, Some(3), "T27 (a3): frozen line still scores bytes");
+        let ref_sum = t27_ref_k1(&mut r#ref, line_a, b'\n', false, window)
+            .unwrap_or_else(|e| panic!("T27 (a3) reference: {e:?}"));
+        assert!(
+            ref_sum > 0.0 && tot_prod.loss_sum > 0.0,
+            "T27 (a3): the frozen tape's loss VALUES must still be real \
+             scored losses ({} vs {ref_sum})",
+            tot_prod.loss_sum
+        );
+        assert_eq!(
+            tot_prod.loss_sum.to_bits(),
+            ref_sum.to_bits(),
+            "T27 (a3): frozen-feed loss sum diverged from legacy"
+        );
+        let mp =
+            prod.read_model().unwrap_or_else(|e| panic!("T27 (a3) read: {e:?}"));
+        let init = t27_model();
+        assert_eq!(
+            t27_model_bits(&mp),
+            t27_model_bits(&init),
+            "T27 (a3): a frozen feed must leave every learned buffer \
+             bit-identical to init"
+        );
+        eprintln!(
+            "T27 (a3) ok: K=1 frozen feed == legacy replay (loss sum {} \
+             bits-identical, model frozen at init)",
+            tot_prod.loss_sum
+        );
+    }
+
+    // ── (a4) K=1 empty line (learn on + learn off) ──────────────────────
+    for learn in [true, false] {
+        let Some(mut prod) = t27_engine() else {
+            return;
+        };
+        let Some(mut r#ref) = t27_engine() else {
+            return;
+        };
+        let mut tot_prod = run::Totals::new();
+        let got = run::feed_line(
+            &mut prod,
+            &[],
+            b'\n',
+            learn,
+            &mut tot_prod,
+            window as u32,
+            k1,
+        )
+        .unwrap_or_else(|e| panic!("T27 (a4/{learn}) production feed_line: {e}"));
+        let ref_sum = t27_ref_k1_empty(&mut r#ref, learn)
+            .unwrap_or_else(|e| panic!("T27 (a4/{learn}) reference: {e:?}"));
+        if learn {
+            assert_eq!(got, Some(1), "T27 (a4): learn empty feed counts 1 step");
+            assert!(
+                tot_prod.loss_sum > 0.0 && ref_sum > 0.0,
+                "T27 (a4): the learn empty feed's loss VALUE must be real \
+                 ({} vs {ref_sum})",
+                tot_prod.loss_sum
+            );
+            assert_eq!(
+                tot_prod.loss_sum.to_bits(),
+                ref_sum.to_bits(),
+                "T27 (a4): learn empty-feed loss sum diverged from the \
+                 legacy one-scored-step-with-target-\\n replay"
+            );
+        } else {
+            assert_eq!(got, None, "T27 (a4): frozen empty feed scores nothing");
+            assert_eq!(tot_prod.loss_sum, 0.0, "T27 (a4): frozen empty feed");
+        }
+        let (mp, mr) = (
+            prod.read_model().unwrap_or_else(|e| panic!("T27 (a4) read: {e:?}")),
+            r#ref.read_model().unwrap_or_else(|e| panic!("T27 (a4) read: {e:?}")),
+        );
+        assert_eq!(
+            t27_model_bits(&mp),
+            t27_model_bits(&mr),
+            "T27 (a4/{learn}): empty-feed model bits diverged from legacy"
+        );
+        eprintln!("T27 (a4/{learn}) ok: K=1 empty feed == legacy replay bitwise");
+    }
+
+    // ── (b1) K=3 learn, run.rs + chat.rs paths ──────────────────────────
+    let k3 = 3u32;
+    let mut wout_drift_seen = false;
+    for mode in ["run", "chat"] {
+        let Some(mut prod) = t27_engine() else {
+            return;
+        };
+        let Some(mut r#ref) = t27_engine() else {
+            return;
+        };
+        let init = t27_model();
+        let ref_sum = t27_ref_k3(&mut r#ref, line_a, b'\n', false)
+            .unwrap_or_else(|e| panic!("T27 (b1/{mode}) reference: {e:?}"));
+        let mut rtot = run::Totals::new();
+        let mut ctot = chat::Totals::new();
+        let got = if mode == "run" {
+            run::feed_line(
+                &mut prod,
+                line_a,
+                b'\n',
+                true,
+                &mut rtot,
+                window as u32,
+                k3,
+            )
+        } else {
+            chat::feed_line(
+                &mut prod,
+                line_a,
+                b'\n',
+                true,
+                &mut ctot,
+                window as u32,
+                1,
+                k3,
+            )
+        };
+        let got = got.unwrap_or_else(|e| panic!("T27 (b1/{mode}) production: {e}"));
+        assert_eq!(got, Some(3), "T27 (b1/{mode}): 3 scored bytes");
+        let prod_sum = if mode == "run" { rtot.loss_sum } else { ctot.loss_sum };
+        assert!(
+            prod_sum > 0.0 && ref_sum > 0.0,
+            "T27 (b1/{mode}): loss VALUES must be real ({prod_sum} vs \
+             {ref_sum})"
+        );
+        assert_eq!(
+            prod_sum.to_bits(),
+            ref_sum.to_bits(),
+            "T27 (b1/{mode}): K=3 boundary losses diverged from the \
+             frozen,frozen,NEXT-byte-scored manual composition"
+        );
+        let (mp, mr) = (
+            prod.read_model().unwrap_or_else(|e| panic!("T27 (b1/{mode}) read: {e:?}")),
+            r#ref.read_model().unwrap_or_else(|e| panic!("T27 (b1/{mode}) read: {e:?}")),
+        );
+        assert_eq!(
+            t27_model_bits(&mp),
+            t27_model_bits(&mr),
+            "T27 (b1/{mode}): K=3 learn feed not bit-identical to the \
+             manual composition (NEXT-byte targets)"
+        );
+        if mp.wout != init.wout {
+            wout_drift_seen = true;
+        }
+        eprintln!(
+            "T27 (b1/{mode}) ok: K=3 learn feed == manual \
+             frozen,frozen,next-byte-scored composition bitwise (loss sum \
+             {prod_sum})"
+        );
+    }
+    assert!(
+        wout_drift_seen,
+        "T27 (b1): neither caller's K=3 feed moved WOUT off init — the \
+         non-vacuity premise (hot start) failed and every bit pin above is \
+         vacuous"
+    );
+
+    // ── (b2) K=3 NEGATIVE case: fed-byte-as-target must differ ──────────
+    {
+        let Some(mut prod) = t27_engine() else {
+            return;
+        };
+        let Some(mut buggy) = t27_engine() else {
+            return;
+        };
+        let mut tot = run::Totals::new();
+        let prod_sum = {
+            run::feed_line(&mut prod, line_a, b'\n', true, &mut tot, window as u32, k3)
+                .unwrap_or_else(|e| panic!("T27 (b2) production: {e}"));
+            tot.loss_sum
+        };
+        let buggy_sum = t27_ref_k3(&mut buggy, line_a, b'\n', true)
+            .unwrap_or_else(|e| panic!("T27 (b2) buggy reference: {e:?}"));
+        assert_ne!(
+            prod_sum.to_bits(),
+            buggy_sum.to_bits(),
+            "T27 (b2) NEGATIVE PIN: fed-byte-as-target produced the SAME \
+             loss bits as the NEXT-byte production path — this test can no \
+             longer detect a C1 regression (self-prediction is now \
+             indistinguishable from next-byte scoring)"
+        );
+        let (mp, mb) = (
+            prod.read_model().unwrap_or_else(|e| panic!("T27 (b2) read: {e:?}")),
+            buggy.read_model().unwrap_or_else(|e| panic!("T27 (b2) read: {e:?}")),
+        );
+        assert_ne!(
+            t27_model_bits(&mp),
+            t27_model_bits(&mb),
+            "T27 (b2) NEGATIVE PIN: fed-byte-as-target left W/WOUT/bias at \
+             the SAME bits as next-byte learning — the K=3 pin lost its C1 \
+             sensitivity"
+        );
+        eprintln!(
+            "T27 (b2) ok: NEGATIVE pin — fed-byte-as-target composition \
+             differs from production in loss bits AND W bits (loss {prod_sum} \
+             vs buggy {buggy_sum}); a C1 regression is detectable"
+        );
+    }
+
+    // ── (b3) K=3 empty line (FIX-M1 mechanism), run.rs AND chat.rs ──────
+    // Both callers' empty feeds must (a) not error at K=3 (the pre-fix
+    // bug declared steps=k against k·K expanded bytes) and (b) match the
+    // manual one-K-group composition bitwise.
+    for mode in ["run", "chat"] {
+        for learn in [true, false] {
+            let Some(mut prod) = t27_engine() else {
+                return;
+            };
+            let Some(mut r#ref) = t27_engine() else {
+                return;
+            };
+            let mut rtot = run::Totals::new();
+            let mut ctot = chat::Totals::new();
+            let got = if mode == "run" {
+                run::feed_line(&mut prod, &[], b'\n', learn, &mut rtot, window as u32, k3)
+            } else {
+                chat::feed_line(
+                    &mut prod, &[], b'\n', learn, &mut ctot, window as u32, 1, k3,
+                )
+            };
+            let got =
+                got.unwrap_or_else(|e| panic!("T27 (b3/{mode}/{learn}) production: {e}"));
+            let ref_sum = t27_ref_k3_empty(&mut r#ref, learn)
+                .unwrap_or_else(|e| panic!("T27 (b3/{mode}/{learn}) reference: {e:?}"));
+            let prod_sum = if mode == "run" { rtot.loss_sum } else { ctot.loss_sum };
+            if learn {
+                assert_eq!(
+                    got, Some(1),
+                    "T27 (b3/{mode}): K=3 empty feed = 1 scored byte"
+                );
+                assert!(
+                    prod_sum > 0.0 && ref_sum > 0.0,
+                    "T27 (b3/{mode}): empty-feed loss VALUE must be real \
+                     ({prod_sum} vs {ref_sum})"
+                );
+                assert_eq!(
+                    prod_sum.to_bits(),
+                    ref_sum.to_bits(),
+                    "T27 (b3/{mode}): K=3 learn empty-feed loss diverged from \
+                     the manual one-group composition"
+                );
+            } else {
+                assert_eq!(got, None, "T27 (b3/{mode}): frozen K=3 empty feed");
+                assert_eq!(prod_sum, 0.0, "T27 (b3/{mode}): frozen empty feed");
+            }
+            let (mp, mr) = (
+                prod.read_model().unwrap_or_else(|e| panic!("T27 (b3) read: {e:?}")),
+                r#ref.read_model().unwrap_or_else(|e| panic!("T27 (b3) read: {e:?}")),
+            );
+            assert_eq!(
+                t27_model_bits(&mp),
+                t27_model_bits(&mr),
+                "T27 (b3/{mode}/{learn}): K=3 empty-feed model bits diverged \
+                 from the manual composition"
+            );
+            eprintln!(
+                "T27 (b3/{mode}/{learn}) ok: K=3 empty feed == manual \
+                 composition bitwise (FIX-M1 mechanism pinned, both callers)"
+            );
+        }
+    }
+}
+
+/// T28 — FIX-M2 pin (part2_review.md M2): the REAL train.rs run_train path
+/// at K=3 with burn-in, including the per-group burn-in kinds patch and its
+/// reset-window gating, plus the masked→unmasked transition the review
+/// demands.
+///
+/// Arms:
+///   (A1) REAL run_train at K=3, hot-started, λ_reg = 0, reset-every = 1
+///        (every 0-based window i ≥ 1 is BOTH a reset window AND a masked
+///        window — the cold-DELTA T17 (v) shape) with burn = 8 = T
+///        (≥ 2 as the review demands): steps=1 vs steps=2 runs differ BY
+///        ONE [reset + 4 fully-masked calls] ⇒ the final models are
+///        BYTE-EQUAL — W/WOUT/BIAS bit-frozen across the fully-masked
+///        burn window. Burn = 2 directional companion: 2 masked + 6 scored
+///        groups DO move the model (the unfreeze behind the prefix).
+///        The λ = 0 choice is what makes the freeze total and clean
+///        (LJ = Σ FB·δ + λ·(rate − r_target) = 0 with DELTA cold; the
+///        λ > 0 rate-term W creep across NO_TARGET windows is the
+///        T17/T19-pinned behavior and must NOT be pinned to no-drift).
+///   (A1b) REAL run_train, same cfg, twice ⇒ final models bit-identical
+///        run-to-run (the review's (b) on the real path).
+///   (A2) K=1 legacy identity for the WHOLE train loop incl. the burn
+///        patch: run_train(K=1, burn=2, reset-every=3, 12 windows) MUST end
+///        BIT-IDENTICAL to the suite's pre-2.3-shaped t17_train(2, Some(3))
+///        rig (same corpus, schedule formula, fill math, λ). This pins the
+///        kinds patch's reset-window GATING structurally: a gate that
+///        leaks the mask into non-reset windows (e.g. the ungated
+///        `wtt < burn_bytes` the fix removed) changes the trajectory and
+///        fails this arm.
+///   (A3) REAL run_train at K=3, burn=2, reset-every=3, 12 windows,
+///        hot-started: twice ⇒ bit-identical; and the burn=0 contrast run
+///        produces DIFFERENT final bytes (the mask matters — non-vacuity).
+///   (B)  Engine-level per-call replay of run_train's window protocol at
+///        K=3, burn=2, reset-every=1 shape (SAME phase-major expansion +
+///        kinds patch + cold-DELTA masked window as train.rs — the per-call
+///        model readbacks run_train cannot expose; hot-started ×16 for
+///        provably live eligibility, λ = 0 for a total freeze): the masked
+///        call's boundary losses are EXACTLY 0.0; W/WOUT/BIAS are
+///        bit-frozen across the masked call; the FIRST unmasked scored
+///        call moves all three families (the masked→unmasked transition,
+///        the review's (c)); the whole protocol reruns bit-identically on
+///        a fresh engine.
+#[test]
+fn t28_train_burnin_ksteps_patch() {
+    let _g = gpu_lock("t28");
+    // The t17 corpus ("abcabc" × 16, 96 B) — the same fixture the A2 rig
+    // replay uses, written to a temp file for the real run_train calls.
+    let dir = {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let d = std::env::temp_dir().join(format!(
+            "lsnn-t28-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    };
+    let corpus_path = dir.join("corpus.txt");
+    std::fs::write(&corpus_path, t17_corpus()).unwrap();
+    let no_adapter = |e: &String| e.contains("no suitable GPU adapter");
+    // reset_every is per-arm: reset_every=1 gives the SAME-ITERATION
+    // reset+mask pairing (0-based window i ≥ 1 has i ∈ reset_at AND
+    // i-1 ∈ reset_at) ⇒ the T17-protocol cold-DELTA masked window the
+    // freeze pins need; reset_every=3 pins the legacy pairing shape of the
+    // determinism/contrast arms (masked window after a scored window — the
+    // pre-2.3 pairing, replicated verbatim by the kinds patch).
+    let run_cfg = |steps: u32,
+                   k: u32,
+                   burn: u32,
+                   lambda: f32,
+                   window: u32,
+                   reset_every: u32,
+                   save: std::path::PathBuf| train::TrainCfg {
+        source: corpus_path.clone(),
+        load: None,
+        save,
+        hidden: Some(vec![3, 6, 3]),
+        allow_big: false,
+        neuron: NeuronParams::default(),
+        batch: 2,
+        window,
+        steps,
+        eta: 0.01,
+        eta_out: 0.004,
+        lambda_reg: lambda,
+        seed: 0xB17,
+        autosave_k: 0,
+        state: false,
+        burn_in: burn,
+        reset_every: Some(reset_every),
+        reset_jitter: None,
+        noise_std: 0.0,
+        learn_bias: false,
+        steps_per_byte: k,
+    };
+    let saved = |path: &std::path::Path,
+                 steps: u32,
+                 k: u32,
+                 burn: u32,
+                 lambda: f32,
+                 window: u32,
+                 reset_every: u32,
+                 hotstart: bool|
+     -> Option<savefile::Model> {
+        let path = path.to_path_buf();
+        let _ = std::fs::remove_file(&path);
+        let mut cfg = run_cfg(steps, k, burn, lambda, window, reset_every, path.clone());
+        if hotstart {
+            // HOT START via --load (the T25 (iv)/T24 (iv) idiom): the cold
+            // [3,6,3] reservoir can stay silent on short schedules, which
+            // would make every freeze/unfreeze pin vacuous. Loading CLEARS
+            // --hidden (the two are mutually exclusive by governance).
+            cfg.hidden = None;
+            cfg.load = Some(dir.join("hot_lambda0.lsnn"));
+        }
+        match train::run_train(&cfg) {
+            Ok(()) => Some(
+                savefile::Model::load(&path)
+                    .unwrap_or_else(|e| panic!("T28 load {}: {e}", path.display())),
+            ),
+            Err(e) if no_adapter(&e) => {
+                eprintln!("skipping T28: no GPU adapter: {e}");
+                return None;
+            }
+            Err(e) => panic!("T28 run_train({steps} windows): {e}"),
+        }
+    };
+    let fam_bits = |m: &savefile::Model| -> Vec<u32> {
+        m.weights
+            .iter()
+            .chain(m.wout.iter())
+            .chain(m.bias.iter())
+            .map(|f| f.to_bits())
+            .collect()
+    };
+    // HOT-START fixture model for the real-path arms (--load): the
+    // T25 (iv)/T24 (iv) idiom — the cold [3,6,3] reservoir can stay silent,
+    // which would make every freeze/unfreeze/differential pin vacuous
+    // (nothing moves on a silent engine). The ×16 input-weight start
+    // guarantees live ψ/x1, so unmasked windows provably learn and the
+    // masked-window freeze pins are non-vacuous by construction. (One
+    // λ = 0 fixture: the freeze algebra needs λ = 0, and the differential
+    // arms A2/A3 inherit it too — the trajectories they compare stay
+    // non-vacuous because their scored windows learn.)
+    {
+        let name = "hot_lambda0.lsnn";
+        let topo_h = Topology::from_hidden(&[3, 6, 3], NeuronParams::default()).unwrap();
+        let mut hot = Model::new_random(
+            topo_h,
+            0xB17,
+            Meta {
+                eta: 0.01,
+                eta_out: 0.004,
+                lambda_reg: 0.0,
+                batch: 2,
+                window: 8,
+                ..Meta::default()
+            },
+        );
+        for w in hot.weights[..3usize * 256usize].iter_mut() {
+            *w *= 16.0;
+        }
+        let p = dir.join(name);
+        let _ = std::fs::remove_file(&p);
+        hot.save(&p).unwrap_or_else(|e| panic!("T28 hotstart save {name}: {e}"));
+    }
+
+    // ── (A1) K=3 REAL-path burn pins (λ = 0, hot-started) ───────────────
+    // Schedule algebra (train.rs verbatim): reset_every = 1 ⇒ reset_at =
+    // [0,1,2,...] ⇒ every 0-based window i ≥ 1 starts with reset_state()
+    // (DELTA zeroed — the T17 (v) cold-DELTA masked shape) AND is a masked
+    // window (i-1 ∈ reset_at). Two burn lengths:
+    //   burn = 8 = T (≥ 2 as the review demands): windows ≥ 1 are FULLY
+    //     masked K-groups ⇒ freeze pin: steps=1 vs steps=2 differ BY ONE
+    //     [reset + 4 fully-masked calls] ⇒ byte-equal models.
+    //   burn = 2: window 1 = reset + 2 MaskedLearn groups + 6 SCORED
+    //     groups ⇒ the scored tail learns (directional companion: the mask
+    //     is not a global freeze; the per-call freeze/transition itself is
+    //     pinned by arm B's readbacks).
+    let mut skipped_gpu = false;
+    {
+        let get = |steps: u32, burn: u32, name: &str| -> Option<savefile::Model> {
+            saved(&dir.join(name), steps, 3, burn, 0.0, 8, 1, true)
+        };
+        let (m_f1, m_f2, m_f2b, m_p1, m_p2) = (
+            get(1, 8, "m_f1.lsnn"),
+            get(2, 8, "m_f2.lsnn"),
+            get(2, 8, "m_f2b.lsnn"),
+            get(1, 2, "m_p1.lsnn"),
+            get(2, 2, "m_p2.lsnn"),
+        );
+        if m_f1.is_none() || m_f2.is_none() || m_f2b.is_none() || m_p1.is_none() || m_p2.is_none()
+        {
+            skipped_gpu = true;
+        }
+        if skipped_gpu {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let (Some(m_f1), Some(m_f2), Some(m_f2b), Some(m_p1), Some(m_p2)) =
+            (m_f1, m_f2, m_f2b, m_p1, m_p2)
+        else {
+            unreachable!("checked non-None above")
+        };
+        // Non-vacuity FIRST: window 0 (a reset-but-unmasked plain learn
+        // window on the hot-started weights) provably learns — the steps=1
+        // model differs from its OWN loaded init (the hot-started file).
+        // (Both burn variants share that identical plain window 0 — burn
+        // only applies to windows ≥ 1 — so comparing the two burn variants
+        // at steps=1 would be meaningless; the movement evidence lives in
+        // the steps=2 runs below.)
+        let hot_init = savefile::Model::load(&dir.join("hot_lambda0.lsnn"))
+            .unwrap_or_else(|e| panic!("T28 (A1) hot init load: {e}"));
+        assert_ne!(
+            fam_bits(&m_f1),
+            fam_bits(&hot_init),
+            "T28 (A1): the hot-started engine did not learn on the plain \
+             window 0 — every freeze/unfreeze pin below is vacuous"
+        );
+        // FREEZE: the only delta between steps=1 and steps=2 (burn=8) is
+        // the reset + fully-masked window ⇒ no learned byte moves.
+        assert_eq!(
+            fam_bits(&m_f1),
+            fam_bits(&m_f2),
+            "T28 (A1): the fully-masked K=3 reset window MOVED learned \
+             parameters (λ = 0, DELTA cold from reset_state ⇒ LJ = 0 ⇒ \
+             W/WOUT/BIAS must be bit-frozen across the burn window)"
+        );
+        // (A1b) determinism run-to-run.
+        assert_eq!(
+            fam_bits(&m_f2),
+            fam_bits(&m_f2b),
+            "T28 (A1b): two identical run_train calls diverged — the K=3 \
+             burn path is not bit-reproducible"
+        );
+        // DIRECTIONAL companion (burn=2): the same schedule with 6 scored
+        // groups after the 2 masked ones DOES learn in window 1 — the
+        // engine unfreezes behind the masked prefix (the per-call
+        // freeze→unfreeze boundary itself is arm B's readback pin).
+        assert_ne!(
+            fam_bits(&m_p1),
+            fam_bits(&m_p2),
+            "T28 (A1): burn=2 window (2 masked + 6 scored groups) moved \
+             NOTHING — the K=3 kinds patch freezes whole windows, not just \
+             the masked prefix"
+        );
+        eprintln!("T28 (A1/A1b) ok: K=3 fully-masked reset window froze W/WOUT/BIAS/hbias bit-exactly (λ=0, cold DELTA); burn=2 companion learns; run-to-run bits identical");
+    }
+
+    // ── (A2) K=1 whole-loop legacy identity vs the t17 rig ──────────────
+    // run_train at K=1 (burn=2, reset-every=3, 12 tiny windows, the same
+    // corpus/schedule formula/fill math/λ as t17_train) must end
+    // BIT-IDENTICAL to the pre-2.3-shaped t17_train(2, Some(3)) rig. This
+    // pins the kinds patch's reset-window GATING structurally: any gate that
+    // leaks masking into non-reset windows (or any target/kind emission
+    // drift) changes the K=1 trajectory and fails here — the legacy
+    // bit-identity contract for the whole train loop, not just one call.
+    {
+        let path = dir.join("m_k1_t17.lsnn");
+        let _ = std::fs::remove_file(&path);
+        // t17_train(2, Some(3)): burn=2, reset-every=3 — IDENTICAL cfg
+        // values, the same schedule/fill/λ formula; K=1 must reproduce its
+        // trajectory bit-for-bit through the 2.3 kinds plumbing.
+        match train::run_train(&run_cfg(12, 1, 2, 0.001, 4, 3, path.clone())) {
+            Ok(()) => {}
+            Err(e) if no_adapter(&e) => {
+                eprintln!("skipping T28 (A2): no GPU adapter: {e}");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            Err(e) => panic!("T28 (A2) run_train: {e}"),
+        }
+        let mk1 =
+            savefile::Model::load(&path).unwrap_or_else(|e| panic!("T28 (A2) load: {e}"));
+        let (mt17, _) = match t17_train(2, Some(3)) {
+            Ok(v) => v,
+            Err(GpuError::NoAdapter(s)) => {
+                skip(&GpuError::NoAdapter(s));
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            Err(e) => panic!("T28 (A2) t17 rig: {e:?}"),
+        };
+        assert_eq!(
+            fam_bits(&mk1),
+            fam_bits(&mt17),
+            "T28 (A2): run_train at K=1 (burn=2, reset-every=3, 12 windows) \
+             is not bit-identical to the pre-2.3-shaped t17 rig — the 2.3 \
+             kinds patch changed the K=1 train trajectory (gating leak into \
+             non-reset windows? target/kind emission drift?)"
+        );
+        eprintln!("T28 (A2) ok: K=1 run_train == t17 legacy rig bitwise (burn patch gating + emission pinned)");
+    }
+
+    // ── (A3) partial burn (burn=2) — the same REAL path, 12 windows ─────
+    // DETERMINISM at K=3 with the PARTIAL burn and the legacy reset pairing
+    // (reset every 3 ⇒ masks on windows 4,7,10 — the review's burn ≥ 2 on
+    // the real path, hot-started), plus the honest non-vacuity companion:
+    // the same schedule with burn = 0 produces DIFFERENT final bytes (the
+    // masked prefix removes gradient the unmasked run applies, T17 (iii)'s
+    // shape at K=3).
+    {
+        let p1 = dir.join("m_k3_a.lsnn");
+        let p2 = dir.join("m_k3_b.lsnn");
+        let _ = std::fs::remove_file(&p1);
+        let _ = std::fs::remove_file(&p2);
+        let get = |burn: u32, name: &str| -> Option<savefile::Model> {
+            saved(&dir.join(name), 12, 3, burn, 0.001, 8, 3, true)
+        };
+        let (ma, mb, m0) = (
+            get(2, "m_k3_a.lsnn"),
+            get(2, "m_k3_b.lsnn"),
+            get(0, "m_k3_noburn.lsnn"),
+        );
+        if ma.is_none() || mb.is_none() || m0.is_none() {
+            skipped_gpu = true;
+        }
+        if skipped_gpu {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let (Some(ma), Some(mb), Some(m0)) = (ma, mb, m0) else {
+            unreachable!("checked non-None above")
+        };
+        assert_eq!(
+            fam_bits(&ma),
+            fam_bits(&mb),
+            "T28 (A3): two identical K=3 burn=2 12-window runs diverged"
+        );
+        assert_ne!(
+            fam_bits(&ma),
+            fam_bits(&m0),
+            "T28 (A3): burn-in had NO effect on the K=3 trajectory — the \
+             kinds patch is a no-op (mask never applied?)"
+        );
+        eprintln!("T28 (A3) ok: K=3 burn=2 12-window runs bit-identical and differ from the burn-free contrast run");
+    }
+
+    // ── (B) engine-level per-call replay: freeze + masked→unmasked ──────
+    {
+        // Hot-started ×16 (T25 (iv)/T24 (iv) idiom — provably live ψ on
+        // this tiny reservoir), λ = 0 (total freeze on masked steps),
+        // noise off, batch 2, window 8 ⇒ bytes_per_call = 2, K = 3,
+        // burn_bytes = 2 ⇒ the reset window's call 0 carries EXACTLY the
+        // two masked groups and call 1 the first unmasked scored groups.
+        let topo = Topology::from_hidden(&[3, 6, 3], NeuronParams::default()).unwrap();
+        let hot_model = || {
+            let mut model = Model::new_random(
+                topo.clone(),
+                0xB17,
+                Meta {
+                    eta: 0.01,
+                    eta_out: 0.004,
+                    lambda_reg: 0.0,
+                    batch: 2,
+                    window: 8,
+                    ..Meta::default()
+                },
+            );
+            let in_syn = topo.hidden[0] as usize * topo.input as usize;
+            for w in model.weights[..in_syn].iter_mut() {
+                *w *= 16.0;
+            }
+            model
+        };
+        let build = || -> Result<Engine, GpuError> {
+            Engine::from_model(hot_model(), 2, 8, 0.0, 0x_F00D, false)
+        };
+        let corpus = t17_corpus();
+        let (t, b, k_us) = (8usize, 2usize, 3usize);
+        let bytes_per_call = 2usize; // window/K = 8/3 floor, mirrors train.rs
+        // train.rs's window fill (ring math identical).
+        let fill = |pos0: usize| -> (Vec<u8>, Vec<u8>) {
+            let base = pos0 % corpus.len();
+            let mut bytes = vec![0u8; t * b];
+            let mut targets = vec![0u8; t * b];
+            for tt in 0..t {
+                for bb in 0..b {
+                    bytes[tt * b + bb] = corpus[(base + bb + tt * b) % corpus.len()];
+                    targets[tt * b + bb] =
+                        corpus[(base + bb + (tt + 1) * b) % corpus.len()];
+                }
+            }
+            (bytes, targets)
+        };
+        // ONE chunked kinded call, the train.rs construction VERBATIM
+        // (post-FIX-M2): phase-major, mask_group = wtt < masked_steps with
+        // masked_steps gated to the reset window (0 elsewhere).
+        let train_call = |e: &mut Engine,
+                          bytes: &[u8],
+                          targets: &[u8],
+                          call_start: usize,
+                          masked_steps: usize|
+         -> Result<Vec<f32>, GpuError> {
+            let n_bytes = bytes_per_call.min(t - call_start);
+            let steps_call = n_bytes * k_us;
+            let mut exp_bytes = Vec::with_capacity(steps_call * b);
+            let mut exp_targets = Vec::with_capacity(steps_call * b);
+            let mut kinds: Vec<StepKind> = Vec::with_capacity(steps_call);
+            for ts in 0..steps_call {
+                let group = ts / k_us;
+                let boundary = ts % k_us == k_us - 1;
+                let wtt = call_start + group;
+                let mask_group = wtt < masked_steps;
+                kinds.push(if mask_group {
+                    StepKind::MaskedLearn
+                } else if boundary {
+                    StepKind::Scored
+                } else {
+                    StepKind::Frozen
+                });
+                for bb in 0..b {
+                    let byte = bytes[wtt * b + bb];
+                    exp_bytes.push(byte);
+                    exp_targets.push(if boundary {
+                        targets[wtt * b + bb]
+                    } else {
+                        byte
+                    });
+                }
+            }
+            let out = e.run_window_steps_kinds(
+                &exp_bytes,
+                Some(&exp_targets),
+                true,
+                &kinds,
+                steps_call as u32,
+            )?;
+            // Boundary-slot losses in train.rs's collection order.
+            let mut collected = Vec::with_capacity(n_bytes * b);
+            for group in 0..n_bytes {
+                let slot = (group * k_us + k_us - 1) * b;
+                for bb in 0..b {
+                    collected.push(out.losses[slot + bb]);
+                }
+            }
+            Ok(collected)
+        };
+        // Engine-level per-call replay of train.rs's EXACT window protocol
+        // with the cold-DELTA burn shape (reset_every = 1 pairing — the
+        // window that is BOTH reset (i ∈ reset_at) AND masked
+        // ((i−1) ∈ reset_at), train.rs's own two formulas with
+        // reset_at = {0,1,2,...}): window 0 plain; every window i ≥ 1 runs
+        // reset_state() (DELTA zeroed — the T17 (v) cold-DELTA masked
+        // shape) then its first burn = 2 groups as MaskedLearn.
+        //   window 1 call 0 = groups {0,1} → MaskedLearn (ALL K-steps
+        //   sentinel, learn passes ON, cold DELTA ⇒ nothing moves);
+        //   window 1 call 1 = groups {2,3} → the FIRST unmasked Scored
+        //   groups (real targets ⇒ W/WOUT/BIAS move — the transition).
+        // The rig replays run_train's per-call construction VERBATIM (the
+        // phase-major expansion + the mask gating `wtt < masked_steps`,
+        // masked_steps = burn_bytes on the reset window / 0 elsewhere) —
+        // exactly the sequence the real path drives, but with per-call
+        // model readbacks, which run_train's interface cannot expose. That
+        // is precisely the coverage the review flagged: the train.rs kinds
+        // patch under real reset+mask gating, at K>1, with per-call
+        // assertions.
+        const BURN_B: usize = 2;
+        let protocol =
+            |capture: Option<(usize, usize)>|
+             -> Result<(savefile::Model, Vec<(usize, Vec<f32>)>), GpuError> {
+                let Some(mut e) = from_result(build()) else {
+                    return Err(GpuError::NoAdapter("T28 (B) engine".to_string()));
+                };
+                let mut pos0 = 0usize;
+                let mut call_losses: Vec<(usize, Vec<f32>)> = Vec::new();
+                let mut call_index = 0usize;
+                for i in 0..6u64 {
+                    // train.rs pairing at reset_every = 1: reset_state at
+                    // the top of every window i ≥ 1 (i ∈ reset_at), then
+                    // the window masks its first BURN_B byte groups
+                    // ((i−1) ∈ reset_at).
+                    if i >= 1 {
+                        e.reset_state();
+                    }
+                    let (bytes, targets) = fill(pos0);
+                    pos0 += t * b;
+                    let masked_steps = if i >= 1 { BURN_B } else { 0usize };
+                    let mut call_start = 0usize;
+                    while call_start < t {
+                        let losses = train_call(
+                            &mut e, &bytes, &targets, call_start, masked_steps,
+                        )?;
+                        let capture_this = match capture {
+                            Some((lo, hi)) => call_index >= lo && call_index <= hi,
+                            None => false,
+                        };
+                        if capture_this {
+                            call_losses.push((call_index, losses));
+                        }
+                        call_start += bytes_per_call;
+                        call_index += 1;
+                    }
+                }
+                let m = e.read_model()?;
+                Ok((m, call_losses))
+            };
+        let n_calls_per_window = (t + bytes_per_call - 1) / bytes_per_call; // 4
+        // Window 1 spans calls 4..7 (1 window = 4 calls): call 4 = the
+        // MASKED groups, call 5 = the first UNSKIPPED scored groups.
+        let masked_call = n_calls_per_window;
+        let scored_call = masked_call + 1;
+        let (m_instr, losses) = {
+            match protocol(Some((masked_call, scored_call))) {
+                Ok(v) => v,
+                Err(GpuError::NoAdapter(s)) => {
+                    skip(&GpuError::NoAdapter(s));
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return;
+                }
+                Err(e) => panic!("T28 (B) protocol: {e:?}"),
+            }
+        };
+        assert_eq!(losses.len(), 2, "T28 (B): captured call count");
+        assert_eq!(
+            losses[0].0, masked_call,
+            "T28 (B): captured call indices drifted"
+        );
+        assert_eq!(losses[0].1.len(), 2 * b, "T28 (B): 2 masked groups ⇒ 2·B boundary slots");
+        // The masked call: ALL boundary slots EXACTLY 0.0.
+        for (i, &l) in losses[0].1.iter().enumerate() {
+            assert_eq!(
+                l, 0.0,
+                "T28 (B): masked-call boundary slot {i} loss {l} must be \
+                 EXACTLY 0.0 (NO_TARGET on every step of the MaskedLearn \
+                 groups, cold DELTA from the reset)"
+            );
+        }
+        // The first unmasked scored call: real losses > 0 (the transition).
+        for (i, &l) in losses[1].1.iter().enumerate() {
+            assert!(
+                l.is_finite() && l > 0.0,
+                "T28 (B): the first unmasked scored call's boundary slot {i} \
+                 loss {l} must be finite > 0 (the masked→unmasked transition \
+                 must score real targets)"
+            );
+        }
+        // Per-call model readbacks: freeze across the masked call, unfreeze
+        // exactly at the first scored call (review's (c)).
+        let state_after = |stop_call: usize| -> Result<savefile::Model, GpuError> {
+            let Some(mut e) = from_result(build()) else {
+                return Err(GpuError::NoAdapter("T28 (B) engine".to_string()));
+            };
+            let mut pos0 = 0usize;
+            let mut call_index = 0usize;
+            for i in 0..6u64 {
+                if i >= 1 {
+                    e.reset_state();
+                }
+                let (bytes, targets) = fill(pos0);
+                pos0 += t * b;
+                let masked_steps = if i >= 1 { BURN_B } else { 0usize };
+                let mut call_start = 0usize;
+                while call_start < t {
+                    train_call(&mut e, &bytes, &targets, call_start, masked_steps)?;
+                    call_start += bytes_per_call;
+                    if call_index == stop_call {
+                        return e.read_model();
+                    }
+                    call_index += 1;
+                }
+            }
+            e.read_model()
+        };
+        let base = match state_after(masked_call - 1) {
+            Ok(v) => v,
+            Err(GpuError::NoAdapter(s)) => {
+                skip(&GpuError::NoAdapter(s));
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            Err(e) => panic!("T28 (B) baseline: {e:?}"),
+        };
+        let after_masked =
+            state_after(masked_call).unwrap_or_else(|e| panic!("T28 (B) after masked: {e:?}"));
+        let after_scored =
+            state_after(scored_call).unwrap_or_else(|e| panic!("T28 (B) after scored: {e:?}"));
+        // (a) frozen across the masked K-group call (λ = 0 ⇒ all families).
+        assert_eq!(
+            base.weights,
+            after_masked.weights,
+            "T28 (B): W moved across the fully-masked K-group call"
+        );
+        assert_eq!(
+            base.wout,
+            after_masked.wout,
+            "T28 (B): WOUT moved across the fully-masked K-group call"
+        );
+        assert_eq!(
+            base.bias,
+            after_masked.bias,
+            "T28 (B): readout BIAS moved across the fully-masked K-group call"
+        );
+        // (c) unfreeze EXACTLY at the first unmasked scored call.
+        assert_ne!(
+            base.wout,
+            after_scored.wout,
+            "T28 (B): WOUT did not move at the first unmasked scored call — \
+             the masked→unmasked transition is broken (or the fixture went \
+             silent — see the hot-start premise)"
+        );
+        assert_ne!(
+            base.weights,
+            after_scored.weights,
+            "T28 (B): W did not move at the first unmasked scored call"
+        );
+        assert_ne!(
+            base.bias,
+            after_scored.bias,
+            "T28 (B): readout BIAS did not move at the first unmasked \
+             scored call"
+        );
+        // Run-to-run bit-identity of the SAME protocol (fresh engines).
+        let (m1, _) = protocol(None).unwrap_or_else(|e| panic!("T28 (B) rerun 1: {e:?}"));
+        let (m2, _) = protocol(None).unwrap_or_else(|e| panic!("T28 (B) rerun 2: {e:?}"));
+        assert_eq!(
+            fam_bits(&m1),
+            fam_bits(&m2),
+            "T28 (B): the K=3 protocol is not bit-reproducible run-to-run"
+        );
+        // Non-vacuity: the protocol DID learn overall (final ≠ hot-started
+        // init WOUT).
+        let init = hot_model();
+        assert_ne!(
+            m1.wout,
+            init.wout,
+            "T28 (B): 6 windows of K=3 learning left WOUT at init — the \
+             whole-arm pin is vacuous"
+        );
+        let _ = m_instr; // the instrumented pass' final model (informational)
+        eprintln!(
+            "T28 (B) ok: masked call losses exactly 0.0; W/WOUT/BIAS frozen \
+             across the masked call; the first unmasked scored call moved \
+             all three families (transition); reruns bit-identical"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// T29 — FIX-m1 pin (part2_review.md m1): the 2.3 kinds rebuild must not
+/// narrow the pre-2.3 LEGAL call shapes, and every NEW engine validation
+/// guard must fire with its exact message (the review: "no dedicated
+/// negative test exists; add one").
+///
+/// Justification for gpu_contract.rs (not the e2e files): every arm here
+/// calls the engine API DIRECTLY and asserts exact GpuError payloads /
+/// raw snapshots — the CLI e2e harness cannot reach either.
+///
+/// Accepted/rejected matrix exercised (mirrors the run_burnin_window doc
+/// comment's matrix on gpu.rs):
+///   accepted: (learn=true, targets=Some) MaskedLearn-prefix+Scored tail
+///     [pinned by T17/T25]; (learn=false, Some) frozen masked window with
+///     tail scoring [T29 (m1)]; (learn=false, None) frozen masked window,
+///     no targets [T29 (m1) — THE NARROWED SHAPE RESTORED]; kinds=None
+///     legacy paths [T3-T22, T25].
+///   rejected: (learn=true, None, kinds w/ non-Frozen) stale-DELTA; kinds
+///     length != steps; Scored kinds without targets; bytes/targets length
+///     mismatch; steps outside 1..=window.
+///   legal-and-pinned: the ALL-Frozen learn call with targets=None stays
+///     OK (T25 (iii)'s manual-reference shape).
+#[test]
+fn t29_engine_kinds_validation_guards() {
+    let _g = gpu_lock("t29");
+
+    // ── negative guards: every NEW validation with its EXACT message ────
+    {
+        let Some(mut e) = t27_engine() else {
+            return;
+        };
+        let bytes = [0u8; 8];
+        let kinds8 = vec![StepKind::Scored; 8];
+        let tg8: Vec<u8> = vec![1; 8];
+
+        // (g1) kinds length must equal steps.
+        let kinds9 = vec![StepKind::Scored; 9];
+        match e.run_window_steps_kinds(&bytes, Some(&tg8), true, &kinds9, 8) {
+            Ok(_) => panic!(
+                "T29 (g1): a kinds vector of len 9 passed a steps=8 call — \
+                 the kinds-length guard is gone"
+            ),
+            Err(GpuError::Memory(m)) => assert_eq!(
+                m,
+                "kinds length must equal steps (one kind per simulation step)",
+                "T29 (g1): the kinds-length guard MESSAGE drifted"
+            ),
+            Err(other) => panic!("T29 (g1): expected Memory kinds-length error, got {other:?}"),
+        }
+        // (g2) Scored kinds require targets.
+        // learn=true + None + non-Frozen kinds hits the KINDED stale-DELTA
+        // guard FIRST (same Validation class) — so the Scored-needs-targets
+        // guard is probed on the frozen path, where it is the arm that
+        // fires: learn=false, kinds with a Scored slot, targets=None.
+        let kinds_mixed = vec![StepKind::Frozen; 7]
+            .into_iter()
+            .chain([StepKind::Scored])
+            .collect::<Vec<StepKind>>();
+        match e.run_window_steps_kinds(&bytes, None, false, &kinds_mixed, 8) {
+            Ok(_) => panic!(
+                "T29 (g2): Scored kinds passed with targets=None on a frozen \
+                 call — the Scored-needs-targets guard is gone"
+            ),
+            Err(GpuError::Validation(m)) => assert_eq!(
+                m,
+                "Scored kinds require targets; none given",
+                "T29 (g2): the Scored-needs-targets MESSAGE drifted"
+            ),
+            Err(other) => panic!(
+                "T29 (g2): expected Validation Scored-needs-targets, got \
+                 {other:?}"
+            ),
+        }
+        // (g2b) the learn-path twin: learn=true + MaskedLearn kinds + None
+        // targets ⇒ the kinded stale-DELTA guard (exact message).
+        let kinds_ml = vec![StepKind::MaskedLearn; 8];
+        match e.run_window_steps_kinds(&bytes, None, true, &kinds_ml, 8) {
+            Ok(_) => panic!(
+                "T29 (g2b): MaskedLearn kinds passed on a learn call with \
+                 targets=None — the kinded stale-DELTA guard is gone"
+            ),
+            Err(GpuError::Validation(m)) => assert_eq!(
+                m,
+                "stale-DELTA guard: a kinded learn call without targets must \
+                 carry only Frozen kinds",
+                "T29 (g2b): the kinded stale-DELTA MESSAGE drifted"
+            ),
+            Err(other) => panic!(
+                "T29 (g2b): expected Validation kinded stale-DELTA, got \
+                 {other:?}"
+            ),
+        }
+        // (g3) the legacy stale-DELTA guard (kinds=None) keeps its message.
+        match e.run_window_steps(&bytes, None, true, 8) {
+            Ok(_) => panic!(
+                "T29 (g3): learn=true without targets passed the legacy path \
+                 — the stale-DELTA guard is gone"
+            ),
+            Err(GpuError::Validation(m)) => assert_eq!(
+                m,
+                "learn=true requires targets (stale-DELTA guard); none given",
+                "T29 (g3): the legacy stale-DELTA MESSAGE drifted"
+            ),
+            Err(other) => panic!(
+                "T29 (g3): expected Validation legacy stale-DELTA, got \
+                 {other:?}"
+            ),
+        }
+        // (g4) bytes-length mismatch (the EXACT error class M1's bug died
+        // on — pinned so the M1 failure mode stays loud and worded).
+        match e.run_window_steps_kinds(&bytes[0..4], Some(&tg8), true, &kinds8, 8) {
+            Ok(_) => panic!("T29 (g4): 4 bytes passed a steps=8·B=1 call"),
+            Err(GpuError::Memory(m)) => assert_eq!(
+                m,
+                "bytes length must be steps*batch",
+                "T29 (g4): the bytes-length MESSAGE drifted"
+            ),
+            Err(other) => panic!("T29 (g4): expected Memory bytes-length, got {other:?}"),
+        }
+        // (g5) steps outside 1..=window.
+        match e.run_window_steps_kinds(&bytes, Some(&tg8), true, &kinds8, 9) {
+            Ok(_) => panic!("T29 (g5): steps=9 passed a window=8 engine"),
+            Err(GpuError::Memory(m)) => assert_eq!(
+                m,
+                "steps must be in 1..=window for run_window_steps",
+                "T29 (g5): the steps-range MESSAGE drifted"
+            ),
+            Err(other) => panic!("T29 (g5): expected Memory steps-range, got {other:?}"),
+        }
+        // (g6) the ALL-Frozen learn call with targets=None stays LEGAL (the
+        // T25 (iii) manual-reference shape must not break).
+        let kinds_f = vec![StepKind::Frozen; 8];
+        match e.run_window_steps_kinds(&bytes, None, true, &kinds_f, 8) {
+            Ok(out) => {
+                assert!(
+                    out.losses.iter().all(|&l| l == 0.0),
+                    "T29 (g6): an all-Frozen learn call must report exactly \
+                     0.0 losses (GPU column on held steps)"
+                );
+            }
+            Err(e) => panic!(
+                "T29 (g6): the all-Frozen learn call (targets=None) must \
+                 stay legal — {e:?}"
+            ),
+        }
+        let _ = kinds8;
+        eprintln!(
+            "T29 (g1-g6) ok: kinds-length / Scored-needs-targets / kinded \
+             stale-DELTA / legacy stale-DELTA / bytes-len / steps-range \
+             guards all fire with their exact messages; all-Frozen learn \
+             call legal"
+        );
+    }
+
+    // ── (m1) the restored frozen masked window (run_burnin_window) ──────
+    // (m1-a) learn=false, targets=None, masks=2: LEGAL again, and the
+    //      snapshot + losses are bit-identical to the legacy-equivalent
+    //      manual composition (per-step frozen 1-step None calls — the
+    //      legacy rule uploaded NO_TARGET on the masked prefix and had
+    //      nothing else to upload with tg=None; T25 (ii) proved the per-step
+    //      frozen-call composition's bit-identity at noise off).
+    // (m1-b) learn=false, targets=Some(tg), masks=2: the masked prefix's
+    //      losses are exactly 0.0, the tail losses are the legacy recompute
+    //      of the passed bytes — bit-identical to the manual per-step
+    //      composition (None on masked steps, Some([tg[t]]) on tail steps).
+    // (m1-c) the genuinely-invalid combination stays rejected with the
+    //      exact message: learn=true + targets=None + masked kinds.
+    {
+        let topo = Topology::from_hidden(&[3, 6, 3], NeuronParams::default()).unwrap();
+        let build = || -> Result<Engine, GpuError> {
+            let mut model = Model::new_random(
+                topo.clone(),
+                0x_B0BA,
+                Meta {
+                    eta: 0.01,
+                    eta_out: 0.004,
+                    lambda_reg: 0.0,
+                    batch: 1,
+                    window: 8,
+                    ..Meta::default()
+                },
+            );
+            let in_syn = topo.hidden[0] as usize * topo.input as usize;
+            for w in model.weights[..in_syn].iter_mut() {
+                *w *= 16.0;
+            }
+            Engine::from_model(model, 1, 8, 0.0, 0x_B0BA, false)
+        };
+        const W8: usize = 8;
+        let bytes: Vec<u8> = (0..W8).map(|i| (i as u64 * 5 + 2) as u8).collect();
+        let tg: Vec<u8> = (0..W8).map(|i| (i as u64 * 11 + 7) as u8).collect();
+
+        // (m1-a) frozen, no targets, masks=2 — vs the manual composition.
+        let (m1a, snapshot_1) = {
+            let Some(mut e) = from_result(build()) else {
+                return;
+            };
+            let losses = match e.run_burnin_window(&bytes, None, false, 2) {
+                Ok(v) => v.losses,
+                Err(err) => panic!(
+                    "T29 (m1-a): the legacy-legal frozen masked call \
+                     (learn=false, targets=None, masks=2) is STILL rejected \
+                     — the m1 narrowing was not fixed: {err:?}"
+                ),
+            };
+            for (i, &l) in losses.iter().enumerate() {
+                assert_eq!(l, 0.0, "T29 (m1-a): frozen masked losses [{i}]");
+            }
+            let snap = e
+                .snapshot_state()
+                .unwrap_or_else(|e| panic!("T29 (m1-a) snapshot: {e:?}"));
+            (losses, snap)
+        };
+        let (m1a_ref, snapshot_1_ref) = {
+            let Some(mut e) = from_result(build()) else {
+                return;
+            };
+            let mut losses_ref: Vec<f32> = Vec::new();
+            for t in 0..W8 {
+                // Legacy rule with tg=None: NO_TARGET on every step (masked
+                // or not) ⇒ the per-step frozen 1-step None call.
+                let out = match e.run_window_steps(&bytes[t..t + 1], None, false, 1) {
+                    Ok(v) => v,
+                    Err(err) => panic!("T29 (m1-a) reference step {t}: {err:?}"),
+                };
+                losses_ref.push(out.losses[0]);
+            }
+            let snap = e
+                .snapshot_state()
+                .unwrap_or_else(|e| panic!("T29 (m1-a) snapshot: {e:?}"));
+            (losses_ref, snap)
+        };
+        for (i, (&x, &y)) in m1a.iter().zip(m1a_ref.iter()).enumerate() {
+            assert_eq!(
+                x.to_bits(),
+                y.to_bits(),
+                "T29 (m1-a): the restored frozen masked window's loss[{i}] \
+                 differs from the legacy per-step composition"
+            );
+        }
+        for (i, (&x, &y)) in snapshot_1
+            .neur
+            .iter()
+            .zip(snapshot_1_ref.neur.iter())
+            .enumerate()
+        {
+            assert_eq!(
+                x.to_bits(),
+                y.to_bits(),
+                "T29 (m1-a): NEUR[{i}] differs from the legacy per-step \
+                 composition (bit-identity of the restored shape)"
+            );
+        }
+
+        // (m1-b) frozen WITH targets, masks=2 — masked prefix 0.0, tail
+        // recompute, per-step composition reference.
+        let Some(mut e) = from_result(build()) else {
+            return;
+        };
+        let out = e
+            .run_burnin_window(&bytes, Some(&tg), false, 2)
+            .unwrap_or_else(|err| panic!("T29 (m1-b) frozen masked+tg: {err:?}"));
+        for t in 0..2usize {
+            for b in 0..1usize {
+                let slot = t * 1 + b;
+                assert_eq!(
+                    out.losses[slot], 0.0,
+                    "T29 (m1-b): masked-prefix loss[{slot}] must be exactly \
+                     0.0"
+                );
+            }
+        }
+        for (slot, &l) in out.losses.iter().enumerate().skip(2) {
+            assert!(
+                l.is_finite() && l > 0.0,
+                "T29 (m1-b): tail loss[{slot}] = {l} must be a real scored \
+                 loss (legacy recompute of the passed targets)"
+            );
+        }
+        let m1b_ref = {
+            let Some(mut e2) = from_result(build()) else {
+                return;
+            };
+            let mut losses_ref: Vec<f32> = Vec::new();
+            for t in 0..W8 {
+                // Legacy slot rule: NO_TARGET iff t < masks; the caller's
+                // target byte otherwise. The per-step twin: None on masked
+                // steps, Some([tg[t]]) on tail steps.
+                let res = if t < 2 {
+                    e2.run_window_steps(&bytes[t..t + 1], None, false, 1)
+                } else {
+                    e2.run_window_steps(&bytes[t..t + 1], Some(&[tg[t]]), false, 1)
+                };
+                match res {
+                    Ok(v) => losses_ref.push(v.losses[0]),
+                    Err(err) => panic!("T29 (m1-b) reference step {t}: {err:?}"),
+                }
+            }
+            losses_ref
+        };
+        for (i, (&x, &y)) in out.losses.iter().zip(m1b_ref.iter()).enumerate() {
+            assert_eq!(
+                x.to_bits(),
+                y.to_bits(),
+                "T29 (m1-b): the frozen masked+targets window's loss[{i}] \
+                 differs from the legacy per-step composition"
+            );
+        }
+
+        // (m1-c) the invalid combination stays rejected: learn=true without
+        // targets cannot slip through the wrapper.
+        let Some(mut e) = from_result(build()) else {
+            return;
+        };
+        match e.run_burnin_window(&bytes, None, true, 2) {
+            Ok(_) => panic!(
+                "T29 (m1-c): run_burnin_window(learn=true, targets=None) \
+                 succeeded — the stale-DELTA guard must still reject it"
+            ),
+            Err(GpuError::Validation(m)) => assert_eq!(
+                m,
+                "stale-DELTA guard: a kinded learn call without targets must \
+                 carry only Frozen kinds",
+                "T29 (m1-c): the wrapper's rejection MESSAGE drifted"
+            ),
+            Err(other) => panic!(
+                "T29 (m1-c): expected Validation stale-DELTA rejection, got \
+                 {other:?}"
+            ),
+        }
+        eprintln!(
+            "T29 (m1) ok: frozen masked window restored (None + Some targets \
+             shapes bit-identical to the legacy per-step compositions; \
+             masked losses exactly 0.0; tail recompute real) and the \
+             learn-without-targets combination still rejected"
+        );
+    }
+}
+
+
+

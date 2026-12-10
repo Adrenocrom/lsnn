@@ -77,6 +77,45 @@
 //! module-wide allow is GONE; contract-API items that only the test targets
 //! exercise carry item-scoped `#[allow(dead_code)]` (binary crate: the lint
 //! cannot see other targets).
+//!
+//! Part 2 (2.1) spike-skip: the WGSL `deliver`/`readout` kernels carry the
+//! per-presyn `zc != 0.0` skip guard (bit-identical to the unguarded
+//! multiply-add — NEUR.z is exactly ±0.0/1.0 and skipped terms are additive
+//! ±0.0; see shaders.wgsl's §B.1 header note). The TEST-ONLY dense
+//! reference entry points `deliver_dense`/`readout_dense` live in the same
+//! shader module but are deliberately NOT added to [`Pipelines`] (and no
+//! new binding, buffer, or dispatch exists): production stays a single
+//! guarded path, and the T23 bit-identity rig compiles this same
+//! include_str!'d WGSL and binds both variants into its own pipelines.
+//! Part 2 adds ZERO GPU buffers repo-wide (the 4 GiB pre-flight guard
+//! formula `DELW syn·4 + EPSA b·ceil(syn/2)·4 + DELWOUT b·osyn·4` is
+//! unchanged and pinned by T26).
+//!
+//! Part 2 (2.3) K steps per byte (`--steps-per-byte K`, default 1 = the
+//! pre-2.3 engine): a fed byte occupies K simulation steps — the K−1 held
+//! steps of each byte group are [`StepKind::Frozen`] (the reduced pass set
+//! P0,P1,P2,P3,traces: membrane + readout integrator + rate EMA AND the
+//! recurrent trace NEUR.x1 = α·x1 + z keep running on EVERY step including
+//! held ones — the `traces` kernel is dispatched unconditionally; only the
+//! input-trace X1IN (`trace_input`, behind the learn gate) and the adaptive
+//! eligibility EPSA (`update_eprop`, a learning pass) pause) and the
+//! group-boundary step is [`StepKind::Scored`] on learn paths or [`StepKind::Frozen`] on frozen
+//! paths. Intermediate steps are NEVER [`StepKind::MaskedLearn`]: a learn
+//! pass on a NO_TARGET step consumes stale DELTA (the documented P7 gotcha)
+//! and would re-teach the previous boundary's readout error K−1 extra times
+//! per group (pinned by gpu_contract T25 (iii)). [`StepKind::MaskedLearn`]
+//! is reserved for burn-in composition (a burn-in byte's whole K-group:
+//! learn passes + sentinel target on ALL K steps — exactly the old
+//! masked-step semantics applied K times). The per-STEP kind lives only in
+//! the host-side target-column upload rule + the per-step `learn` gate of
+//! [`Engine::encode_step`]; the shaders are UNTOUCHED by 2.3 (no WGSL text
+//! change, no new buffer, no dispatch change — T26's pins still apply), and
+//! `kinds == None` keeps every existing caller byte-identical by
+//! construction (K=1 identity pinned by T25 (i)). Callers chunk their bytes
+//! so `bytes_per_call = window / K` (floor, ≥ 1, enforced by the CLI cap
+//! `K ≤ window`) and `steps_per_call = bytes_per_call · K ≤ window`; the
+//! helpers [`Engine::expand_steps_per_byte`] and [`Engine::boundary_slots`]
+//! (or [`Self::run_with_kinds`]-style calls) exist exactly once, here.
 
 use crate::rng::{salt, SplitMix64};
 
@@ -87,6 +126,40 @@ use std::sync::{Arc, Mutex};
 use wgpu::util::DeviceExt;
 
 const SHADER_WGSL: &str = include_str!("shaders.wgsl");
+
+/// Part 2 (2.3): per-STEP kind of one simulation step inside a kinded
+/// engine call. The kind selects (a) the STEPDATA target-column upload and
+/// (b) the per-step learn-pass gate of [`Engine::encode_step`]:
+///
+/// * [`StepKind::Scored`] — the group-boundary step of a learn path (K > 1)
+///   or every step of a plain learn window (K = 1): target column =
+///   `tg[t·b+s]`, learn passes run (P0..P8).
+/// * [`StepKind::Frozen`] — a held (intermediate) step of a byte group, or
+///   any step of a frozen caller: full forward pass (P0,P1,P2,P3,traces) +
+///   NO learning passes; on learn paths the target column uploads the
+///   NO_TARGET sentinel (frozen slots ignore the caller's targets on the
+///   GPU: the held step has no scored loss AND must not leave stale-DELTA /
+///   sentinel-vs-target ambiguity — §D.2(2)+(4)).
+/// * [`StepKind::MaskedLearn`] — burn-in composition only: a burn-in byte's
+///   whole K-group (learn passes run + sentinel target on ALL K steps —
+///   exactly the old `no_target_steps` masked-step semantics applied K
+///   times). NEVER used for a K-group's intermediate steps: a learn pass on
+///   a no-target step consumes the stale DELTA of the previous real step
+///   (the documented P7 gotcha) and would re-teach that error K−1 extra
+///   times per group.
+///
+/// `pub` because the gpu-contract tests textually include gpu.rs (§D.2(1)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepKind {
+    /// Learn step with a real target column (the scored group boundary).
+    Scored,
+    /// Forward-only step: no learning passes, sentineled target column on
+    /// learn paths (held step / frozen caller).
+    Frozen,
+    /// Learn step with the NO_TARGET sentinel (burn-in composition: learn
+    /// passes + sentinel on the same steps).
+    MaskedLearn,
+}
 
 /// Batch cap (plan.md stream batching); larger requests fail early.
 pub const MAX_BATCH: u32 = 32;
@@ -1601,39 +1674,117 @@ impl Engine {
         n.div_ceil(64)
     }
 
+    /// Public mirror of [`Self::wg`] for the test rigs' per-layer dispatches
+    /// (the T23 spike-skip rig drives the `deliver` entry point directly
+    /// over the gpu.rs-shaped bind group). Contract API: `wg` itself is a
+    /// private detail; the rigs must stay dispatch-identical to
+    /// [`Self::encode_step`].
+    #[allow(dead_code)] // contract API: exercised only by the test targets
+    pub fn wg_for_tests(n: u32) -> u32 {
+        n.div_ceil(64)
+    }
+
     // ------------------------------------------------------------- run window
 
     /// Run a full window of `T = self.window` steps ([`Self::run_window_steps`]
     /// with no partial-step truncation) — same semantics, `steps = self.window`.
+    ///
+    /// Part 2 (2.3): kinded plumbing — the plain paths land here via the
+    /// `kinds = None` wrapper chain (`run_with_kinds(None)`), which keeps
+    /// them byte-identical to the pre-2.3 engine (§D.2(2)); the kinded K>1
+    /// callers (train/run/chat/gen loops) land via
+    /// `run_window_steps_kinds(..., Some(&kinds), steps)`. T25 (i) pins the
+    /// two shapes' bit-identity at K=1.
+    #[allow(dead_code)] // contract API: exercised by train.rs + the test targets
     pub fn run_window(
         &mut self,
         bytes: &[u8],
         targets: Option<&[u8]>,
         learn: bool,
     ) -> Result<WindowOut, GpuError> {
-        self.run_window_steps(bytes, targets, learn, self.window)
+        self.run_with_kinds(bytes, targets, learn, self.window, None)
     }
 
-    /// P7 (plan.md B1, "burn-in masking"): run a FULL window whose FIRST
-    /// `min(masks, self.window)` STEPS are uploaded as NO_TARGET (masking
-    /// is per STEP: the whole batch row's target column carries the
-    /// sentinel; `loss_delta`: loss contribution 0, DELTA untouched) while
-    /// the real bytes still feed the engine — the corpus cursor advances and the
-    /// recurrent/input state evolves normally through the masked prefix.
+    /// Run a full window of `T = self.window` steps with an EXPLICIT per-step
+    /// kind vector (len must equal `self.window`) — the K>1 train-path entry
+    /// (`run_window` = this call with all-`Scored`/legacy `None` kinds).
+    /// `targets` is required when the kinds carry [`StepKind::Scored`] on a
+    /// learn path and is otherwise the scored boundary steps' target bytes
+    /// (held/`Frozen` groups upload the sentinel regardless — §D.2).
     ///
-    /// This is exactly the reset-window contract train mode needs: after an
-    /// in-training state reset the next window's early steps sit on noise
-    /// from the cold state; masking their targets makes their losses and
-    /// gradients vanish (eligibilities still integrate, so the re-warmed
-    /// state contributes to later real-target steps' e-prop terms) without
-    /// ANY shader change. The remaining `T − masks` steps carry their real
-    /// targets. `masks = 0` is exactly [`Self::run_window`]; `masks` may
-    /// exceed T (the mask clamps to the window length). `learn = true`
-    /// requires `Some(targets)` (the stale-DELTA guard of `run_window`
-    /// applies — the mask only switches the per-slot sentinel upload; the
-    /// target VALIDATION is unchanged, so masked slots still carry a valid
-    /// readout byte in the caller's slice and the sentinel is applied at
-    /// STEPDATA-upload time, CPU-side).
+    /// Design note (§D.2(4) vs §E T25 (iii)): the learn-path boundary
+    /// (Scored) steps keep the real `targets` upload AND the K−1 held
+    /// (`Frozen`) steps of each group are pinned by T25 (iii) to the
+    /// manual sequence "2× frozen 1-step calls + 1× scored 1-step call",
+    /// which runs the manual reference's frozen calls with NO targets.
+    /// Both shapes must move W/WOUT/bias identically: on a held (`Frozen`)
+    /// step the learning passes (P4..P8) never dispatch — so X1IN and the
+    /// adaptive EPSA stop updating while the recurrent trace x1 keeps
+    /// integrating z (the `traces` kernel is ungated) — the LJ buffer is
+    /// left at the previous step's value, and the sentinel upload is
+    /// therefore the only live difference; the readout loss column
+    /// carries exactly the manual comparison's 0.0 GPU losses.
+    #[allow(dead_code)] // contract API: exercised by the mode loops + T25
+    pub fn run_window_steps_kinds(
+        &mut self,
+        bytes: &[u8],
+        targets: Option<&[u8]>,
+        learn: bool,
+        kinds: &[StepKind],
+        steps: u32,
+    ) -> Result<WindowOut, GpuError> {
+        self.run_with_kinds(bytes, targets, learn, steps, Some(kinds))
+    }
+
+    /// P7 (plan.md B1, "burn-in masking") wrapper, now EXPRESSED THROUGH THE
+    /// 2.3 KINDS (§H burn-in composition): the first `min(masks,
+    /// self.window)` steps become [`StepKind::MaskedLearn`] (learn passes +
+    /// NO_TARGET sentinel on the WHOLE batch row each) and the remaining
+    /// steps carry the tail kind — [`StepKind::Scored`] on a LEARN call
+    /// (their real `targets` upload + the full pass set) or
+    /// [`StepKind::Frozen`] on a FROZEN call — there is no `kinds = None`
+    /// tail slot in the 2.3 engine: every step of a kinded call carries an
+    /// explicit kind (FIX-n1: this doc previously described a nonexistent
+    /// "kinds = None tail slot").
+    ///
+    /// `masks = 0` is exactly [`Self::run_window`]; `masks` may exceed T
+    /// (the mask clamps to the window length).
+    ///
+    /// Accepted / rejected call-shape matrix (FIX-m1 — the kinds rebuild
+    /// must not narrow the pre-2.3 legal shapes):
+    /// accepted:
+    ///   (learn = true,  targets = Some(tg), masks ≥ 0) — the train reset
+    ///     window: MaskedLearn prefix + Scored tail, real targets at the
+    ///     boundary/tail steps (the pre-2.3 `no_target_steps` shape).
+    ///   (learn = false, targets = Some(tg), masks ≥ 0) — frozen masked
+    ///     window with scoring: MaskedLearn prefix (no learn passes run, so
+    ///     the kind reduces to the legacy NO_TARGET upload on those steps)
+    ///     + Frozen tail; the host Frozen arm recomputes the tail losses
+    ///     from `tg` exactly like the pre-2.3 frozen window (`Some(tg)
+    ///     if !masked => tg[...]` upload rule + host recompute).
+    ///   (learn = false, targets = None,    masks ≥ 0) — the LEGACY frozen
+    ///     masked window that FIX-m1 restores: the pre-2.3 engine accepted
+    ///     this (the sentinel upload made the mask a no-op with no targets
+    ///     and the loss column stayed 0.0); the tail kind is Frozen, so
+    ///     the `Scored kinds require targets` guard never fires and the
+    ///     uploaded STEP_DATA + reported losses are bit-identical to the
+    ///     pre-2.3 shape.
+    /// rejected (by [`Self::encode_window`]'s guards, wording unchanged):
+    ///   (learn = true,  targets = None,    masks ≥ 0) — the stale-DELTA
+    ///     guard (a learn call whose kinds carry MaskedLearn/Scored needs
+    ///     targets; the all-Frozen learn call remains the only legal
+    ///     targets-None learn shape).
+    ///   any call with `targets: None` whose kinds (here: a learn call's
+    ///     Scored tail) score steps — `Scored kinds require targets; none
+    ///     given`. The wrapper never produces that combination.
+    /// Byte-identical to the pre-2.3 `no_target_steps` implementation by
+    /// construction: the STEP_DATA upload branch
+    /// `masked_kinds || plain_no_target` reduces to the old two-rule
+    /// expression for every argument (`run_burnin_window` hits it via the
+    /// masked_kinds prefix; `run_window_steps` via plain_no_target = 0;
+    /// frozen no-target callers via the Some(tg) guard), pinned by T25 (i)'s
+    /// identity pin plus every existing gpu_contract window test, and the
+    /// restored frozen masked shape by the FIX-m1 T29 arm.
     #[allow(dead_code)] // contract API: exercised by train.rs + the test targets
     pub fn run_burnin_window(
         &mut self,
@@ -1643,7 +1794,30 @@ impl Engine {
         masks: u32,
     ) -> Result<WindowOut, GpuError> {
         let masked = masks.min(self.window);
-        self.encode_window(bytes, targets, learn, self.window, masked)
+        let kinds = if masked == 0 {
+            None
+        } else {
+            // FIX-m1: the tail kind follows the caller's learn gate —
+            // Scored on a learn call (real targets), Frozen on a frozen
+            // call. A Frozen tail on a frozen call reproduces the legacy
+            // masked-window semantics exactly: the upload match arm
+            // `Some(tg) => tg[t·b+s]` with learn == false is the legacy
+            // `Some(tg) if !masked` rule verbatim (masked = only the
+            // MaskedLearn prefix), the per-step learn gate is false on
+            // every step (no learning passes run, so the MaskedLearn
+            // prefix cannot consume stale DELTA), and the host Frozen arm
+            // recompute (targets present) / 0.0 coercion (targets None)
+            // is the legacy frozen loss path op-for-op.
+            let tail_kind = if learn {
+                StepKind::Scored
+            } else {
+                StepKind::Frozen
+            };
+            let mut kinds = vec![StepKind::MaskedLearn; masked as usize];
+            kinds.resize(self.window as usize, tail_kind);
+            Some(kinds)
+        };
+        self.run_with_kinds(bytes, targets, learn, self.window, kinds.as_deref())
     }
 
     /// Run exactly `steps` STEPS (1..= self.window) of the window pipeline in
@@ -1654,6 +1828,7 @@ impl Engine {
     /// carries 0.0 (host re-derives argmax/losses from the readback).
     /// Engine state (NEUR/Y/X1IN/EPSA) intentionally persists across calls
     /// — streaming callers (run REPL, generation) advance state per call.
+    #[allow(dead_code)] // contract API: exercised by the test targets (T10, T24, T25 manual-reference arms)
     pub fn run_window_steps(
         &mut self,
         bytes: &[u8],
@@ -1661,16 +1836,26 @@ impl Engine {
         learn: bool,
         steps: u32,
     ) -> Result<WindowOut, GpuError> {
-        self.encode_window(bytes, targets, learn, steps, 0)
+        self.run_with_kinds(bytes, targets, learn, steps, None)
     }
 
-    /// Shared window body for [`Self::run_window`] and
-    /// [`Self::run_burnin_window`]; identical to the pre-P7 `run_window_steps`
-    /// except for `no_target_steps`: every step `t < no_target_steps` has its
-    /// WHOLE batch-row target column uploaded as the engine's NO_TARGET
+    /// The shared window body of [`Self::run_window`],
+    /// [`Self::run_window_steps_kinds`] and [`Self::run_window_steps`]
+    /// (2.3): `kinds == None` is byte-identical to the pre-2.3
+    /// implementation (`no_target_steps = 0`, per-step learn gate = `learn`,
+    /// target column = `Some(tg) if !masked => tg[t·b+s], _ => NO_TARGET`);
+    /// `kinds == Some(k)` (len must == steps) per-step selects the target
+    /// upload + the learn-pass gate (§D.2(2)). The doc comment on the old
+    /// `no_target_steps` parameter is preserved here for the legacy slots.
+    ///
+    /// Legacy doc (pre-2.3): identical to the pre-P7 `run_window_steps`
+    /// except for `no_target_steps`: every step `t < no_target_steps` had
+    /// its WHOLE batch-row target column uploaded as the engine's NO_TARGET
     /// sentinel (u32::MAX = [`NO_TARGET`]) regardless of the caller's target
     /// bytes — burn-in masks STEPS (a full batch row each), so `batch`
-    /// slots share the masked step.
+    /// slots share the masked step. In 2.3 that behaviour lives in the
+    /// `MaskedLearn` kinds wrapper [`Self::run_burnin_window`]; the
+    /// resulting STEP_DATA bytes are IDENTICAL to the legacy rule.
     fn encode_window(
         &mut self,
         bytes: &[u8],
@@ -1678,11 +1863,19 @@ impl Engine {
         learn: bool,
         steps: u32,
         no_target_steps: u32,
+        kinds: Option<&[StepKind]>,
     ) -> Result<WindowOut, GpuError> {
         if steps == 0 || steps > self.window {
             return Err(GpuError::Memory(
                 "steps must be in 1..=window for run_window_steps",
             ));
+        }
+        if let Some(k) = kinds {
+            if k.len() != steps as usize {
+                return Err(GpuError::Memory(
+                    "kinds length must equal steps (one kind per simulation step)",
+                ));
+            }
         }
         let t_len = steps as usize;
         let b = self.batch as usize;
@@ -1703,11 +1896,27 @@ impl Engine {
         // the last target-carrying step (loss_delta leaves DELTA untouched on
         // the no-target path), silently corrupting weights/bias. All real
         // frozen callers pass learn=false, so this only fires on wiring bugs.
+        // (2.3: the same guard class extends to a kinded call whose kinds
+        // carry Scored/MaskedLearn on a learn path without targets — the
+        // GpuError::Validation wording mirrors the stale-DELTA guard per
+        // §D.2(2). The all-Frozen learn call stays LEGAL (it is exactly the
+        // manual frozen+scored comparison reference of T25 (iii) plus the
+        // frozen learn paths; every step is gated to no learning passes, so
+        // no reduce_* runs and no stale DELTA can be consumed).
         if learn && targets.is_none() {
-            return Err(GpuError::Validation(
-                "learn=true requires targets (stale-DELTA guard); none given"
-                    .to_string(),
-            ));
+            if kinds.is_some_and(|k| !k.is_empty() && k.iter().any(|sk| *sk != StepKind::Frozen)) {
+                return Err(GpuError::Validation(
+                    "stale-DELTA guard: a kinded learn call without targets \
+                     must carry only Frozen kinds"
+                        .to_string(),
+                ));
+            }
+            if kinds.is_none() {
+                return Err(GpuError::Validation(
+                    "learn=true requires targets (stale-DELTA guard); none given"
+                        .to_string(),
+                ));
+            }
         }
         if let Some(tg) = targets {
             if tg.len() != t_len * b {
@@ -1718,6 +1927,19 @@ impl Engine {
                     "target byte out of readout range".to_string(),
                 ));
             }
+        }
+        // 2.3 (§D.2(2) second half): a Scored kind needs a target column to
+        // score — a kinded call carrying Scored without `targets` would
+        // upload NO_TARGET and silently score nothing (mask-by-accident);
+        // refuse it with the same Validation wording class as the guards
+        // above. (Frozen-only + learn=false is the frozen callers' shape and
+        // stays legal.)
+        if kinds.is_some_and(|k| {
+            k.iter().any(|sk| *sk == StepKind::Scored) && targets.is_none()
+        }) {
+            return Err(GpuError::Validation(
+                "Scored kinds require targets; none given".to_string(),
+            ));
         }
         if learn && self.meta.eta == 0.0 && self.meta.eta_out == 0.0 {
             return Err(GpuError::Validation(
@@ -1731,18 +1953,76 @@ impl Engine {
         // feed the engine (cur column untouched; the corpus cursor advances
         // through burn-in) but their target column carries the sentinel, so
         // loss_delta skips LOSS/DELTA exactly like the frozen paths.
+        //
+        // 2.3 kinds (§D.2(2), one expression replacing the legacy rule):
+        //   kinded step k[t]  → learn_t = learn && k[t] != Frozen;
+        //                       upload = MaskedLearn ⇒ NO_TARGET,
+        //                                Frozen on a learn path ⇒ NO_TARGET
+        //                                (held steps ignore targets on the
+        //                                GPU — §D.2(4)),
+        //                                else Some(tg)[t·b+s].
+        //   kinds == None     → the legacy rule EXACTLY (`Some(tg) if !masked
+        //                       => tg[t·b+s], _ => NO_TARGET` with
+        //                       masked = t < no_target_steps): every
+        //                       pre-2.3 caller sees the same STEPDATA bytes
+        //                       (T25 (i) pins the shapes' bit-identity).
+        // The per-step learn gate rides the same loop (the Frozen kind
+        // suppresses the learning passes; kinds == None keeps `learn` —
+        // the legacy gate, bit-identical streams).
         let slot_u32 = (STEP_STRIDE / 4) as usize;
         let mut step_data = vec![0u8; t_len * STEP_STRIDE as usize];
+        let mut learn_gates = vec![learn; t_len];
         {
             let words: &mut [u32] = bytemuck::cast_slice_mut(&mut step_data);
             for (t, slot) in words.chunks_mut(slot_u32).enumerate() {
                 let masked = (t as u32) < no_target_steps;
-                for s in 0..b {
-                    slot[s] = bytes[t * b + s] as u32;
-                    slot[b + s] = match targets {
-                        Some(tg) if !masked => tg[t * b + s] as u32,
-                        _ => NO_TARGET,
-                    };
+                match kinds {
+                    Some(k) => {
+                        // Only the Frozen kind gates the learning passes
+                        // (§D.2(2): learn_t = learn && k[t] != Frozen).
+                        learn_gates[t] = learn && k[t] != StepKind::Frozen;
+                        for s in 0..b {
+                            slot[s] = bytes[t * b + s] as u32;
+                            slot[b + s] = match targets {
+                                // MaskedLearn (2.3 burn-in composition):
+                                // learn passes + sentinel target column,
+                                // exactly the legacy masked-step semantics.
+                                _ if k[t] == StepKind::MaskedLearn => NO_TARGET,
+                                // Frozen ON A LEARN PATH (a K-group's held
+                                // step): the sentinel wins over the caller's
+                                // target bytes (§D.2(4) — the held step's
+                                // readout column is not scored and must not
+                                // carry a live target; the T25 (iii)
+                                // equivalence to the manual sequence is
+                                // pinned against exactly this rule). With
+                                // learn == false this arm is unreachable and
+                                // the frozen paths' legacy rule applies
+                                // below — the Frozen-on-frozen-call branch
+                                // is the `targets.is_some()` tail.
+                                Some(tg) if k[t] == StepKind::Frozen && learn => {
+                                    let _ = tg;
+                                    NO_TARGET
+                                }
+                                // Scored (learn-path boundary step) or
+                                // Frozen on a frozen call: the caller's
+                                // target byte (the frozen tail arm below
+                                // makes learn=false Frozen callers see the
+                                // same legacy rule the pre-2.3 engine had).
+                                Some(tg) => tg[t * b + s] as u32,
+                                None => NO_TARGET,
+                            };
+                        }
+                    }
+                    None => {
+                        // Legacy rule, byte-for-byte.
+                        for s in 0..b {
+                            slot[s] = bytes[t * b + s] as u32;
+                            slot[b + s] = match targets {
+                                Some(tg) if !masked => tg[t * b + s] as u32,
+                                _ => NO_TARGET,
+                            };
+                        }
+                    }
                 }
             }
         }
@@ -1789,7 +2069,12 @@ impl Engine {
                 label: Some("lsnn-step-pass"),
                 timestamp_writes: None,
             });
-            self.encode_step(&mut pass, t, learn);
+            // 2.3: the per-STEP learn gate (learn_gates[t] = learn &&
+            // kinds[t] != Frozen on kinded calls, `learn` on the legacy
+            // paths) — a Frozen step dispatches the reduced pass set
+            // P0,P1,P2,P3,traces (§D.2(1)); kinds == None keeps the legacy
+            // whole-window gate.
+            self.encode_step(&mut pass, t, learn_gates[t as usize]);
             drop(pass);
             // P4 fix (plan.md P8 contract "copy per step: Y → STAGE_Y slot t"):
             // Y must be staged INSIDE the step loop — the previous single-pass
@@ -1820,6 +2105,14 @@ impl Engine {
         }
         self.ctx.queue.submit(Some(encoder.finish()));
 
+        // ZERO-STEP-DEPENDING STATE (2.3 kinded-calls note): the noise payload
+        // upload above and the Y/LOSS restaging below depend only on `steps`,
+        // never on the kinds — a kinded call (K>1) and its manual step-wise
+        // twin (K sequential 1-step calls) therefore differ ONLY in the
+        // noise-payload ROW keying documented on D.2(5); with noise_std == 0
+        // (the all-zero payload) the two shapes are bit-identical end to
+        // end, which is exactly T25 (ii)/(iii)'s setup (noise_std = 0).
+
         // ONE map_async + ONE poll for BOTH stagings — sliced to exactly the
         // steps*batch slots this call produced (partial windows must not
         // read stale slots from earlier longer windows). Map errors are
@@ -1843,7 +2136,7 @@ impl Engine {
         drop(guard_l);
         drop(guard_y);
 
-        self.host_outputs(y_f32, l_f32, targets, t_len, b, no_target_steps)
+        self.host_outputs(y_f32, l_f32, targets, t_len, b, no_target_steps, kinds, learn)
     }
 
     /// Host softmax loss + argmax (ties → lowest byte); requires finite Y.
@@ -1857,6 +2150,19 @@ impl Engine {
     /// verbatim and skips the target-based recompute, mirroring the kernel's
     /// masked path exactly (callers' target bytes are ignored there; their
     /// `pred` argmax is still reported per step).
+    ///
+    // ── 2.3 (§D.2(3)): with a kinds slice the scoring rule is PER SLOT —
+    /// `Scored` ⇒ host recompute from the caller's targets (the old learn
+    /// path, unchanged); `MaskedLearn` ⇒ the GPU loss column verbatim (0.0
+    /// from the kernel's no-target branch) and no recompute (the old P7
+    /// masked path); `Frozen` ⇒ on a learn call the GPU loss column
+    /// verbatim, EXACTLY 0.0 (the held step ran with the sentinel target:
+    /// §D.2(4)); on a frozen call (learn == false) the frozen path —
+    /// recompute when targets are provided (the run/chat/gen scoring
+    /// contract), else the GPU column / 0.0 coercion. `kinds == None` ⇒
+    /// the legacy logic exactly (and `learn` is then redundant: the legacy
+    /// frozen path IS the learn=false path for the legacy rule).
+    #[allow(clippy::too_many_arguments)]
     fn host_outputs(
         &self,
         y_f32: Vec<f32>,
@@ -1865,6 +2171,8 @@ impl Engine {
         t_len: usize,
         b: usize,
         no_target_steps: u32,
+        kinds: Option<&[StepKind]>,
+        learn: bool,
     ) -> Result<WindowOut, GpuError> {
         if gpu_losses.len() != t_len * b {
             return Err(GpuError::Memory("loss staging length must be T*B"));
@@ -1887,6 +2195,65 @@ impl Engine {
                 }
             }
             pred[slot] = best as u8;
+            // 2.3 per-slot scoring rule (§D.2(3)); falls through to the
+            // legacy logic when kinds is None.
+            if let Some(k) = kinds {
+                match k[slot / b] {
+                    // MaskedLearn (burn-in composition): the GPU loss column
+                    // is authoritative (0.0 from the kernel's no-target
+                    // branch); the host does NOT recompute.
+                    StepKind::MaskedLearn => {
+                        if !losses[slot].is_finite() {
+                            losses[slot] = 0.0;
+                        }
+                        continue;
+                    }
+                    // Frozen: on a LEARN call the GPU loss column is
+                    // authoritative (EXACTLY 0.0 — the held step ran with
+                    // the sentinel target per the §D.2(4) upload rule); on
+                    // a frozen call the legacy frozen path (recompute when
+                    // the caller provided targets — the run/chat/gen
+                    // scoring contract — else the GPU column / 0.0
+                    // coercion). The frozen-call recompute body is the
+                    // legacy formula VERBATIM (identical f32 op order).
+                    StepKind::Frozen => {
+                        if learn {
+                            if !losses[slot].is_finite() {
+                                losses[slot] = 0.0;
+                            }
+                            continue;
+                        }
+                        match targets {
+                            Some(tg) => {
+                                let t = tg[slot] as usize;
+                                let mx =
+                                    row.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                                let mut ssum = 0.0f32;
+                                for &v in row {
+                                    ssum += (v - mx).exp();
+                                }
+                                let p = ((row[t] - mx).exp() / ssum).max(1e-30);
+                                let loss = -p.ln();
+                                if !loss.is_finite() {
+                                    return Err(GpuError::Validation(
+                                        "loss is non-finite".to_string(),
+                                    ));
+                                }
+                                losses[slot] = loss;
+                            }
+                            None => {
+                                if !losses[slot].is_finite() {
+                                    losses[slot] = 0.0;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    // Scored: the legacy learn-path recompute (falls through
+                    // to the shared `if let Some(tg)` arm below).
+                    StepKind::Scored => {}
+                }
+            }
             // P7: a burn-in step's GPU loss is authoritative (0.0 from the
             // kernel's no-target branch); the host does NOT recompute from
             // the caller's target bytes there.
@@ -1921,6 +2288,72 @@ impl Engine {
             }
         }
         Ok(WindowOut { losses, pred })
+    }
+
+    // ------------------------------------------------------------------ K steps
+
+    /// Part 2 (2.3): expand `bytes` into K simulation steps — per byte K−1
+    /// [`StepKind::Frozen`] steps + 1 group-boundary step of kind
+    /// `boundary_kind` ([`StepKind::Scored`] on learn paths, [`StepKind::Frozen`]
+    /// on frozen paths). Returns the expanded interleaved byte row (same
+    /// batch-major interleave as the callers' fill loops: slot `t·B + b`
+    /// carries stream `b`'s byte at macro-step `t`; a held step repeats its
+    /// group's byte in the cur column) and the kinds vector of len
+    /// `bytes.len() · K` (the caller uploads `targets` for the boundary
+    /// steps only; Frozen slots ignore targets on learn paths via the
+    /// sentinel rule of [`Engine::encode_window`]).
+    ///
+    /// Shared by all four modes so the expansion exists exactly once
+    /// (§D.2(4)); `bytes` must be empty or `k <= 16` sane (the CLI caps K,
+    /// this helper only mirrors the expansion shape).
+    #[allow(dead_code)] // contract API: exercised by the mode loops + T25
+    pub fn expand_steps_per_byte(
+        bytes: &[u8],
+        k: u32,
+        boundary_kind: StepKind,
+    ) -> (Vec<u8>, Vec<StepKind>) {
+        let mut out_bytes = Vec::with_capacity(bytes.len() * k as usize);
+        let mut kinds = Vec::with_capacity(bytes.len() * k as usize);
+        for &byte in bytes {
+            // K−1 held steps: Frozen, byte repeated in the cur column.
+            for _ in 0..k.saturating_sub(1) {
+                out_bytes.push(byte);
+                kinds.push(StepKind::Frozen);
+            }
+            // The group-boundary step.
+            out_bytes.push(byte);
+            kinds.push(boundary_kind);
+        }
+        (out_bytes, kinds)
+    }
+
+    /// Indices (into the expanded arrays) of every group-boundary step —
+    /// the slots the callers score/metric-account (per byte, as at K = 1).
+    /// For `bytes.len() · K` expanded steps this is
+    /// `(0..bytes.len()).map(|m| m·K + K − 1)`.
+    #[allow(dead_code)] // contract API: exercised by the mode loops + T25
+    pub fn boundary_slots(steps_expanded: u32, k: u32) -> Vec<usize> {
+        if k == 0 {
+            return Vec::new();
+        }
+        (0..steps_expanded as usize)
+            .step_by(k as usize)
+            .map(|s| s + k as usize - 1)
+            .take_while(|&s| s < steps_expanded as usize)
+            .collect()
+    }
+
+    /// The `kinds = None` variant of the shared window body — the plain
+    /// paths' single entry (§D.2(2): byte-identical legacy streams).
+    fn run_with_kinds(
+        &mut self,
+        bytes: &[u8],
+        targets: Option<&[u8]>,
+        learn: bool,
+        steps: u32,
+        kinds: Option<&[StepKind]>,
+    ) -> Result<WindowOut, GpuError> {
+        self.encode_window(bytes, targets, learn, steps, 0, kinds)
     }
 
     // ------------------------------------------------------------- model I/O

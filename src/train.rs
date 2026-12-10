@@ -92,7 +92,7 @@
 //! `drift_stats` / `reservoir_verdict` helpers below `param_drift_l1` and
 //! the in-run_train summary block before the final `Model::save`).
 
-use crate::gpu::Engine;
+use crate::gpu::{Engine, StepKind};
 use crate::rng::{salt, SplitMix64};
 use crate::savefile::{Meta, Model};
 use crate::topology::{NeuronParams, Topology};
@@ -148,6 +148,15 @@ pub struct TrainCfg {
     /// models). Default off: the training trajectory stays bit-identical
     /// to the pre-B3 engine (all-zero IBIAS ⇒ the `+ 0.0` add identity).
     pub learn_bias: bool,
+    /// Part 2 (2.3) `--steps-per-byte K` (1..=16, `K <= window`; default 1
+    /// = the pre-2.3 engine): each fed byte occupies K simulation steps —
+    /// K−1 Frozen (held) steps + 1 Scored group-boundary step per byte;
+    /// a burn-in byte's whole K-group is MaskedLearn (§D.1). NOT persisted
+    /// in the savefile (train-schedule flag class, like `--noise-std`);
+    /// the ring math (`pos0 += T·B`) is unchanged — windows are byte-
+    /// windows as today. Default 1 keeps every path bit-identical
+    /// (T25 (i)'s plumbing-identity pin).
+    pub steps_per_byte: u32,
 }
 
 /// P7 B4: the PINNED INIT parameter snapshot — the learned-parameter
@@ -277,6 +286,14 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
                 "bias: I_bias always applied ({}; learn gate --learn-bias)",
                 if cfg.learn_bias { "learning on" } else { "learning off" }
             ),
+            // Part 2 (2.3): the steps-per-byte schedule line (the flag is
+            // never persisted in the model — the banner is the honest
+            // per-run statement, exactly like the noise/bias lines).
+            format!(
+                "steps-per-byte: {} (each input byte held {} simulation steps; scored at the group boundary)",
+                cfg.steps_per_byte,
+                cfg.steps_per_byte
+            ),
         ],
     );
 
@@ -330,6 +347,11 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
     }
     // Burn-in length for the reset windows (the engine clamps to T again).
     let burn = cfg.burn_in;
+    // Part 2 (2.3): the burn-in mask is BYTE-granular — `min(B, T)` BYTE
+    // groups of the reset window are MaskedLearn (§D.1: "the first
+    // `masked_steps` byte groups become MaskedLearn"). At K = 1 this is
+    // exactly the pre-2.3 per-step mask (`min(B, T)` masked steps).
+    let burn_bytes = burn.min(cfg.window) as usize;
     // Window footprint: the highest corpus index touched by a window is
     // pos0 + T*B + B - 1 (the last byte's target is one batch row beyond
     // the window), so a window spans (T+1)*B consecutive corpus indices.
@@ -434,6 +456,17 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
     // never the init reference (the pin is not re-baselined by design).
     let mut drift_baseline: Option<Model> = None;
 
+    // ── Part 2 (2.3) K-steps-per-byte constants ─────────────────────────
+    //
+    // `bytes_per_call = window / K` (floor, ≥ 1 — the CLI guarantees
+    // `K ≤ window`), `steps_per_call = bytes_per_call · K ≤ window`: the
+    // engine CALL is chunked so no call exceeds the window grid. At K = 1
+    // this is exactly ONE call per window (bytes_per_call = T) — the
+    // command streams, the noise substream cadence and the slot usage stay
+    // bit-identical to the pre-2.3 engine (D.2(5); T25 (i) pins it).
+    let k_steps = cfg.steps_per_byte.max(1);
+    let bytes_per_call = (cfg.window / k_steps).max(1) as usize;
+
     for i in 0..steps {
         // ── P7 B1 reset point ────────────────────────────────────────────
         // A reset happens right BEFORE window `i+1` runs (the reset
@@ -489,24 +522,137 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
         // The window itself: burn-in masking applies ONLY to the reset
         // window — the RESET (engine state clearing) happens after window
         // `r` (for every `r` in `reset_at`), so the window at index `r+1`
-        // is the reset window and gets the NO_TARGET prefix. The mask
-        // clamps to the window length T here (the engine clamps again —
-        // the same min(B, T) of the plan contract; clamping locally keeps
-        // the slot accounting below exact).
+        // is the reset window and gets the MaskedLearn prefix (2.3:
+        // burn-in composes at BYTE-GROUP granularity per §D.1 — the first
+        // `min(B, T)` BYTE groups are MaskedLearn, exactly the old
+        // min(B, T)-steps masked-prefix semantics at K-group granularity).
+        // The mask clamps to the window length T here (the engine clamps
+        // again — the same min(B, T) of the plan contract; clamping
+        // locally keeps the slot accounting below exact).
+        //
+        // 2.3 chunking (§D.2(5)): the window's T bytes are split into
+        // `ceil(T / bytes_per_call)` engine calls, each carrying
+        // `bytes_per_call` byte groups expanded to `steps_per_call`
+        // simulation steps (expand_steps_per_byte per stream, batch-major
+        // interleave exactly like the fill loop above; one
+        // `run_window_steps_kinds`/`run_burnin_window`-kinds call per
+        // chunk). At K = 1 this degenerates to ONE call = the old
+        // `run_window`/`run_burnin_window` with kind vectors of all-
+        // Scored / MaskedLearn-prefix — the byte-identical plumbing
+        // T25 (i) pins (`expand_steps_per_byte` at K=1 is the identity).
         let masked_steps = if i > 0 && reset_at.binary_search(&(i - 1)).is_ok() {
-            burn.min(cfg.window) as usize
+            burn_bytes
         } else {
             0usize
         };
-        let out = if masked_steps > 0 {
-            engine
-                .run_burnin_window(&bytes, Some(&targets), true, masked_steps as u32)
-                .map_err(|e| e.to_string())?
-        } else {
-            engine
-                .run_window(&bytes, Some(&targets), true)
-                .map_err(|e| e.to_string())?
-        };
+        let mut losses_all: Vec<f32> = Vec::with_capacity(t * b);
+        let mut pred_all: Vec<u8> = Vec::with_capacity(t * b);
+        {
+            let mut call_start = 0usize;
+            while call_start < t {
+                let n_bytes = bytes_per_call.min(t - call_start);
+                // PHASE-MAJOR expansion (2.3): engine step `ts` of the call
+                // is byte group `ts / K`, phase `ts % K` — the step's WHOLE
+                // batch row carries every stream's byte of that group, so
+                // ONE kind per step (§D.2(2): len == steps, one kind covers
+                // the row) applies uniformly to all streams. The expanded
+                // row keeps the legacy batch-major interleave in the sense
+                // that matters at K = 1 (slot ts·B + b = byte(ts, b)) and
+                // the held-step repeat contract of §D.2(4) (each of the K
+                // steps of group m carries the group byte in the cur
+                // column). (A naïve per-stream group-first emission would
+                // mix phases across streams within one engine step at
+                // B > 1 — no per-step kind could then describe the row.)
+                let k_us = k_steps as usize;
+                let steps_call = n_bytes * k_us;
+                let mut exp_bytes = Vec::with_capacity(steps_call * b);
+                let mut exp_targets = Vec::with_capacity(steps_call * b);
+                let mut kinds: Vec<StepKind> = Vec::with_capacity(steps_call);
+                for ts in 0..(n_bytes * k_us) {
+                    let group = ts / k_us;
+                    let boundary = ts % k_us == k_us - 1;
+                    let wtt = call_start + group; // window byte-slot index
+                    // FIX-M2 (T28): the burn-in kinds patch is gated to the
+                    // RESET window exactly as the pre-2.3 loop was
+                    // (`if masked_steps > 0 { run_burnin_window(...,
+                    // masked_steps) } else { run_window(...) }`): masked_steps
+                    // == burn_bytes on a reset window and 0 elsewhere, so
+                    // `wtt < masked_steps` reproduces the legacy per-window
+                    // mask shape — `wtt < burn_bytes` (the pre-fix text)
+                    // leaked the mask into EVERY window whenever
+                    // --burn-in > 0 (breaking the K=1 legacy trajectory for
+                    // burn-in runs; pinned byte-level no-op by T28's
+                    // burn-without-reset arm).
+                    let mask_group = wtt < masked_steps;
+                    kinds.push(if mask_group {
+                        // Burn-in composition (§D.1): the whole K-group of a
+                        // burn-in byte is MaskedLearn (learn passes + the
+                        // sentinel on ALL K steps — ×K the pre-2.3 masked-
+                        // step semantics, deterministic, T17(v)/T19-pinned).
+                        StepKind::MaskedLearn
+                    } else if boundary {
+                        StepKind::Scored
+                    } else {
+                        StepKind::Frozen
+                    });
+                    for bb in 0..b {
+                        // Held steps repeat the group byte in the cur column
+                        // (§D.2(4)); the targets slice carries the real
+                        // target byte at the boundary step and an INERT
+                        // in-range group byte elsewhere (learn-path Frozen
+                        // steps upload the sentinel regardless — §D.2(4) —
+                        // and MaskedLearn slots likewise; the entries exist
+                        // for the engine's length/range validation only).
+                        let byte = bytes[wtt * b + bb];
+                        exp_bytes.push(byte);
+                        exp_targets.push(if boundary {
+                            targets[wtt * b + bb]
+                        } else {
+                            byte
+                        });
+                    }
+                }
+                debug_assert_eq!(exp_bytes.len(), steps_call * b);
+                debug_assert_eq!(kinds.len(), steps_call);
+                debug_assert_eq!(exp_targets.len(), steps_call * b);
+                // ONE kinded engine call per chunk: the kinds vector fully
+                // encodes the semantics (Scored boundaries, Frozen held
+                // steps, MaskedLearn burn-in groups) — the masked/plain
+                // branch of the pre-2.3 loop collapses into it (§D.4: "one
+                // encode_window(.., Some(&kinds))-level call"; burn-in is
+                // the per-group kinds patch above). `steps` =
+                // n_bytes·K ≤ window (the CLI caps K ≤ window and
+                // bytes_per_call = window/K floor).
+                let out = engine
+                    .run_window_steps_kinds(
+                        &exp_bytes,
+                        Some(&exp_targets),
+                        true,
+                        &kinds,
+                        steps_call as u32,
+                    )
+                    .map_err(|e| e.to_string())?;
+                debug_assert_eq!(out.losses.len(), steps_call * b);
+                // Map the call's boundary slots back to window slots:
+                // window byte slot (wtt, bb)'s scored loss lives at the
+                // group's BOUNDARY step, stream-row slot
+                // (group·K + K−1)·B + bb (held steps are not scored).
+                for group in 0..n_bytes {
+                    let engine_slot =
+                        (group * k_us + k_us - 1) * b;
+                    for bb in 0..b {
+                        losses_all.push(out.losses[engine_slot + bb]);
+                        pred_all.push(out.pred[engine_slot + bb]);
+                    }
+                }
+                call_start += n_bytes;
+            }
+        }
+        // The window outputs in the LEGACY slot view (window byte-slot
+        // layout, exactly the pre-2.3 shapes): held steps are not scored
+        // and appear nowhere in the metrics (per-byte semantics, §D.4).
+        let out_losses = losses_all;
+        let out_preds = pred_all;
         // Drift meaning (see the throttle comment above the loop): the mean
         // |Δ| between this logged window's after-model and the baseline in
         // `drift_baseline` (the previous logged window's after-model, or the
@@ -521,7 +667,7 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
             drift_baseline = Some(after);
         }
 
-        let n_slots = out.losses.len();
+        let n_slots = out_losses.len();
         let mut loss_sum = 0.0f64;
         let mut hits: usize = 0;
         // Slots counted ONCE for this window's per-window loss/acc: all
@@ -572,8 +718,8 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
                     if tt < masked_steps {
                         continue; // P7: burn-in slot — not scored anywhere
                     }
-                    loss_sum += out.losses[slot] as f64;
-                    if out.pred[slot] == targets[slot] {
+                    loss_sum += out_losses[slot] as f64;
+                    if out_preds[slot] == targets[slot] {
                         hits += 1;
                     }
                     unique += 1;
@@ -582,14 +728,13 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
             }
             slots = unique;
         } else {
-            for (slot, &l) in out.losses.iter().enumerate() {
+            for (slot, &l) in out_losses.iter().enumerate() {
                 if (slot / b) < masked_steps {
                     continue; // P7: burn-in slot — not scored anywhere
                 }
                 loss_sum += l as f64;
             }
-            hits = out
-                .pred
+            hits = out_preds
                 .iter()
                 .zip(targets.iter())
                 .enumerate()
@@ -612,7 +757,10 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
         tot_loss += loss_sum;
         tot_hits += hits as u64;
         windows += 1;
-        trained_added += cfg.window as u64; // temporal steps actually run
+        // 2.3 (§D.4): steps_trained counts SCORED MACRO-STEPS (= BYTES),
+        // matching chat's per-byte steps_trained convention — NOT raw sim
+        // steps (one byte group = one scored boundary regardless of K).
+        trained_added += cfg.window as u64; // scored macro-steps (= bytes)
 
         if i == 0 || (i + 1) % 25 == 0 {
             // `logged` recomputed here stays in lockstep with the readback

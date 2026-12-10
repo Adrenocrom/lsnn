@@ -90,6 +90,33 @@
 //   * update_eprop / update_out read NEUR.x1 BEFORE `traces` (= x1^{t-1})
 //   * update_input reads X1IN AFTER `trace_input` (current byte's trace)
 //   * input-block eligibility uses postsyn psi_j but has no eps_a term.
+//
+// Part 2 (2.1) spike-skip: `deliver` and `readout` hold a per-presyn z-skip
+// guard (the `zc != 0.0` compare feeding an `if`, see the kernel comments)
+// around the accumulation. Bit-exactness proof (see
+// part2_design.md §B.1): NEUR.z is written by `integrate`'s
+// `zf = select(0.0, 1.0, z)` every step, so z is EXACTLY +0.0 or +1.0
+// (never −0.0, never nonbinary); W/WOUT are finite (the savefile loader
+// rejects non-finite sections; the reduce_* kernels clamp |W| ≤ 8), so each
+// skipped term is an additive ±0.0 and
+//   acc + (±0.0) == acc   resp.   fma(W_ij, ±0.0, acc) == acc
+// bit-exactly in IEEE round-to-nearest (an accumulator starting at the
+// literal 0.0 can never be −0.0). The skipped term's ORDER is unchanged
+// (ascending c / ascending j), which is what makes the skip itself
+// bit-neutral. NVIDIA-615 driver-safety: the comparison result is never
+// materialized as a bool VALUE (a keep-style `let` binding or a `select(…)`
+// driven by it) — it
+// feeds CONTROL FLOW only (an `if` around the zc compare), the
+// documented-safe shape on the SIGILL-affected 615.78.08 shader compiler;
+// the guard does not raise either hot loop's dynamic-bool count. Divergence: in `deliver` all 64
+// lanes of a workgroup share (gid.z layer, gid.y batch) and iterate the
+// same c, so the branch is WORKGROUP-UNIFORM (zero divergence — a whole
+// 64-lane W fetch wave is culled per silent presyn); in `readout` the lanes
+// are uniform at B == 1 and predicated per lane at B > 1. The original
+// un-guarded loops stay available as the TEST-ONLY dense reference entry
+// points `deliver_dense` / `readout_dense` below (not compiled into the
+// production engine pipelines — the T23 bit-identity rig binds them
+// separately; part2_design.md §B.5).
 
 const CLAMP_DW: f32 = 0.05;
 const CLAMP_W: f32 = 8.0;
@@ -422,7 +449,19 @@ fn deliver(@builtin(global_invocation_id) gid: vec3<u32>) {
         let cols = bt0.w;
         let wo = bt1.y;
         for (var c = 0u; c < cols; c = c + 1u) {
-            acc = acc + W[wo + i * cols + c] * NEUR[state(src_off + c, b)].z;
+            // Part 2 (2.1) spike-skip: silent presyn (z == 0.0 exactly) adds
+            // an exact ±0.0 term, so the guarded expression is BIT-IDENTICAL
+            // to evaluating it (see the §B.1 proof in the file header). The
+            // branch is workgroup-uniform here (every lane of a workgroup
+            // shares gid.z/gid.y and iterates the same c ⇒ same z) and
+            // feeds CONTROL FLOW only (NVIDIA-615-safe: never materialized
+            // as a bool value). Accumulation order stays ascending-c; the
+            // guarded expression text is byte-identical to the unguarded
+            // line in the TEST-ONLY `deliver_dense` reference below.
+            let zc = NEUR[state(src_off + c, b)].z;
+            if (zc != 0.0) {
+                acc = acc + W[wo + i * cols + c] * zc;
+            }
         }
     }
     let dst = state(info.x + i, b);
@@ -514,7 +553,16 @@ fn readout(@builtin(global_invocation_id) gid: vec3<u32>) {
     let b = g % P.batch;
     var acc = 0.0;
     for (var j = 0u; j < P.n_hidden_total; j = j + 1u) {
-        acc = acc + WOUT[k * P.n_hidden_total + j] * NEUR[state(j, b)].z;
+        // Part 2 (2.1) spike-skip: same exact-±0.0 / bit-identity argument
+        // as the `deliver` guard (see the §B.1 proof in the file header).
+        // Control-flow-only guard (NVIDIA-615-safe, no bool value); the
+        // branch is workgroup-uniform at B == 1 and predicated per lane at
+        // B > 1 (b-lanes of a workgroup differ). Accumulation order stays
+        // ascending-j; expression text byte-identical to `readout_dense`.
+        let zc = NEUR[state(j, b)].z;
+        if (zc != 0.0) {
+            acc = acc + WOUT[k * P.n_hidden_total + j] * zc;
+        }
     }
     acc = acc + BIASBUF[k];
     let yidx = b * P.n_out + k;
@@ -956,3 +1004,83 @@ fn reduce_ibias(@builtin(global_invocation_id) gid: vec3<u32>) {
     let db = clamp(P.eta * sum, -CLAMP_DW, CLAMP_DW);
     IBIAS[j] = clamp(IBIAS[j] - db, -CLAMP_W, CLAMP_W);
 }
+
+// ============================ Part 2 (2.1): TEST-ONLY dense reference entries
+//
+// `deliver_dense` / `readout_dense` are VERBATIM copies of the pre-2.1
+// UN-guarded accumulation loops of `deliver` / `readout` (same expression
+// text, same ascending order, no z skip, no new bools). They exist solely
+// for the T23 bit-identity pin: the test rig compiles THIS module and binds
+// the skip kernels AND these dense references into its own pipelines, then
+// requires raw-buffer-bit equality between the two paths on mixed-z,
+// all-silent and all-firing fixtures (part2_design.md §B.5).
+//
+// They are deliberately NOT wired into gpu.rs::Pipelines — production keeps
+// the single guarded path; these entries only ever run from test rigs (zero
+// production dispatches, zero new buffers, zero dispatch changes). The
+// dense bodies must NEVER carry the `if (zc` skip guard (drift-guarded by
+// the shader_source_drift_guard test) and they must stay byte-identical to
+// the guarded kernels' inner expressions so any future FMA-contraction
+// change affects both paths identically (T23's pin then still compares
+// like-for-like).
+
+/// TEST-ONLY dense copy of `deliver` (pre-2.1 loop, no spike-skip guard).
+@compute @workgroup_size(64)
+fn deliver_dense(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let layer = gid.z;
+    if (layer >= P.layer_count) {
+        return;
+    }
+    let info = HTBL[layer];
+    let i = gid.x;
+    if (i >= info.y) {
+        return;
+    }
+    let b = gid.y;
+    var acc = 0.0;
+    for (var k = 0u; k < P.n_blocks; k = k + 1u) {
+        let bt0 = BLOCKTBL[k * 2u];
+        let bt1 = BLOCKTBL[k * 2u + 1u];
+        let kind = bt0.x;
+        if (kind < 1u || kind > 3u) {
+            continue;
+        }
+        if (bt0.z != layer) {
+            continue;
+        }
+        if (i >= bt1.x) {
+            continue;
+        }
+        if (bt0.y >= P.layer_count) {
+            continue;
+        }
+        let src_off = HTBL[bt0.y].x;
+        let cols = bt0.w;
+        let wo = bt1.y;
+        for (var c = 0u; c < cols; c = c + 1u) {
+            acc = acc + W[wo + i * cols + c] * NEUR[state(src_off + c, b)].z;
+        }
+    }
+    let dst = state(info.x + i, b);
+    CUR[dst] = CUR[dst] + acc;
+}
+
+/// TEST-ONLY dense copy of `readout` (pre-2.1 loop, no spike-skip guard).
+@compute @workgroup_size(64)
+fn readout_dense(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let g = lane0(gid);
+    let n = P.n_out * P.batch;
+    if (g >= n) {
+        return;
+    }
+    let k = g / P.batch;
+    let b = g % P.batch;
+    var acc = 0.0;
+    for (var j = 0u; j < P.n_hidden_total; j = j + 1u) {
+        acc = acc + WOUT[k * P.n_hidden_total + j] * NEUR[state(j, b)].z;
+    }
+    acc = acc + BIASBUF[k];
+    let yidx = b * P.n_out + k;
+    Y[yidx] = P.kappa * Y[yidx] + acc;
+}
+// ============================ end TEST-ONLY dense reference entries ============================
