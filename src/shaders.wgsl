@@ -26,7 +26,11 @@
 //   14 BLOCKTBL ro vec4u ×2 per block ([kind, src, dst, cols],[rows, w_off, 0,0])
 //   15 LAYPAR   ro vec4f per hidden layer [alpha, rho, v_th(=1), gamma_pd]
 //   16 CUR      rw f32 per hidden neuron × batch (per-step accumulator)
-//   17 FB       ro f32 [n_out × hidden_total] ([k][j] feedback, row-major)
+//   17 FB       rw f32 [n_out × hidden_total] ([k][j] feedback, row-major)
+//               (3.3 --kp: read_write since Kolen–Pollack — reduce_out
+//               mirrors WOUT's update into FB with the SAME dw + decay;
+//               3.2/3.3 OFF ⇒ never written by any kernel — the read-only
+//               era's semantics, one extra buffer the same shape WOUT has)
 //   18 X1IN     rw f32 n_in × batch (persistent input traces)
 //   21 NOISE    ro f32 [window × hidden_total] per-window noise payload
 //               (uploaded per window BEFORE the steps, host-seeded; see the
@@ -36,6 +40,27 @@
 //   23 DELBIAS  rw f32 per hidden neuron × batch (per-stream bias gradient)
 //   19 NEUR     rw array<Neur> (32 B: v,a,x1,z,psi,rate,refr,pad) per unit × batch
 //   20 HTBL     ro vec4u per hidden layer [neuron_off, size, 0, 0]
+//
+// 3.2 --adam optimizer moments (bindings 24..=29): weights-proportional f32
+// Adam state, allocated + zero-filled by gpu.rs Buffers::new, uploaded to
+// ZERO by upload_model (fresh Adam state on model load — NOT persisted in
+// the savefile: warm-restart contract, see README + gpu.rs docs):
+//   24 ADAMC    rw f32 [window × 4] per-step constant grid (dynamic offsets
+//               t·256, the STEPDATA/LOSS pattern): slot t = [c1, c2, 0, 1],
+//               c1 = 1−β1^t, c2 = 1−β2^t with t INCLUDING the current step
+//               (host-computed — NO pow() in this file). The kernels read
+//               ADAMC for their t-slot only (t = the dispatch's
+//               dynamic-offset slot index, exactly LOSS/STEPDATA's decode).
+//   25 M_W      rw f32 syn × 1st moments for W (packed synapse order)
+//   26 V_W      rw f32 syn × 2nd moments for W
+//   27 M_WOUT   rw f32 out_syn × 1st moments for WOUT ([k][j], WOUT order)
+//   28 V_WOUT   rw f32 out_syn × 2nd moments for WOUT ([k][j], WOUT order)
+//   29 M_IBX    rw f32 packed BIAS moments, one buffer for the two small
+//               families: [readout m at [0, n_out)][readout v at
+//               [n_out, 2·n_out)][hidden m at [2·n_out, 2·n_out + ht)]
+//               [hidden v at [2·n_out + ht, 2·n_out + 2·ht)]. reduce_bias
+//               lane k decodes m at k / v at n_out + k; reduce_ibias lane
+//               j decodes m at 2·n_out + j / v at 2·n_out + ht + j.
 //
 // P7 B2 state noise (only buffer NOT owned by Buffers::new): per WINDOW the
 // HOST (gpu.rs) derives a seeded Gaussian current payload [window ×
@@ -77,6 +102,26 @@
 // update_eprop → update_out → update_ibias (P7 B3)] → traces →
 // [reduce_apply → reduce_out → reduce_bias → reduce_ibias (P7 B3)]
 // (p7 B2: integrate + NOISE — see the binding-21 note).
+//
+// 3.2/3.3 optimizer plane (P8 note): the four reduce_* kernels carry the
+// `--adam` adaptive-optimizer branch (gated by `P.adam == 1`, uniform — NO
+// new entry point, pipeline, or dispatch: the Adam moment/step math is
+// folded directly INTO each kernel over its own parameter's moment buffers,
+// expression-identical in all four; adam_update was merged per-kernel)
+// and the `--kp` Kolen–Pollack branch (gated by `P.kp == 1`, reduce_out
+// ONLY: the readout kernel already computes a dw per WOUT element, and FB's
+// index space is IDENTICAL to WOUT's — [k][j] row-major both — so the same
+// dw and the same decay mirror exactly). When both flags are OFF the legacy
+// branch expressions run UNCHANGED (bit-identical to the pre-3.2 engine).
+// Per-step Adam constants: c1/c2 (the bias corrections 1−β^t INCLUDING the
+// current step) are HOST-computed (no pow() in this file) and uploaded into
+// the per-step ADAMC slot grid (binding 24, dynamic offsets t·256 — the
+// STEPDATA/LOSS pattern), exactly one slot value per learn step; the engine
+// counts learn steps host-side (`adam_t`, gpu.rs) so Frozen steps never
+// advance t. KP staleness: learn_signal (P4) reads FB written by reduce_out
+// (P8) — this step's LJ therefore sees FB from the PREVIOUS learn step
+// (one-step staleness, accepted: the read is a pass boundary behind the
+// write, mirroring the DELW→reduce_apply within-step ordering).
 //
 // Layer dispatches: `deliver`, `integrate` and `traces` run as ONE pass each
 // with gid.z = hidden layer index, gid.x = neuron within that layer and
@@ -279,6 +324,23 @@ struct ParamsStatic {
     c_r: f32,
     dt_ms: f32,
     kappa: f32,
+    // 3.2/3.3 optimizer plane (host-validated): `adam`/`kp` are the 0/1
+    // feature gates (`--adam` / `--kp`); β1/β2/eps ride the same uniform as
+    // the LR fields. The bias-corrections c1/c2 come per STEP through the
+    // ADAMC slot grid (binding 24) — NOT through this uniform (a per-step
+    // value in a per-window struct would be stale).
+    adam: u32,
+    adam_beta1: f32,
+    adam_beta2: f32,
+    adam_eps: f32,
+    kp: u32,
+    kp_decay: f32,
+    // Uniform address-space padding: the WGSL uniform layout rounds struct
+    // sizes up to a multiple of 16 B, so the six optimizer fields (24 B on
+    // top of the legacy 64 B = 88 B) are padded to 96 B. The fields are
+    // never read; the host uploads zeros.
+    adam_pad0: u32,
+    adam_pad1: u32,
 }
 
 struct Neur {
@@ -312,7 +374,10 @@ struct Neur {
 @group(0) @binding(14) var<storage, read> BLOCKTBL: array<vec4u>;
 @group(0) @binding(15) var<storage, read> LAYPAR: array<vec4f>;
 @group(0) @binding(16) var<storage, read_write> CUR: array<f32>;
-@group(0) @binding(17) var<storage, read> FB: array<f32>;
+// 3.3 --kp: FB is read_write since Kolen–Pollack (reduce_out mirrors the
+// WOUT update into FB with the same dw + decay; with --kp OFF no kernel
+// writes it — the read-only era's semantics unchanged).
+@group(0) @binding(17) var<storage, read_write> FB: array<f32>;
 @group(0) @binding(18) var<storage, read_write> X1IN: array<f32>;
 @group(0) @binding(19) var<storage, read_write> NEUR: array<Neur>;
 @group(0) @binding(20) var<storage, read> HTBL: array<vec4u>;
@@ -337,6 +402,19 @@ struct Neur {
 // uninitialized read — the same reasoning as the NOISE binding above).
 @group(0) @binding(22) var<storage, read_write> IBIAS: array<f32>;
 @group(0) @binding(23) var<storage, read_write> DELBIAS: array<f32>;
+
+// 3.2 --adam optimizer state (see the binding-table block above for the
+// exact shapes/offsets). All buffers are weights-proportional (NOT
+// batch-scaled), zero-filled at engine construction and re-zeroed by
+// upload_model (fresh Adam state on load; never saved in the v4 file).
+// With `--adam` OFF these buffers are never read or written (the kernels'
+// legacy branch touches none of them).
+@group(0) @binding(24) var<storage, read_write> ADAMC: array<f32>;
+@group(0) @binding(25) var<storage, read_write> M_W: array<f32>;
+@group(0) @binding(26) var<storage, read_write> V_W: array<f32>;
+@group(0) @binding(27) var<storage, read_write> M_WOUT: array<f32>;
+@group(0) @binding(28) var<storage, read_write> V_WOUT: array<f32>;
+@group(0) @binding(29) var<storage, read_write> M_IBX: array<f32>;
 
 fn lane0(g: vec3<u32>) -> u32 {
     return g.x + g.y * CHUNK;
@@ -369,6 +447,14 @@ fn cur_of(b: u32) -> u32 {
 
 fn tgt_of(b: u32) -> u32 {
     return STEPDATA[P.batch + b];
+}
+
+/// 3.2: base index of THIS step's ADAMC slot (the buffer rides the same
+/// dynamic-offset slot grid as LOSS/STEPDATA — gpu.rs supplies the per-step
+/// offset `t * 256`; element u32 offsets inside the slot: [0] = c1,
+/// [1] = c2, [2] = 0, [3] = 1 — see the binding-table block).
+fn t_slot() -> u32 {
+    return 0u;
 }
 
 // ---------------------------------------------------------------- P0: zero
@@ -939,8 +1025,23 @@ fn reduce_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
     // The accumulated (already batch-summed) fixed-point total of this step.
     let sum = atomicLoad(&DELW[g]);
     let mean = f32(sum) / (DEW_SCALE * f32(P.batch));
-    let dw = clamp(P.eta * mean, -CLAMP_DW, CLAMP_DW);
-    W[g] = clamp(W[g] - dw, -CLAMP_W, CLAMP_W);
+    if (P.adam == 1u) {
+        // 3.2: per-STEP bias corrections from the slot grid (t = this
+        // step's dynamic-offset slot; c1 = 1−β1^t, c2 = 1−β2^t including
+        // the current step — uploaded host-side by the engine, see gpu.rs).
+        let c1 = ADAMC[t_slot()];
+        let c2 = ADAMC[t_slot() + 1u];
+        let mm = P.adam_beta1 * M_W[g] + (1.0 - P.adam_beta1) * mean;
+        let vv = P.adam_beta2 * V_W[g] + (1.0 - P.adam_beta2) * mean * mean;
+        M_W[g] = mm;
+        V_W[g] = vv;
+        let step = P.eta * (mm / c1) / (sqrt(vv / c2) + P.adam_eps);
+        W[g] = clamp(W[g] - clamp(step, -CLAMP_DW, CLAMP_DW), -CLAMP_W, CLAMP_W);
+    } else {
+        // Legacy path — expression text unchanged (3.2 OFF ⇒ bit-identical).
+        let dw = clamp(P.eta * mean, -CLAMP_DW, CLAMP_DW);
+        W[g] = clamp(W[g] - dw, -CLAMP_W, CLAMP_W);
+    }
     atomicStore(&DELW[g], 0i);
 }
 
@@ -956,8 +1057,42 @@ fn reduce_out(@builtin(global_invocation_id) gid: vec3<u32>) {
         sum = sum + DELWOUT[b * osyn + g];
     }
     sum = sum / f32(P.batch); // mean over batch: keep effective LR independent of --batch
-    let dw = clamp(P.eta_out * sum, -CLAMP_DW, CLAMP_DW);
-    WOUT[g] = clamp(WOUT[g] - dw, -CLAMP_W, CLAMP_W);
+    if (P.adam == 1u) {
+        // 3.2: per-STEP bias corrections from the slot grid (t = this
+        // step's dynamic-offset slot).
+        let c1 = ADAMC[t_slot()];
+        let c2 = ADAMC[t_slot() + 1u];
+        let mm = P.adam_beta1 * M_WOUT[g] + (1.0 - P.adam_beta1) * sum;
+        let vv = P.adam_beta2 * V_WOUT[g] + (1.0 - P.adam_beta2) * sum * sum;
+        M_WOUT[g] = mm;
+        V_WOUT[g] = vv;
+        let step = P.eta_out * (mm / c1) / (sqrt(vv / c2) + P.adam_eps);
+        if (P.kp == 1u) {
+            // 3.3: same dw (the Adam-path step) and same decay for BOTH
+            // matrices — the exact Kolen–Pollack mirror (FB index space ==
+            // WOUT index space, [k][j] row-major both).
+            let a = 1.0 - P.kp_decay;
+            let dw = clamp(step, -CLAMP_DW, CLAMP_DW);
+            WOUT[g] = clamp(a * WOUT[g] - dw, -CLAMP_W, CLAMP_W);
+            FB[g] = clamp(a * FB[g] - dw, -CLAMP_W, CLAMP_W);
+        } else {
+            WOUT[g] = clamp(WOUT[g] - clamp(step, -CLAMP_DW, CLAMP_DW), -CLAMP_W, CLAMP_W);
+        }
+    } else if (P.kp == 1u) {
+        // 3.3 on the legacy (SGD) path: exactly the same dw the legacy
+        // WOUT update applies (computed once, applied to both matrices);
+        // the decay `a = 1 − kp_decay` pulls both toward their common
+        // fixed point (the exact weight-mirror rule).
+        let dw = clamp(P.eta_out * sum, -CLAMP_DW, CLAMP_DW);
+        let a = 1.0 - P.kp_decay;
+        WOUT[g] = clamp(a * WOUT[g] - dw, -CLAMP_W, CLAMP_W);
+        FB[g] = clamp(a * FB[g] - dw, -CLAMP_W, CLAMP_W);
+    } else {
+        // Legacy path — expression text unchanged (3.2/3.3 OFF ⇒
+        // bit-identical).
+        let dw = clamp(P.eta_out * sum, -CLAMP_DW, CLAMP_DW);
+        WOUT[g] = clamp(WOUT[g] - dw, -CLAMP_W, CLAMP_W);
+    }
 }
 
 @compute @workgroup_size(64)
@@ -975,8 +1110,22 @@ fn reduce_bias(@builtin(global_invocation_id) gid: vec3<u32>) {
         sum = sum + BIASBUF[P.n_out + k * P.batch + b];
     }
     sum = sum / f32(P.batch); // mean over batch: keep effective LR independent of --batch
-    let db = clamp(P.eta_out * sum, -CLAMP_DW, CLAMP_DW);
-    BIASBUF[k] = clamp(BIASBUF[k] - db, -CLAMP_W, CLAMP_W);
+    if (P.adam == 1u) {
+        // 3.2: readout-bias moments live packed in M_IBX (binding 29):
+        // m at [k], v at [n_out + k] (see the binding-table block above).
+        let c1 = ADAMC[t_slot()];
+        let c2 = ADAMC[t_slot() + 1u];
+        let mm = P.adam_beta1 * M_IBX[k] + (1.0 - P.adam_beta1) * sum;
+        let vv = P.adam_beta2 * M_IBX[P.n_out + k] + (1.0 - P.adam_beta2) * sum * sum;
+        M_IBX[k] = mm;
+        M_IBX[P.n_out + k] = vv;
+        let step = P.eta_out * (mm / c1) / (sqrt(vv / c2) + P.adam_eps);
+        BIASBUF[k] = clamp(BIASBUF[k] - clamp(step, -CLAMP_DW, CLAMP_DW), -CLAMP_W, CLAMP_W);
+    } else {
+        // Legacy path — expression text unchanged.
+        let db = clamp(P.eta_out * sum, -CLAMP_DW, CLAMP_DW);
+        BIASBUF[k] = clamp(BIASBUF[k] - db, -CLAMP_W, CLAMP_W);
+    }
 }
 
 /// P7 B3: apply the bias gradient — mirror of reduce_apply for the hidden
@@ -1002,8 +1151,25 @@ fn reduce_ibias(@builtin(global_invocation_id) gid: vec3<u32>) {
         sum = sum + DELBIAS[b * P.n_hidden_total + j];
     }
     sum = sum / f32(P.batch); // mean over batch: keep effective LR independent of --batch
-    let db = clamp(P.eta * sum, -CLAMP_DW, CLAMP_DW);
-    IBIAS[j] = clamp(IBIAS[j] - db, -CLAMP_W, CLAMP_W);
+    if (P.adam == 1u) {
+        // 3.2: hidden-bias moments live packed in M_IBX (binding 29):
+        // m at [2·n_out + j], v at [2·n_out + ht + j] (the second family,
+        // after the readout-bias family — see the binding-table block).
+        let c1 = ADAMC[t_slot()];
+        let c2 = ADAMC[t_slot() + 1u];
+        let moff = 2u * P.n_out + j;
+        let voff = 2u * P.n_out + P.n_hidden_total + j;
+        let mm = P.adam_beta1 * M_IBX[moff] + (1.0 - P.adam_beta1) * sum;
+        let vv = P.adam_beta2 * M_IBX[voff] + (1.0 - P.adam_beta2) * sum * sum;
+        M_IBX[moff] = mm;
+        M_IBX[voff] = vv;
+        let step = P.eta * (mm / c1) / (sqrt(vv / c2) + P.adam_eps);
+        IBIAS[j] = clamp(IBIAS[j] - clamp(step, -CLAMP_DW, CLAMP_DW), -CLAMP_W, CLAMP_W);
+    } else {
+        // Legacy path — expression text unchanged.
+        let db = clamp(P.eta * sum, -CLAMP_DW, CLAMP_DW);
+        IBIAS[j] = clamp(IBIAS[j] - db, -CLAMP_W, CLAMP_W);
+    }
 }
 
 // ============================ Part 2 (2.1): TEST-ONLY dense reference entries

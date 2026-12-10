@@ -30,7 +30,7 @@
 //! ("drift since reset"). Model state persists across lines (streaming
 //! context); the running counters serve the `/stats` drift/accuracy report.
 
-use crate::gpu::{Engine, StepKind};
+use crate::gpu::{Engine, OptimCfg, StepKind};
 use crate::savefile::Model;
 use crate::topology::Topology;
 use crate::train::{load_or_build_model, param_drift_l1, print_banner, state_line};
@@ -65,6 +65,10 @@ pub struct RunCfg {
     /// set ("--steps-per-byte" rides RUN_FLAGS/CHAT_FLAGS); gen passes it
     /// through its own GenCfg.
     pub steps_per_byte: u32,
+    /// 3.2/3.3 optimizer-plane configuration (`--adam*`/`--kp*`, run mode
+    /// also learns online). Train-schedule flag class: NOT persisted; the
+    /// engine's Adam state warm-restarts (zeros) at construction.
+    pub optim: OptimCfg,
 }
 
 /// Alias keeping the cfg struct readable (same hyper block in all modes).
@@ -287,7 +291,8 @@ pub fn run_repl(cfg: &RunCfg) -> Result<(), String> {
     let topo: Topology = model.topology.clone();
     let meta = model.meta.clone();
     let mut engine =
-        Engine::from_model(model, 1, cfg.window, 0.0, cfg.seed, false).map_err(|e| e.to_string())?;
+        Engine::from_model_cfg(model, 1, cfg.window, 0.0, cfg.seed, false, cfg.optim)
+            .map_err(|e| e.to_string())?;
     // Drift baseline for /stats: re-snapshotted by /reset.
     let mut start_model = engine.read_model().map_err(|e| e.to_string())?;
 
@@ -311,6 +316,26 @@ pub fn run_repl(cfg: &RunCfg) -> Result<(), String> {
                 cfg.steps_per_byte,
                 cfg.steps_per_byte
             ),
+            // 3.2/3.3: the honest per-run optimizer statement (NOT persisted
+            // with the model — "sgd" is the legacy clamped-SGD reduce path;
+            // run mode's online learning rides the same optimizer config
+            // as train's).
+            {
+                let opt = if cfg.optim.adam {
+                    format!(
+                        "adam(β1 {}, β2 {}, eps {})",
+                        cfg.optim.adam_beta1, cfg.optim.adam_beta2, cfg.optim.adam_eps
+                    )
+                } else {
+                    "sgd".to_string()
+                };
+                let kp = if cfg.optim.kp {
+                    format!(" kp({})", cfg.optim.kp_decay)
+                } else {
+                    String::new()
+                };
+                format!("optimizer: {opt}{kp}")
+            },
             "commands: /save [path] /stats /reset /learn on|off /quit".to_string(),
         ],
     );

@@ -92,7 +92,7 @@
 //! `drift_stats` / `reservoir_verdict` helpers below `param_drift_l1` and
 //! the in-run_train summary block before the final `Model::save`).
 
-use crate::gpu::{Engine, StepKind};
+use crate::gpu::{Engine, OptimCfg, StepKind};
 use crate::rng::{salt, SplitMix64};
 use crate::savefile::{Meta, Model};
 use crate::topology::{NeuronParams, Topology};
@@ -157,6 +157,14 @@ pub struct TrainCfg {
     /// windows as today. Default 1 keeps every path bit-identical
     /// (T25 (i)'s plumbing-identity pin).
     pub steps_per_byte: u32,
+    /// 3.2/3.3 optimizer-plane configuration (the `--adam*`/`--kp*` CLI
+    /// flags): the Adam adaptive-optimizer gate + hyperparameters and the
+    /// Kolen–Pollack feedback-mirror gate + decay. Train-schedule flag
+    /// class (like `--noise-std`/`--steps-per-byte`): NOT persisted in the
+    /// savefile; the Adam moment buffers warm-RESTART (zeros) at every
+    /// engine construction / model load. Default (all off) keeps every
+    /// reduce kernel on its bit-identical legacy branch.
+    pub optim: OptimCfg,
 }
 
 /// P7 B4: the PINNED INIT parameter snapshot — the learned-parameter
@@ -248,13 +256,14 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
     // of the model. `None` = the loaded model carries no state (a fresh
     // model, a v2 file, or `--state off`).
     let loaded_cursor = model.state.as_ref().map(|st| (st.cursor, st.corpus_len));
-    let mut engine = Engine::from_model(
+    let mut engine = Engine::from_model_cfg(
         model,
         cfg.batch,
         cfg.window,
         cfg.noise_std,
         cfg.seed,
         cfg.learn_bias,
+        cfg.optim,
     )
     .map_err(|e| e.to_string())?;
 
@@ -293,6 +302,25 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
                 cfg.steps_per_byte,
                 cfg.steps_per_byte
             ),
+            // 3.2/3.3: the optimizer-plane line (the flags are never
+            // persisted — the banner states the per-run optimizer honestly;
+            // "sgd" = the legacy clamped-SGD path).
+            {
+                let opt = if cfg.optim.adam {
+                    format!(
+                        "adam(β1 {}, β2 {}, eps {})",
+                        cfg.optim.adam_beta1, cfg.optim.adam_beta2, cfg.optim.adam_eps
+                    )
+                } else {
+                    "sgd".to_string()
+                };
+                let kp = if cfg.optim.kp {
+                    format!(" kp({})", cfg.optim.kp_decay)
+                } else {
+                    String::new()
+                };
+                format!("optimizer: {opt}{kp} (adam warm-restarts m=v=0 on load/save/load)")
+            },
         ],
     );
 

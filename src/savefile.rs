@@ -50,6 +50,19 @@
 //! reject them the same way this loader rejects section id ≥ 4 in a
 //! version < 4 file ("section id {id} is not valid in version {version}").
 //!
+//! 3.2/3.3 optimizer plane — DELIBERATELY NOT PERSISTED (no version bump,
+//! no new sections): the Adam moment buffers (m/v over hidden W, readout
+//! WOUT and the two bias families) are ENGINE RUNTIME STATE of the
+//! optimizer, not model knowledge — the standard Adam warm-restart
+//! convention. A reloaded/trained continuation starts at m = v = 0 and
+//! t = 0 (the next learn step is t = 1 ⇒ c = 1 − β; see
+//! `gpu::Engine::upload_model`'s zeroing). The KP feedback mirror needs no
+//! extra persistence either: FB already travels in parameter section 3,
+//! and under `--kp` it is kept exactly in sync with WOUT (section 1) by
+//! the reduce_out mirroring, so a saved-then-loaded model continues the
+//! aligned pair from the file (the Adam moments of WOUT restart at zero
+//! like every other family — documented in README "Caveats").
+//!
 //! Header JSON schema (exactly, unknown/duplicate keys rejected):
 //! `{"topology":{"input","hidden":[u32..],"readout","dt_ms","alif_fraction",
 //!  "refrac_steps","tau_m_ms","tau_a_ms","beta","gamma_pd","fb_scale",

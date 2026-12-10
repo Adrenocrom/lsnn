@@ -83,6 +83,15 @@ fn defaults_match_contract() {
     // engine — one scored step per byte, one engine call per window,
     // bit-identical command streams on every path).
     assert_eq!(f.steps_per_byte, 1);
+    // 3.2 defaults: Adam OFF (the gate), standard hyperparameters — the
+    // optimizer plane never touches the legacy reduce path while off.
+    assert!(!f.adam, "adam off by default (the bit-identical legacy path)");
+    assert!((f.adam_beta1 - 0.9).abs() < 1e-9, "adam-beta1 default 0.9");
+    assert!((f.adam_beta2 - 0.999).abs() < 1e-9, "adam-beta2 default 0.999");
+    assert!((f.adam_eps - 1e-8).abs() < 1e-15, "adam-eps default 1e-8");
+    // 3.3 defaults: KP OFF, decay 0.001.
+    assert!(!f.kp, "kp off by default (FB stays write-free)");
+    assert!((f.kp_decay - 0.001).abs() < 1e-9, "kp-decay default 0.001");
 }
 
 #[test]
@@ -781,4 +790,122 @@ fn p2_steps_per_byte_governed_flags_mode_sets() {
         std::ptr::eq(crate::mode_flagset(Mode::Chat), crate::mode_flagset(Mode::Run)),
         "chat's flagset must remain the SAME slice as run's (const alias)"
     );
+}
+
+// ---- 3.2/3.3 optimizer-plane flags (--adam* / --kp*) ----------------------
+
+#[test]
+fn p33_optimizer_flags_parse_defaults_and_values() {
+    // Defaults (off), pinned in defaults_match_contract, re-pinned here
+    // against the parse arm shapes.
+    let f = parse_ok(&[]);
+    assert!(!f.adam && !f.kp);
+
+    // --adam / --kp take the on|off literal (the --learn-bias shape).
+    let f = parse_ok(&["--adam", "on", "--kp", "on"]);
+    assert!(f.adam);
+    assert!(f.kp);
+    let f = parse_ok(&["--adam", "off", "--kp", "off"]);
+    assert!(!f.adam);
+    assert!(!f.kp);
+    assert_eq!(
+        parse_err(&["--adam", "true"]),
+        "--adam expects on|off, got 'true'"
+    );
+    assert_eq!(parse_err(&["--kp", "1"]), "--kp expects on|off, got '1'");
+
+    // Hyperparameters parse (f32 arm) — fractional/negative-exponent shapes.
+    let f = parse_ok(&[
+        "--adam-beta1", "0.8", "--adam-beta2", "0.99", "--adam-eps", "1e-10",
+        "--kp-decay", "0.005",
+    ]);
+    assert!((f.adam_beta1 - 0.8).abs() < 1e-9);
+    assert!((f.adam_beta2 - 0.99).abs() < 1e-9);
+    assert!((f.adam_eps - 1e-10).abs() < 1e-20);
+    assert!((f.kp_decay - 0.005).abs() < 1e-9);
+
+    // Range validation (the single pass; house message shapes):
+    // β ∈ [0, 1), eps finite > 0, KP decay ∈ [0, 1).
+    assert_eq!(
+        parse_err(&["--adam-beta1", "1.0"]),
+        "--adam-beta1 must be finite in [0,1), got 1"
+    );
+    assert_eq!(
+        parse_err(&["--adam-beta2", "1.5"]),
+        "--adam-beta2 must be finite in [0,1), got 1.5"
+    );
+    assert_eq!(
+        parse_err(&["--adam-eps", "0"]),
+        "--adam-eps must be finite > 0, got 0"
+    );
+    assert_eq!(
+        parse_err(&["--kp-decay", "1.0"]),
+        "--kp-decay must be finite in [0,1), got 1"
+    );
+    // β = 0 is legal (an instantaneous-moment Adam variant), decay 0 legal
+    // (pure mirror without shrinkage).
+    let f = parse_ok(&["--adam-beta1", "0", "--adam-beta2", "0", "--kp-decay", "0"]);
+    assert_eq!(f.adam_beta1, 0.0);
+    assert_eq!(f.adam_beta2, 0.0);
+    assert_eq!(f.kp_decay, 0.0);
+    // NaN is rejected by the is_finite checks.
+    assert!(parse_err(&["--adam-beta1", "NaN"]).contains("finite in [0,1)"));
+    assert!(parse_err(&["--kp-decay", "NaN"]).contains("finite in [0,1)"));
+}
+
+#[test]
+fn p33_optimizer_flags_governance() {
+    // --adam* / --kp* are TRAIN + RUN flags (run/chat learn online);
+    // generate + plain mode-governance reject them. Chat shares run's
+    // slice via the CHAT_FLAGS = RUN_FLAGS const alias.
+    for flag in [
+        ["--adam", "on"],
+        ["--adam-beta1", "0.9"],
+        ["--adam-beta2", "0.999"],
+        ["--adam-eps", "1e-8"],
+        ["--kp", "on"],
+        ["--kp-decay", "0.001"],
+    ] {
+        let name = flag[0];
+        assert!(
+            mode_err(Mode::Generate, &flag)
+                .starts_with(&format!("{name} is not valid in generate mode")),
+            "{name} must be a governance error in generate mode"
+        );
+    }
+    // Train and run accept the whole plane; chat rides the alias.
+    let f = parse_ok(&[
+        "--adam", "on", "--kp", "on",
+    ]);
+    assert!(f.adam && f.kp);
+    let f = parse_flags(
+        &["--load", "m.lsnn", "--adam", "on", "--kp", "on"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>(),
+        Mode::Run,
+    )
+    .unwrap_or_else(|e| panic!("run optimizer flags failed: {}", flag_err_str(e)));
+    assert!(f.adam && f.kp);
+    let f = parse_flags(
+        &["--load", "m.lsnn", "--adam", "off"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>(),
+        Mode::Chat,
+    )
+    .unwrap_or_else(|e| panic!("chat optimizer flags failed: {}", flag_err_str(e)));
+    assert!(!f.adam);
+    // The new flags are known + in both sets.
+    for name in [
+        "--adam", "--adam-beta1", "--adam-beta2", "--adam-eps", "--kp",
+        "--kp-decay",
+    ] {
+        assert!(
+            crate::KNOWN_FLAGS.contains(&name),
+            "KNOWN_FLAGS must contain {name}"
+        );
+        assert!(crate::mode_flagset(Mode::Train).contains(&name));
+        assert!(crate::mode_flagset(Mode::Run).contains(&name));
+    }
 }

@@ -116,6 +116,32 @@
 //! `K ≤ window`) and `steps_per_call = bytes_per_call · K ≤ window`; the
 //! helpers [`Engine::expand_steps_per_byte`] and [`Engine::boundary_slots`]
 //! (or [`Self::run_with_kinds`]-style calls) exist exactly once, here.
+//!
+//! 3.2/3.3 optimizer plane (`--adam` / `--kp`, both DEFAULT OFF — the
+//! bit-identical legacy contract): the four P8 reduce kernels gained an
+//! `if (P.adam == 1u)` adaptive-optimizer branch (bias-corrected Adam over
+//! per-parameter moment buffers, weights-proportional memory only:
+//! bindings 25/26 hidden W, 27/28 WOUT, 29 the packed [readout m|readout
+//! v|hidden m|hidden v] bias moments) and reduce_out a `--kp` Kolen–Pollack
+//! branch (the SAME dw the WOUT update computes + the same decay `a =
+//! 1 − kp_decay` applied to BOTH WOUT and FB — binding 17 flipped to
+//! read_write; with --kp OFF no kernel writes FB). The per-step Adam bias
+//! corrections c1 = 1−β1^t / c2 = 1−β2^t are HOST-computed (no pow() in
+//! WGSL) and uploaded per learn step into the ADAMC slot grid (binding 24,
+//! the LOSS/STEPDATA dynamic-offset pattern; slot t = [c1, c2, 0, 1]):
+//! the engine counts learn steps host-side ([`Engine::adam_t`], incremented
+//! once per step whose learn passes RUN incl. MaskedLearn, never Frozen)
+//! inside `encode_window`, so the constants carry the correct per-STEP
+//! ordinal INCLUDING the current step (first learn step: t = 1 ⇒ c = 1 − β,
+//! the standard Adam form). Adam state is ENGINE RUNTIME STATE: zero-filled
+//! at construction, re-zeroed by [`Engine::upload_model`] (moments NOT
+//! persisted in the v4 savefile — the documented warm-restart semantics),
+//! never touched while `--adam` is off. KP cadence = reduce_out cadence;
+//! the one-step FB staleness of learn_signal's LJ (P4 reads FB written by
+//! P8 of the previous step) is documented on the WGSL kernel + README.
+//! Tests T30..T35 pin the legacy bit-compat, the first-step formula, moment
+//! accumulation, FB immutability while off, the KP mirror formula and the
+//! save/load warm-restart.
 
 use crate::rng::{salt, SplitMix64};
 
@@ -399,6 +425,24 @@ struct ParamsStatic {
     dt_ms: f32,
     /// readout INTEGRATOR leak `exp(-dt/20 ms)`, host-computed
     kappa: f32,
+    // 3.2/3.3 optimizer plane: `adam`/`kp` are the u32 0/1 feature gates
+    // (`--adam` / `--kp`); β1/β2/eps ride the same uniform as the LR
+    // fields. The bias corrections c1/c2 come PER STEP through the ADAMC
+    // slot grid (binding 24) — a per-step value in this per-window struct
+    // would be stale, so the engine uploads the c1/c2 values per learn
+    // step (see encode_window / adam_constants) and this struct stays
+    // per-window (64 B → 96 B with uniform-layout padding; the WGSL
+    // `struct ParamsStatic` extended field-for-field, and the T14 rig's
+    // mirror with it).
+    adam: u32,
+    adam_beta1: f32,
+    adam_beta2: f32,
+    adam_eps: f32,
+    kp: u32,
+    kp_decay: f32,
+    // WGSL uniform-layout padding to 96 B (see the WGSL struct's comment).
+    adam_pad0: u32,
+    adam_pad1: u32,
 }
 
 // ------------------------------------------------------------------ window
@@ -475,9 +519,11 @@ impl GpuCtx {
     /// Default backends, HighPerformance preference (CPU adapters refused),
     /// device limits = `adapter.limits()` (guarantees the highest
     /// `max_storage_buffers_per_shader_stage` / `max_storage_buffer_binding_size`
-    /// the adapter allows — the lsnn bind group alone needs 19 storage
-    /// buffers and post-A DELW/EPSA still exceed 128 MiB on big nets
-    /// (per-synapse slots, no longer batch-scaled eligibility terms).
+    /// the adapter allows — the lsnn bind group alone needs 28 storage
+    /// buffers (29 total entries incl. the uniform; three of them are the
+    /// LOSS/STEPDATA/ADAMC dynamic-offset slots) and post-A DELW/EPSA still
+    /// exceed 128 MiB on big nets (per-synapse slots, no longer
+    /// batch-scaled eligibility terms).
     pub fn new() -> Result<GpuCtx, GpuError> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pick_adapter(&instance)?;
@@ -715,6 +761,38 @@ struct Buffers {
     /// per-STEP scratch, overwritten by `update_ibias` on every learn step
     /// and applied by `reduce_ibias` in the same step).
     delbias: wgpu::Buffer,
+    /// 3.2 --adam per-STEP constant slot grid (ADAMC, shader binding 24):
+    /// one 256 B slot per window step (the LOSS/STEPDATA dynamic-offset
+    /// pattern); slot t = [c1, c2, 0.0, 1.0] with c1 = 1−β1^t and
+    /// c2 = 1−β2^t where t = the ADAM learn-step ordinal INCLUDING the
+    /// current step (host-computed per learn step — NO pow() in WGSL —
+    /// uploaded into the slot by `Engine::encode_window` before the steps
+    /// dispatch). NOT optimizer memory: a per-step host-computed constant
+    /// grid, exactly the NOISE pattern class.
+    adamc: wgpu::Buffer,
+    /// 3.2 --adam first/second moment buffers for the PACKED hidden W
+    /// (bindings 25 M_W / 26 V_W): one f32 per packed synapse each —
+    /// weights-proportional memory (NOT batch streams). Engine RUNTIME
+    /// STATE of the optimizer: zero-filled at construction, re-zeroed by
+    /// [`Engine::upload_model`], never persisted in the savefile (v4 is
+    /// NOT bumped — Adam moments are runtime state; a reloaded model
+    /// warm-restarts its optimizer, the documented Adam convention).
+    adam_m_w: wgpu::Buffer,
+    /// 3.2 --adam second moments for the packed W (binding 26 V_W).
+    adam_v_w: wgpu::Buffer,
+    /// 3.2 --adam first moments for the readout WOUT (binding 27 M_WOUT):
+    /// one f32 per out-synapse ([k][j], the WOUT index space).
+    adam_m_wout: wgpu::Buffer,
+    /// 3.2 --adam second moments for the readout WOUT (binding 28 V_WOUT).
+    adam_v_wout: wgpu::Buffer,
+    /// 3.2 --adam packed BIAS moments (binding 29 M_IBX) — one buffer for
+    /// the two small moment families instead of four tiny bindings:
+    /// [readout m at [0, n_out)] [readout v at [n_out, 2·n_out)]
+    /// [hidden m at [2·n_out, 2·n_out + ht)] [hidden v at
+    /// [2·n_out + ht, 2·n_out + 2·ht)]. reduce_bias decodes m at k,
+    /// v at n_out + k; reduce_ibias decodes m at 2·n_out + j and
+    /// v at 2·n_out + ht + j (the shaders' documented offsets).
+    adam_bias: wgpu::Buffer,
 }
 
 /// P7 B2: the per-window noise payload's element count as BYTES for the
@@ -852,6 +930,59 @@ impl Buffers {
                 .checked_mul(4)
                 .ok_or(GpuError::Memory("delbias size overflow"))?,
         )?;
+        // ── 3.2 --adam optimizer state (bindings 24..=29) ────────────────
+        //
+        // All Adam buffers are WEIGHTS-PROPORTIONAL (never batch-scaled):
+        // the moments m/v for the packed hidden W (2 × syn f32), the dense
+        // readout WOUT (2 × osyn f32), and the two small bias families
+        // packed into ONE M_IBX buffer (2 × (n_out + ht) f32 — the
+        // [readout m|readout v|hidden m|hidden v] layout the kernels
+        // document). `mk`'s zero-fill is the correct cold Adam state
+        // (m = v = 0). ADAMC is the per-STEP constant grid: one 256 B
+        // slot per window step (the LOSS/STEPDATA pattern; slot t =
+        // [c1, c2, 0, 1]) — NOT optimizer memory, refreshed per learn
+        // step by encode_window (see adam_constants). upload_model
+        // re-zeroes the four moment buffers (fresh optimizer on model
+        // load — the moments are engine runtime state, NOT saved in the
+        // v4 file; the v4 format is unchanged).
+        let adam_bias_len = n_out.checked_add(n_out).and_then(|p| p.checked_add(ht)) // 2·n_out + ht element prefixes below
+            .and_then(|p| p.checked_add(ht));
+        // ADAMC has ONE 256 B slot per WINDOW STEP (the dynamic-offset t·256
+        // grid; batch streams share the per-step constants, so the buffer is
+        // window-sized, NOT batch-scaled). The encode_window upload writes
+        // exactly steps × STEP_STRIDE bytes.
+        let adamc = mk(
+            "adamc",
+            u64::from(window)
+                .checked_mul(STEP_STRIDE)
+                .ok_or(GpuError::Memory("adamc size overflow"))?,
+        )?;
+        let adam_m_w = mk(
+            "adam_m_w",
+            syn.checked_mul(4)
+                .ok_or(GpuError::Memory("adam m_w size overflow"))?,
+        )?;
+        let adam_v_w = mk(
+            "adam_v_w",
+            syn.checked_mul(4)
+                .ok_or(GpuError::Memory("adam v_w size overflow"))?,
+        )?;
+        let adam_m_wout = mk(
+            "adam_m_wout",
+            osyn.checked_mul(4)
+                .ok_or(GpuError::Memory("adam m_wout size overflow"))?,
+        )?;
+        let adam_v_wout = mk(
+            "adam_v_wout",
+            osyn.checked_mul(4)
+                .ok_or(GpuError::Memory("adam v_wout size overflow"))?,
+        )?;
+        let adam_bias = mk(
+            "adam_bias",
+            adam_bias_len
+                .and_then(|l| l.checked_mul(4))
+                .ok_or(GpuError::Memory("adam bias moments size overflow"))?,
+        )?;
         Ok(Buffers {
             // STEPDATA/LOSS: one 256 B slot per window step × batch.
             stepdata: mk(
@@ -963,6 +1094,14 @@ impl Buffers {
             noise,
             ibias,
             delbias,
+            // 3.2: the Adam moment/constant buffers (zero-filled by `mk` —
+            // the documented cold state).
+            adamc,
+            adam_m_w,
+            adam_v_w,
+            adam_m_wout,
+            adam_v_wout,
+            adam_bias,
         })
     }
 }
@@ -991,6 +1130,97 @@ fn htbl_rows(topo: &Topology) -> Vec<u32> {
 }
 
 // ------------------------------------------------------------------ engine
+
+/// 3.2/3.3 optimizer-plane configuration (the `--adam*` / `--kp*` CLI flags,
+/// threaded through the mode loops into the engine). A TRAIN-SCHEDULE value
+/// (the `--noise-std` flag class): NOT persisted in the savefile — engine
+/// RUNTIME state only. The Adam moment buffers + the learn-step counter
+/// start FRESH at every engine construction / model load (the standard Adam
+/// warm-restart convention; documented in savefile.rs + README).
+///
+/// All fields validated by [`OptimCfg::validate`] (also CLI-validated
+/// upstream) — an invalid value is a `GpuError::Validation`, never a silent
+/// NaN path.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OptimCfg {
+    /// 3.2 `--adam`: the adaptive-optimizer gate (off = the bit-identical
+    /// legacy reduce path).
+    pub adam: bool,
+    /// 3.2 `--adam-beta1` (default 0.9): Adam first-moment decay, 0 ≤ β1 < 1.
+    pub adam_beta1: f32,
+    /// 3.2 `--adam-beta2` (default 0.999): Adam second-moment decay,
+    /// 0 ≤ β2 < 1.
+    pub adam_beta2: f32,
+    /// 3.2 `--adam-eps` (default 1e-8): Adam denominator epsilon, finite > 0.
+    pub adam_eps: f32,
+    /// 3.3 `--kp`: the Kolen–Pollack weight-mirror gate (off = FB is never
+    /// written; WOUT's legacy expression).
+    pub kp: bool,
+    /// 3.3 `--kp-decay` (default 0.001): KP decay, finite, 0 ≤ d < 1
+    /// (a = 1 − d must shrink the matrices, never grow/invert them).
+    pub kp_decay: f32,
+}
+
+impl Default for OptimCfg {
+    /// The all-off legacy configuration — bit-identical to the pre-3.2
+    /// engine (every existing engine constructor rides this default).
+    fn default() -> OptimCfg {
+        OptimCfg {
+            adam: false,
+            adam_beta1: 0.9,
+            adam_beta2: 0.999,
+            adam_eps: 1e-8,
+            kp: false,
+            kp_decay: 0.001,
+        }
+    }
+}
+
+impl OptimCfg {
+    /// Engine-side validation mirror of the CLI's single validation pass
+    /// (defense in depth against direct engine construction): β ∈ [0, 1),
+    /// eps finite > 0, KP decay finite ∈ [0, 1).
+    fn validate(&self) -> Result<(), GpuError> {
+        for (name, b) in [("--adam-beta1", self.adam_beta1), ("--adam-beta2", self.adam_beta2)] {
+            if !b.is_finite() || !(0.0..1.0).contains(&b) {
+                return Err(GpuError::Validation(format!(
+                    "adam_beta1/adam_beta2 must be finite in [0, 1), got {name} = {b}"
+                )));
+            }
+        }
+        if !(self.adam_eps.is_finite() && self.adam_eps > 0.0) {
+            return Err(GpuError::Validation(format!(
+                "adam eps must be finite > 0, got {}",
+                self.adam_eps
+            )));
+        }
+        if !self.kp_decay.is_finite() || !(0.0..1.0).contains(&self.kp_decay) {
+            return Err(GpuError::Validation(format!(
+                "kp decay must be finite in [0, 1), got {}",
+                self.kp_decay
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// 3.2: selector for [`Engine::read_adam_moments`] (which moment buffer to
+/// read back). Contract/test API.
+#[allow(dead_code)] // contract API: exercised only by the test targets
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdamBuf {
+    /// First moments of the packed hidden W (binding 25, syn elements).
+    MW,
+    /// Second moments of the packed hidden W (binding 26, syn elements).
+    VW,
+    /// First moments of the readout WOUT (binding 27, osyn elements).
+    MWOUT,
+    /// Second moments of the readout WOUT (binding 28, osyn elements).
+    VWOUT,
+    /// The packed bias moments (binding 29, 2·(n_out + ht) elements,
+    /// [readout m|readout v|hidden m|hidden v]).
+    Bias,
+}
 
 /// Batched GPU engine: owns all buffers + pipelines; a single bind group with
 /// dynamic offsets for STEPDATA/LOSS.
@@ -1021,6 +1251,35 @@ pub struct Engine {
     /// run/chat/generate construct with false — hbias is whatever the model
     /// provides (v4 values or zeros) and is never learned further there.
     learn_bias: bool,
+    /// 3.2 `--adam`: the adaptive-optimizer gate (u32 0/1 uploaded in the
+    /// Params uniform). Off (the default) keeps every reduce kernel on its
+    /// legacy branch bit-for-bit; the moment buffers exist either way
+    /// (weights-proportional only) and are never touched while off.
+    adam: bool,
+    /// 3.2 Adam hyperparameters (`--adam-beta1`/`--adam-beta2`/
+    /// `--adam-eps`, CLI-validated). Persisted NOWHERE (optimizer schedule
+    /// flags — the `--noise-std` class); a loaded model runs with the CLI's
+    /// current values.
+    adam_beta1: f32,
+    adam_beta2: f32,
+    adam_eps: f32,
+    /// 3.2: the ENGINE-LEVEL ADAM learn-step ordinal t (1-based at use
+    /// time). Increments exactly once per engine step whose learn passes
+    /// RUN (incl. [`StepKind::MaskedLearn`] steps — the reduce kernels run
+    /// there; [`StepKind::Frozen`] steps never count). Keys the per-step
+    /// bias corrections c1 = 1−β1^t / c2 = 1−β2^t (t INCLUDING the current
+    /// step, the standard Adam form). Persists across `run_window_steps`
+    /// calls; resets at engine build / model load (moment buffers reset
+    /// with it — the warm-restart contract).
+    adam_t: u32,
+
+    /// 3.3 `--kp`: the Kolen–Pollack weight-mirror gate (u32 0/1 in the
+    /// Params uniform). Off keeps reduce_out's WOUT expression textually
+    /// unchanged and leaves FB write-free.
+    kp: bool,
+    /// 3.3 KP decay `a = 1 − kp_decay` (`--kp-decay`, CLI-validated
+    /// finite, 0 ≤ d < 1). Persisted NOWHERE (schedule flag class).
+    kp_decay: f32,
 
     params_buf: wgpu::Buffer,
     bufs: Buffers,
@@ -1073,12 +1332,43 @@ impl Engine {
     /// flag, same class as `--noise-std`): a loaded model's bias VALUES
     /// are persisted in section 8, the gate is per-run.
     pub fn from_model(
+        model: Model,
+        batch: u32,
+        window: u32,
+        noise_std: f32,
+        noise_seed: u64,
+        learn_bias: bool,
+    ) -> Result<Engine, GpuError> {
+        // The 6-arg form is the legacy constructor: optimizer OFF (the
+        // default OptimCfg — bit-identical legacy paths). Callers that learn
+        // with the new 3.2/3.3 optimizers construct via
+        // [`Engine::from_model_cfg`].
+        Engine::from_model_cfg(
+            model,
+            batch,
+            window,
+            noise_std,
+            noise_seed,
+            learn_bias,
+            OptimCfg::default(),
+        )
+    }
+
+    /// The general constructor with the 3.2/3.3 optimizer configuration.
+    /// `optim` is a TRAIN-SCHEDULE value (the `--adam*`/`--kp*` CLI flag
+    /// class, like `--noise-std`): NOT persisted in the savefile — every
+    /// mode constructs the engine with its CLI-parsed values, and the
+    /// optimizer STATE (the Adam moment buffers + the learn-step counter)
+    /// starts FRESH at every engine construction (see the doc above and
+    /// the Adam warm-restart caveat in README).
+    pub fn from_model_cfg(
         mut model: Model,
         batch: u32,
         window: u32,
         noise_std: f32,
         noise_seed: u64,
         learn_bias: bool,
+        optim: OptimCfg,
     ) -> Result<Engine, GpuError> {
         check_batch(batch)?;
         if window == 0 {
@@ -1089,6 +1379,10 @@ impl Engine {
                 "noise_std must be finite >= 0, got {noise_std}"
             )));
         }
+        // 3.2/3.3: optimizer hyperparameter sanity (the CLI layer validates
+        // too — this keeps the engine honest against direct construction,
+        // the same guard class as the noise_std check above).
+        optim.validate()?;
         let topo = model.topology.clone();
         let meta = model.meta.clone();
         topo.validate().map_err(|e| GpuError::Validation(e.to_string()))?;
@@ -1132,6 +1426,12 @@ impl Engine {
             noise_std,
             noise_seed,
             learn_bias,
+            optim.adam,
+            optim.adam_beta1,
+            optim.adam_beta2,
+            optim.adam_eps,
+            optim.kp,
+            optim.kp_decay,
         )?;
         if let Some(st) = state {
             let restored = engine.upload_state(&st)?;
@@ -1151,7 +1451,23 @@ impl Engine {
         let model = Model::new_random(topology, seed, Meta::default());
         // learn_bias = false: `Engine::build` is the frozen/test constructor
         // — a bias-learning test opts in via from_model's 6-arg form.
+        // Optimizer OFF (OptimCfg::default()): the 3.2/3.3 tests opt in via
+        // from_model_cfg.
         Engine::from_model(model, batch, window, 0.0, seed, false)
+    }
+
+    /// 3.2/3.3 test constructor: `Engine::build` + an explicit optimizer
+    /// configuration. Contract API for the optimizer contract tests.
+    #[allow(dead_code)] // contract API: exercised only by the test targets
+    pub fn build_cfg(
+        topology: Topology,
+        seed: u64,
+        batch: u32,
+        window: u32,
+        optim: OptimCfg,
+    ) -> Result<Engine, GpuError> {
+        let model = Model::new_random(topology, seed, Meta::default());
+        Engine::from_model_cfg(model, batch, window, 0.0, seed, false, optim)
     }
 
     /// Wire device buffers, layout, bind group and pipelines.
@@ -1165,6 +1481,12 @@ impl Engine {
         noise_std: f32,
         noise_seed: u64,
         learn_bias: bool,
+        adam: bool,
+        adam_beta1: f32,
+        adam_beta2: f32,
+        adam_eps: f32,
+        kp: bool,
+        kp_decay: f32,
     ) -> Result<Engine, GpuError> {
         let device = &ctx.device;
         let n_out = u64::from(topology.readout);
@@ -1183,7 +1505,20 @@ impl Engine {
             &model.hbias,
         )?;
 
-        let params = Engine::params_of(&topology, &meta, batch, window);
+        // assemble() carries the 3.2/3.3 optimizer config (the caller's CLI
+        // flags threaded through Engine::from_model → assemble).
+        let params = Engine::params_of(
+            &topology,
+            &meta,
+            batch,
+            window,
+            adam,
+            adam_beta1,
+            adam_beta2,
+            adam_eps,
+            kp,
+            kp_decay,
+        );
         let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("params"),
             contents: bytemuck::bytes_of(&params),
@@ -1221,21 +1556,25 @@ impl Engine {
             mapped_at_creation: false,
         });
 
-        // ---- bind group layout (21 entries; dynamic STEPDATA + LOSS) ----
+        // ---- bind group layout (29 entries; dynamic STEPDATA + LOSS + ADAMC) ----
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("lsnn-bgl"),
             entries: &[
-                // 0 = uniform ParamsStatic (64 B)
-                BGL::uniform(0, false, 64),
+                // 0 = uniform ParamsStatic (96 B: the 3.2/3.3 optimizer
+                // fields appended — adam/beta1/beta2/eps/kp/kp_decay +
+                // uniform-layout padding to the 16 B multiple)
+                BGL::uniform(0, false, 96),
                 // 2 = LOSS (dynamic), 3 = STEPDATA (dynamic)
                 BGL::storage_dynamic(2),
                 BGL::storage_dynamic(3),
+                // 24 = 3.2 ADAMC per-step constant grid (dynamic; the same
+                // 256 B slot window pattern as LOSS/STEPDATA)
+                BGL::storage_dynamic(24),
                 // 4 = BETA ro f32, 14 BLOCKTBL ro vec4u×2, 15 LAYPAR ro vec4f,
-                // 17 FB ro f32, 20 HTBL ro vec4u
+                // 20 HTBL ro vec4u
                 BGL::ro(4, 4),
                 BGL::ro(14, 16),
                 BGL::ro(15, 16),
-                BGL::ro(17, 4),
                 BGL::ro(20, 16),
                 // 21 = P7 B2 NOISE ro f32 (per-window host-derived payload;
                 // non-empty by construction — Buffers::new sizes and
@@ -1247,7 +1586,9 @@ impl Engine {
                 BGL::rw(23, None),
                 // 5 W, 6 DELW (shared atomic<i32> accumulator), 7 EPSAP
                 // (packed f16 pairs), 8 LJ, 9 DELTA, 10 Y, 11 WOUT,
-                // 12 DELWOUT, 13 BIASBUF, 16 CUR, 18 X1IN (rw), 19 NEUR rw 32
+                // 12 DELWOUT, 13 BIASBUF, 16 CUR, 18 X1IN (rw), 19 NEUR rw 32,
+                // 17 FB (rw since 3.3 --kp: reduce_out mirrors the WOUT
+                // update into FB — with --kp OFF no kernel writes it)
                 BGL::rw(5, None),
                 BGL::rw(6, None),
                 BGL::rw(7, None),
@@ -1258,8 +1599,19 @@ impl Engine {
                 BGL::rw(12, None),
                 BGL::rw(13, None),
                 BGL::rw(16, None),
+                BGL::rw(17, None),
                 BGL::rw(18, None),
                 BGL::rw(19, Some(32)),
+                // 3.2 --adam moment buffers: 25 M_W / 26 V_W (syn),
+                // 27 M_WOUT / 28 V_WOUT (osyn), 29 M_IBX (packed bias
+                // moments) — rw f32, weights-proportional, zero-filled at
+                // construction (the cold optimizer state) and re-zeroed by
+                // upload_model (moments are runtime state, never saved).
+                BGL::rw(25, None),
+                BGL::rw(26, None),
+                BGL::rw(27, None),
+                BGL::rw(28, None),
+                BGL::rw(29, None),
             ],
         });
 
@@ -1353,6 +1705,34 @@ impl Engine {
                     binding: 23,
                     resource: bufs.delbias.as_entire_binding(),
                 },
+                // 24 = 3.2 ADAMC: the DYNAMIC per-step constant slot (the
+                // LOSS/STEPDATA window pattern; encode_window supplies the
+                // per-step dynamic offset for the reduce dispatches and
+                // uploads slot t's [c1, c2, 0, 1] content before the steps).
+                dyn_buf(24, &bufs.adamc),
+                // 3.2 --adam moments (never read/written while --adam is
+                // off — the buffers exist so the bind group is flag-
+                // independent).
+                wgpu::BindGroupEntry {
+                    binding: 25,
+                    resource: bufs.adam_m_w.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 26,
+                    resource: bufs.adam_v_w.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 27,
+                    resource: bufs.adam_m_wout.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 28,
+                    resource: bufs.adam_v_wout.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 29,
+                    resource: bufs.adam_bias.as_entire_binding(),
+                },
             ],
         });
 
@@ -1374,6 +1754,16 @@ impl Engine {
             noise_seed,
             noise_window_index: 0,
             learn_bias,
+            // 3.2/3.3: the optimizer plane (engine runtime state only —
+            // adam_t starts at 0, so the FIRST learn step uses t = 1; the
+            // moment buffers start at their construction zero-fill).
+            adam,
+            adam_beta1,
+            adam_beta2,
+            adam_eps,
+            adam_t: 0,
+            kp,
+            kp_decay,
             params_buf,
             bufs,
             bgl,
@@ -1389,7 +1779,18 @@ impl Engine {
         Ok(engine)
     }
 
-    fn params_of(topo: &Topology, meta: &Meta, batch: u32, window: u32) -> ParamsStatic {
+    fn params_of(
+        topo: &Topology,
+        meta: &Meta,
+        batch: u32,
+        window: u32,
+        adam: bool,
+        adam_beta1: f32,
+        adam_beta2: f32,
+        adam_eps: f32,
+        kp: bool,
+        kp_decay: f32,
+    ) -> ParamsStatic {
         let alpha_r = crate::topology::alpha_of(100.0, topo.dt_ms);
         // P4 fix (e-prop Alg. 1 scale): the engine applies ΔW = −η·Σ_t L·e ONCE
         // PER WINDOW on the GPU (P8 reduce apply), so a per-step η of the
@@ -1426,7 +1827,29 @@ impl Engine {
             dt_ms: topo.dt_ms,
             // readout INTEGRATOR leak stays τ_out = 20 ms (shader `readout`).
             kappa: crate::topology::kappa_of(20.0, topo.dt_ms),
+            // 3.2/3.3: the optimizer gates + hyperparameters (CLI-validated
+            // upstream; defaults keep both gates OFF = the legacy path).
+            adam: u32::from(adam),
+            adam_beta1,
+            adam_beta2,
+            adam_eps,
+            kp: u32::from(kp),
+            kp_decay,
+            adam_pad0: 0,
+            adam_pad1: 0,
         }
+    }
+
+    /// 3.2: the per-STEP Adam bias-correction pair (c1, c2) for the 1-based
+    /// learn-step ordinal `t` INCLUSIVE of the current step:
+    /// c1 = 1 − β1^t, c2 = 1 − β2^t. Host-computed in f32 (the FIRST learn
+    /// step has t = 1 ⇒ c = 1 − β, the standard Adam form — NOT the
+    /// no-bias-correction shortcut). No pow() exists in WGSL, so this is
+    /// why the constants travel per step (see `adam_constants`).
+    fn adam_c_pair(&self, t: u32) -> (f32, f32) {
+        let c1 = 1.0 - self.adam_beta1.powi(t as i32);
+        let c2 = 1.0 - self.adam_beta2.powi(t as i32);
+        (c1, c2)
     }
 
     /// Stream batch B of this engine.
@@ -1470,6 +1893,60 @@ impl Engine {
     #[allow(dead_code)] // contract API: test/observability hook only
     pub fn learn_bias(&self) -> bool {
         self.learn_bias
+    }
+
+    /// 3.2: whether this engine optimizes with Adam (`--adam`). Test/
+    /// observability hook (the mode banners print the optimizer plane).
+    #[allow(dead_code)] // contract API: test/observability hook only
+    pub fn adam(&self) -> bool {
+        self.adam
+    }
+
+    /// 3.2: the current Adam learn-step ordinal t (the number of learn
+    /// steps that have RUN on this engine — the next learn step uses
+    /// t + 1). Resets at build/model load. Test/observability hook.
+    #[allow(dead_code)] // contract API: test/observability hook only
+    pub fn adam_t(&self) -> u32 {
+        self.adam_t
+    }
+
+    /// 3.3: whether this engine mirrors WOUT updates into FB
+    /// (Kolen–Pollack, `--kp`). Test/observability hook.
+    #[allow(dead_code)] // contract API: test/observability hook only
+    pub fn kp(&self) -> bool {
+        self.kp
+    }
+
+    /// 3.2: readback of an Adam moment buffer (element count inferred by
+    /// the caller — the engines' own shapes: m_w/v_w = syn, m_wout/v_wout
+    /// = osyn, bias = 2·(n_out + ht)). Contract API for the optimizer
+    /// tests (the warm-restart / moments-nonzero pins read these).
+    #[allow(dead_code)] // contract API: exercised only by the test targets
+    pub fn read_adam_moments(&self, which: AdamBuf) -> Result<Vec<f32>, GpuError> {
+        let (buf, n) = match which {
+            AdamBuf::MW => (&self.bufs.adam_m_w, self.bufs.adam_m_w.size() / 4),
+            AdamBuf::VW => (&self.bufs.adam_v_w, self.bufs.adam_v_w.size() / 4),
+            AdamBuf::MWOUT => (
+                &self.bufs.adam_m_wout,
+                self.bufs.adam_m_wout.size() / 4,
+            ),
+            AdamBuf::VWOUT => (
+                &self.bufs.adam_v_wout,
+                self.bufs.adam_v_wout.size() / 4,
+            ),
+            AdamBuf::Bias => (&self.bufs.adam_bias, self.bufs.adam_bias.size() / 4),
+        };
+        self.read_buf_f32(buf, n as usize)
+    }
+
+    /// 3.2: readback of the WHOLE ADAMC per-step constant grid (`window`
+    /// slots × 16 f32 words of the 64-byte slot; only [c1, c2, 0, 1] of
+    /// each learn step's slot is written by the engine). Contract API for
+    /// the per-step bias-correction pins (T31/T32's ordinal-walking arm).
+    #[allow(dead_code)] // contract API: exercised only by the test targets
+    pub fn read_adam_constants(&self) -> Result<Vec<f32>, GpuError> {
+        let n = self.bufs.adamc.size() / 4;
+        self.read_buf_f32(&self.bufs.adamc, n as usize)
     }
 
     /// P7 B2: build the window's deterministic Gaussian noise payload
@@ -1555,8 +2032,15 @@ impl Engine {
         t: u32,
         learn: bool,
     ) {
-        // Dynamic offsets come as `DynamicOffset` (= u32) in wgpu 30.
-        let offsets = [t * STEP_STRIDE as u32, t * STEP_STRIDE as u32];
+        // Dynamic offsets come as `DynamicOffset` (= u32) in wgpu 30 — in
+        // BINDING-ORDER: 2 = LOSS, 3 = STEPDATA, 24 = 3.2 ADAMC (the t-slot
+        // of the per-step [c1, c2, 0, 1] constant grid; the reduce kernels
+        // decode their `t_slot()` base element from the same offset).
+        let offsets = [
+            t * STEP_STRIDE as u32,
+            t * STEP_STRIDE as u32,
+            t * STEP_STRIDE as u32,
+        ];
         pass.set_bind_group(0, &self.bg, &offsets);
         let b = self.batch;
         let topo = &self.topology;
@@ -2058,6 +2542,51 @@ impl Engine {
             .queue
             .write_buffer(&self.bufs.stepdata, 0, &step_data);
 
+        // ── 3.2 --adam: per-step bias-correction slot upload ─────────────
+        //
+        // The learn-step ordinal for this window's step t is
+        // `adam_t + (number of learn steps among steps 0..=t)` — the
+        // counter INCLUDING the current step (the first learn step of an
+        // engine has t = 1 ⇒ c = 1 − β, the standard Adam bias correction;
+        // NO no-bias-correction shortcut). MaskedLearn steps COUNT (their
+        // reduce kernels run); Frozen steps DON'T (their reduce passes are
+        // gated off). Uploaded into the ADAMC slot grid BEFORE the submit
+        // (queue.write_buffer lands before the next submit, the same
+        // ordering the STEPDATA upload above relies on) — the kernels read
+        // slot t with the same dynamic offset the LOSS/STEPDATA decode
+        // uses. With `--adam` OFF nothing is uploaded (all-zeros from
+        // construction; the kernels never read the buffer).
+        if self.adam {
+            // The gate is ON: walk the steps once, writing slot t =
+            // [c1, c2, 0.0, 1.0] for every LEARN step (frozen slots are
+            // never read by any dispatch — reduce_* only runs on learn
+            // steps — but we still write them so the buffer never holds
+            // uninitialized content on any path).
+            let slot_words: usize = (STEP_STRIDE / 4) as usize;
+            let mut adam_data = vec![0u8; steps as usize * STEP_STRIDE as usize];
+            let mut counter = self.adam_t;
+            {
+                let words: &mut [f32] = bytemuck::cast_slice_mut(&mut adam_data);
+                for (t, slot) in words.chunks_mut(slot_words).enumerate() {
+                    if learn_gates[t] {
+                        counter += 1;
+                        let (c1, c2) = self.adam_c_pair(counter);
+                        slot[0] = c1;
+                        slot[1] = c2;
+                        slot[2] = 0.0;
+                        slot[3] = 1.0;
+                    }
+                }
+            }
+            self.ctx
+                .queue
+                .write_buffer(&self.bufs.adamc, 0, &adam_data);
+            // The ordinal advances by the number of learn steps of this
+            // call (across run_window_steps calls: streaming callers
+            // keep counting; engine build / upload_model resets it).
+            self.adam_t = counter;
+        }
+
         let dev = &self.ctx.device;
         let mut encoder = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("lsnn-window"),
@@ -2411,7 +2940,18 @@ impl Engine {
             ));
         }
         self.meta = model.meta.clone();
-        let params = Engine::params_of(&self.topology, &self.meta, self.batch, self.window);
+        let params = Engine::params_of(
+            &self.topology,
+            &self.meta,
+            self.batch,
+            self.window,
+            self.adam,
+            self.adam_beta1,
+            self.adam_beta2,
+            self.adam_eps,
+            self.kp,
+            self.kp_decay,
+        );
         self.ctx
             .queue
             .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
@@ -2433,6 +2973,37 @@ impl Engine {
         self.ctx
             .queue
             .write_buffer(&self.bufs.ibias, 0, bytemuck::cast_slice(&model.hbias));
+        // ── 3.2 --adam: FRESH OPTIMIZER STATE ON MODEL LOAD ─────────────
+        //
+        // The Adam moments are ENGINE RUNTIME STATE, deliberately NOT
+        // persisted in the savefile (v4 is NOT bumped; no new section —
+        // documented in savefile.rs + README): a loaded model warm-restarts
+        // its optimizer at m = v = 0 and the learn-step ordinal t = 0 (the
+        // next learn step is t = 1 ⇒ c = 1 − β). This is the standard Adam
+        // reload convention (moments are optimizer bookkeeping, not model
+        // knowledge) and it keeps every non-Adam field of the file
+        // byte-identical. ALSO the documented KP semantics: FB is treated
+        // exactly like WOUT (a learned parameter — the loaded matrix is
+        // the one that continues to evolve under --kp).
+        let zero_syn = vec![0u8; (syn * 4) as usize];
+        let zero_osyn = vec![0u8; (osyn * 4) as usize];
+        self.ctx
+            .queue
+            .write_buffer(&self.bufs.adam_m_w, 0, &zero_syn);
+        self.ctx
+            .queue
+            .write_buffer(&self.bufs.adam_v_w, 0, &zero_syn);
+        self.ctx
+            .queue
+            .write_buffer(&self.bufs.adam_m_wout, 0, &zero_osyn);
+        self.ctx
+            .queue
+            .write_buffer(&self.bufs.adam_v_wout, 0, &zero_osyn);
+        let zero_bias = vec![0u8; (((n_out + n_out + ht) + ht) * 4) as usize];
+        self.ctx
+            .queue
+            .write_buffer(&self.bufs.adam_bias, 0, &zero_bias);
+        self.adam_t = 0;
         Ok(())
     }
 

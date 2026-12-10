@@ -713,6 +713,133 @@ fn o_train_learn_bias_smoke() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// ---- 3.2/3.3 optimizer-plane e2e (CLI-level; the engine math is pinned by
+// ---- GPU contract tests T30..T35, the flag parser by src/tests.rs) --------
+
+/// R e2e smoke: the optimizer flags are accepted end-to-end (the real
+/// binary) by train AND run, banner honesty (the `optimizer:` line names
+/// the active plane), a train run with `--adam on --kp on` exits 0, saves a
+/// round-trippable model, a run-mode REPL consumes it with the same flags
+/// (run/chat accept the optimizer plane too — online learning rides it),
+/// and `--adam` in generate mode remains a governance error (exit 2, the
+/// accepted-list message shape).
+#[test]
+fn r_optimizer_flags_e2e_smoke() {
+    let dir = temp_dir("optim");
+    // (i) governance through the real parser: --adam in generate mode
+    //     exits 2 with the accepted-list message (NO GPU is consumed).
+    let (code, out) = run(&["generate", "--load", "nope.lsnn", "--adam", "on"], None);
+    assert_eq!(code, 2, "generate --adam must be a governance error:\n{out}");
+    assert!(
+        out.contains("--adam is not valid in generate mode"),
+        "governance message missing:\n{out}"
+    );
+    assert!(
+        out.contains("accepted:"),
+        "the accepted-list must be printed:\n{out}"
+    );
+    // Bad values exit 2 through the single validation pass (no GPU).
+    let (code, out) = run(
+        &["train", "--source", "c.txt", "--hidden", "8,8", "--adam-beta1", "1.0"],
+        None,
+    );
+    assert_eq!(code, 2, "--adam-beta1 1.0 must be a usage error:\n{out}");
+    assert!(
+        out.contains("--adam-beta1 must be finite in [0,1), got 1"),
+        "the β range message is missing:\n{out}"
+    );
+    let (code, out) = run(
+        &["train", "--source", "c.txt", "--hidden", "8,8", "--kp-decay", "1"],
+        None,
+    );
+    assert_eq!(code, 2, "--kp-decay 1 must be a usage error:\n{out}");
+    // (ii) train with the full plane on: exit 0, banner line, model saved.
+    let corpus = dir.join("corpus.txt");
+    std::fs::write(&corpus, "abcabcabc".repeat(20)).unwrap();
+    let model = dir.join("m-optim.lsnn");
+    let (code, out) = run(
+        &[
+            "train",
+            "--source",
+            corpus.to_str().unwrap(),
+            "--hidden",
+            "16,16",
+            "--window",
+            "8",
+            "--steps",
+            "6",
+            "--adam",
+            "on",
+            "--kp",
+            "on",
+            "--save",
+            model.to_str().unwrap(),
+            "--seed",
+            "7",
+        ],
+        None,
+    );
+    if skipped(code, &out) {
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!("SKIP e2e r (optimizer train): no GPU adapter");
+        return;
+    }
+    assert_eq!(code, 0, "optimizer train failed:\n{out}");
+    assert!(
+        out.contains("optimizer: adam(") && out.contains("kp("),
+        "the train banner must name the active optimizer plane:\n{out}"
+    );
+    assert!(model.exists(), "optimizer model missing:\n{out}");
+    // (iii) run REPL with the same flags: accepted, banner mirrors it, and
+    //       the session completes with learning (+ an explicit /save — the
+    //       run REPL never writes the model file without one, the f-test
+    //       pin).
+    let (code, out) = run(
+        &[
+            "run",
+            "--load",
+            model.to_str().unwrap(),
+            "--adam",
+            "on",
+            "--kp",
+            "on",
+            "--window",
+            "8",
+            "--save",
+            dir.join("m-run.lsnn").to_str().unwrap(),
+        ],
+        Some("abc\n/save\n/quit\n"),
+    );
+    assert_eq!(code, 0, "run with optimizer flags failed:\n{out}");
+    assert!(
+        out.contains("optimizer: adam(") && out.contains("kp("),
+        "the run banner must mirror the optimizer plane:\n{out}"
+    );
+    assert!(
+        out.contains("run done:"),
+        "the run summary is missing:\n{out}"
+    );
+    assert!(dir.join("m-run.lsnn").exists(),
+        "the run save is missing (the /save command must write it):\n{out}");
+    // (iv) --help lists the new flags (text presence; exit 0).
+    let (code, out) = run(&["--help"], None);
+    assert_eq!(code, 0);
+    for flag in [
+        "--adam on|off",
+        "--adam-beta1",
+        "--adam-beta2",
+        "--adam-eps",
+        "--kp on|off",
+        "--kp-decay",
+    ] {
+        assert!(
+            out.contains(flag),
+            "--help must document {flag}:\n{out}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// P7 B4 e2e smoke: the end-of-run init-relative drift summary. A tiny
 /// train run must print the `init drift (vs pinned init, ...)` block with
 /// the four family labels (W / WOUT / BIAS / HBIAS), each line carrying a

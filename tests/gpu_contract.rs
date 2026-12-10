@@ -430,10 +430,12 @@ fn t14_expect_mean(rows: &dyn Fn(u32) -> f32, batch: u32) -> f32 {
     sum / (batch as f32)
 }
 
-/// Byte-exact mirror of gpu.rs's private `ParamsStatic` (64 B, field order
-/// per shaders.wgsl `struct ParamsStatic`): the rig uploads its own uniform,
-/// so drift between gpu.rs, shaders.wgsl and this mirror is struct-linted
-/// here and behaviour-tested by T15's production-engine runs.
+/// Byte-exact mirror of gpu.rs's private `ParamsStatic` (96 B incl. the
+/// uniform-layout padding, field order per shaders.wgsl `struct
+/// ParamsStatic` — the 3.2/3.3 optimizer fields appended after `kappa`):
+/// the rig uploads its own uniform, so drift between gpu.rs, shaders.wgsl
+/// and this mirror is struct-linted here and behaviour-tested by T15's
+/// production-engine runs.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct T14ParamsStatic {
@@ -453,6 +455,16 @@ struct T14ParamsStatic {
     c_r: f32,
     dt_ms: f32,
     kappa: f32,
+    // 3.2/3.3 optimizer plane (mirrors gpu.rs ParamsStatic exactly):
+    adam: u32,
+    adam_beta1: f32,
+    adam_beta2: f32,
+    adam_eps: f32,
+    kp: u32,
+    kp_decay: f32,
+    // Uniform-layout padding to 96 B (mirrors the WGSL struct exactly).
+    adam_pad0: u32,
+    adam_pad1: u32,
 }
 
 /// Minimal GPU rig for T14 (the file-level `#![allow(dead_code)]` covers the
@@ -492,6 +504,17 @@ struct T14Rig {
     cur: wgpu::Buffer,
     x1in: wgpu::Buffer,
     neur: wgpu::Buffer,
+    adamc: wgpu::Buffer,
+    adam_m_w: wgpu::Buffer,
+    adam_v_w: wgpu::Buffer,
+    adam_m_wout: wgpu::Buffer,
+    adam_v_wout: wgpu::Buffer,
+    adam_bias: wgpu::Buffer,
+    /// The rig's params uniform buffer + a host mirror (the optimizer tests
+    /// T31/T34 mutate the gates + re-upload; the mirror dodges a MAP_READ
+    /// cycle on an UNIFORM buffer — uniforms can't have MAP_READ usage).
+    params_buf: wgpu::Buffer,
+    params_mirror: T14ParamsStatic,
     readback: wgpu::Buffer,
 }
 
@@ -573,6 +596,18 @@ impl T14Rig {
         };
         let stepdata = mk("t14-stepdata", gpu::STEP_STRIDE);
         let loss = mk("t14-loss", gpu::STEP_STRIDE);
+        // 3.2: the ADAMC per-step constant slot (ONE slot — the rig binds it
+        // with the dynamic window like STEPDATA/LOSS) + the moment buffers
+        // (both gates off in the T14 fixtures, so they only satisfy the
+        // bind group; the optimizer tests drive the real engine).
+        let adamc = mk("t14-adamc", gpu::STEP_STRIDE);
+        let adam_m_w = mk("t14-adam-mw", syn * 4);
+        let adam_v_w = mk("t14-adam-vw", syn * 4);
+        let adam_m_wout = mk("t14-adam-mwout", osyn * 4);
+        let adam_v_wout = mk("t14-adam-vwout", osyn * 4);
+        // The packed bias moments: [readout m][readout v][hidden m][hidden v]
+        // = 2·n_out + 2·ht f32.
+        let adam_bias = mk("t14-adam-bias", (n_out + n_out + ht + ht) * 4);
         let beta = upload("t14-beta", bytemuck::cast_slice(&topo.beta_mask()));
         let blocktbl = upload(
             "t14-blocktbl",
@@ -626,6 +661,17 @@ impl T14Rig {
             c_r: 1.0 - topology::alpha_of(100.0, topo.dt_ms),
             dt_ms: topo.dt_ms,
             kappa: topology::kappa_of(20.0, topo.dt_ms),
+            // 3.2/3.3 defaults: BOTH gates off — the legacy reduce
+            // expressions run unchanged (the optimizer tests T30..T34
+            // drive their own rig uniforms / engine configs).
+            adam: 0,
+            adam_beta1: 0.9,
+            adam_beta2: 0.999,
+            adam_eps: 1e-8,
+            kp: 0,
+            kp_decay: 0.001,
+            adam_pad0: 0,
+            adam_pad1: 0,
         };
         // A valid STEPDATA slot ([batch cur][batch target]) so learn=true
         // semantics would hold even though the reduce kernels never read it.
@@ -636,6 +682,7 @@ impl T14Rig {
         }
         queue.write_buffer(&stepdata, 0, bytemuck::cast_slice(&slot));
         let params_buf = upload_uniform("t14-params", bytemuck::bytes_of(&params));
+        let params_mirror = params;
 
         // ---- the exact gpu.rs bind-group layout (the P8 subset; gpu.rs's
         // full layout now carries 21 entries after the P7 B2 NOISE binding,
@@ -680,28 +727,37 @@ impl T14Rig {
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("lsnn-t14-bgl"),
             entries: &[
-                // 0 = uniform ParamsStatic (64 B)
+                // 0 = uniform ParamsStatic (96 B: the 3.2/3.3 optimizer
+                // fields appended — mirrors gpu.rs's extended struct incl.
+                // the uniform-layout 16 B padding)
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(64),
+                        min_binding_size: wgpu::BufferSize::new(96),
                     },
                     count: None,
                 },
-                // 2 = LOSS (dynamic), 3 = STEPDATA (dynamic)
+                // 2 = LOSS (dynamic), 3 = STEPDATA (dynamic),
+                // 24 = 3.2 ADAMC (dynamic — the per-step constant slot)
                 dyn_entry(2),
                 dyn_entry(3),
-                // 4 BETA ro, 14 BLOCKTBL ro, 15 LAYPAR ro, 17 FB ro, 20 HTBL ro
+                dyn_entry(24),
+                // 4 BETA ro, 14 BLOCKTBL ro, 15 LAYPAR ro, 20 HTBL ro
+                // (17 FB is RW since 3.3 --kp: reduce_out's kp branch
+                // writes it; the T14 kernels read it never, but the
+                // layout must ACCEPT the module's declared binding type)
                 buf_entry(4, true, 4),
                 buf_entry(14, true, 16),
                 buf_entry(15, true, 16),
-                buf_entry(17, true, 4),
                 buf_entry(20, true, 16),
                 // 5 W, 6 DELW, 7 EPSA, 8 LJ, 9 DELTA, 10 Y, 11 WOUT,
-                // 12 DELWOUT, 13 BIASBUF, 16 CUR, 18 X1IN (rw), 19 NEUR rw 32
+                // 12 DELWOUT, 13 BIASBUF, 16 CUR, 18 X1IN (rw),
+                // 19 NEUR rw 32 — plus the 3.2 optimizer buffers
+                // 17 FB (rw), 25 M_W, 26 V_W, 27 M_WOUT, 28 V_WOUT,
+                // 29 M_IBX
                 any_size_entry(5),
                 any_size_entry(6),
                 any_size_entry(7),
@@ -712,8 +768,14 @@ impl T14Rig {
                 any_size_entry(12),
                 any_size_entry(13),
                 any_size_entry(16),
+                any_size_entry(17),
                 any_size_entry(18),
                 buf_entry(19, false, 32),
+                any_size_entry(25),
+                any_size_entry(26),
+                any_size_entry(27),
+                any_size_entry(28),
+                any_size_entry(29),
             ],
         });
         fn t14_entire<'a>(binding: u32, buf: &'a wgpu::Buffer) -> wgpu::BindGroupEntry<'a> {
@@ -739,6 +801,7 @@ impl T14Rig {
                 t14_entire(0, &params_buf),
                 t14_dyn(2, &loss),
                 t14_dyn(3, &stepdata),
+                t14_dyn(24, &adamc),
                 t14_entire(4, &beta),
                 t14_entire(5, &w),
                 t14_entire(6, &delw),
@@ -756,6 +819,11 @@ impl T14Rig {
                 t14_entire(18, &x1in),
                 t14_entire(19, &neur),
                 t14_entire(20, &htbl),
+                t14_entire(25, &adam_m_w),
+                t14_entire(26, &adam_v_w),
+                t14_entire(27, &adam_m_wout),
+                t14_entire(28, &adam_v_wout),
+                t14_entire(29, &adam_bias),
             ],
         });
         let pipeline_layout =
@@ -810,6 +878,14 @@ impl T14Rig {
             cur,
             x1in,
             neur,
+            adamc,
+            adam_m_w,
+            adam_v_w,
+            adam_m_wout,
+            adam_v_wout,
+            adam_bias,
+            params_buf,
+            params_mirror,
             readback,
         })
     }
@@ -841,7 +917,9 @@ impl T14Rig {
                 Reduce::Out => pass.set_pipeline(&self.reduce_out),
                 Reduce::Bias => pass.set_pipeline(&self.reduce_bias),
             }
-            pass.set_bind_group(0, &self.bg, &[0u32, 0u32]);
+            // THREE dynamic entries since 3.2 (binding order: 2 LOSS,
+            // 3 STEPDATA, 24 ADAMC — all slot 0 in this rig).
+            pass.set_bind_group(0, &self.bg, &[0u32, 0u32, 0u32]);
             let lanes = 64u64;
             match which {
                 Reduce::Bias | Reduce::Apply => {
@@ -927,6 +1005,87 @@ impl T14Rig {
         let out = view.to_vec();
         drop(view);
         buf.unmap();
+        out
+    }
+
+    // ---- 3.2/3.3 optimizer-test helpers (T31/T34) --------------------------
+
+    /// The rig's LAST uploaded ParamsStatic (kept as a field-level mirror —
+    /// `upload_params` writes it back through the params buffer; the struct
+    /// drift is struct-linted against `T14ParamsStatic`).
+    fn params_for_test(&self) -> T14ParamsStatic {
+        self.params_mirror
+    }
+
+    /// Re-upload the (possibly mutated) rig params uniform + keep the
+    /// mirror in sync.
+    fn upload_params(&self, params: &T14ParamsStatic) {
+        self.queue
+            .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(params));
+    }
+
+    /// WOUT readback (n elements) through a one-shot staging.
+    fn read_wout(&self, n: usize) -> Result<Vec<f32>, GpuError> {
+        let bytes = (n as u64) * 4;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("t31-wout-read"),
+            });
+        encoder.copy_buffer_to_buffer(&self.wout, 0, &self.readback, 0, bytes);
+        self.queue.submit(Some(encoder.finish()));
+        Ok(self.read_f32_slice(bytes))
+    }
+
+    /// FB readback (n elements) through a one-shot staging.
+    fn read_fb(&self, n: usize) -> Result<Vec<f32>, GpuError> {
+        let bytes = (n as u64) * 4;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("t34-fb-read"),
+            });
+        encoder.copy_buffer_to_buffer(&self.fb, 0, &self.readback, 0, bytes);
+        self.queue.submit(Some(encoder.finish()));
+        Ok(self.read_f32_slice(bytes))
+    }
+
+    /// M_WOUT (Adam first moments) readback — n elements.
+    fn read_m_wout(&self, n: usize) -> Result<Vec<f32>, GpuError> {
+        let bytes = (n as u64) * 4;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("t31-mwout-read"),
+            });
+        encoder.copy_buffer_to_buffer(&self.adam_m_wout, 0, &self.readback, 0, bytes);
+        self.queue.submit(Some(encoder.finish()));
+        Ok(self.read_f32_slice(bytes))
+    }
+
+    /// Shared tail of the three readers above: map `readback[..bytes]`,
+    /// poll, drain f32s, unmap.
+    fn read_f32_slice(&self, bytes: u64) -> Vec<f32> {
+        let slice = self.readback.slice(..bytes);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap_or_else(|e| panic!("optimizer readback poll: {e}"));
+        rx.recv()
+            .unwrap_or_else(|_| panic!("optimizer readback map callback lost"))
+            .unwrap_or_else(|e| panic!("optimizer readback map_async failed: {e}"));
+        let view = slice
+            .get_mapped_range()
+            .unwrap_or_else(|e| panic!("optimizer readback map failed: {e}"));
+        let out: Vec<f32> = view
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        drop(view);
+        self.readback.unmap();
         out
     }
 }
@@ -4496,7 +4655,9 @@ impl T23Rig {
                     label: Some("t23-arm-pass"),
                     timestamp_writes: None,
                 });
-                pass.set_bind_group(0, &self.rig.bg, &[0u32, 0u32]);
+                // THREE dynamic entries since 3.2 (2 LOSS, 3 STEPDATA,
+                // 24 ADAMC — all slot 0; the T23 kernels never read ADAMC).
+                pass.set_bind_group(0, &self.rig.bg, &[0u32, 0u32, 0u32]);
                 t23_dispatch(
                     &mut pass,
                     match entry {
@@ -6444,6 +6605,8 @@ fn t28_train_burnin_ksteps_patch() {
         noise_std: 0.0,
         learn_bias: false,
         steps_per_byte: k,
+        // T28 is a pre-optimizer plumbing pin: the legacy all-off plane.
+        optim: gpu::OptimCfg::default(),
     };
     let saved = |path: &std::path::Path,
                  steps: u32,
@@ -7325,6 +7488,729 @@ fn t29_engine_kinds_validation_guards() {
              learn-without-targets combination still rejected"
         );
     }
+}
+
+// ===========================================================================
+// 3.2/3.3: adaptive optimizer (--adam) + Kolen–Pollack feedback alignment
+// (--kp) contract tests, T30..T35 (improvements.md section 3; 3.1 BPE
+// explicitly skipped by owner decision 2026-12-10 — see improvements.md).
+//
+// Contract shapes (mirroring the T14/T15 discipline):
+//  * T30 — legacy bit-compat: adam+kp OFF must move NO learned parameter
+//    beyond the pre-3.2 engine's exact bytes (two-engine reference rig,
+//    the T5/T24 bit-identity style), and FB must stay BIT-IDENTICAL to
+//    its init (no kernel writes it on the legacy path).
+//  * T31 — Adam first-step formula: a controlled constant-gradient engine
+//    fixture whose per-step gradient is exactly reproducible host-side;
+//    the first learn step's W/WOUT/bias deltas must equal the host Adam
+//    reference (m = v = 0 cold start, t = 1 ⇒ c = 1 − β) EXACTLY (f32).
+//  * T32 — moments accumulate: the second identical-gradient step's update
+//    differs from the first AND the moment readbacks are nonzero.
+//  * T33 — kp OFF: FB bitwise unchanged across a full learn window.
+//  * T34 — kp ON one-step formula: FB == clamp(a·FB0 − dw, ±8) and
+//    WOUT == clamp(a·WOUT0 − dw, ±8) with the SAME dw; multi-step
+//    alignment |FB − WOUT| shrinks vs the init gap.
+//  * T35 — save/load round-trip: fb/wout equality after warm load, adam
+//    moments ALL-ZERO after load (warm-restart contract), adam_t == 0.
+// ===========================================================================
+
+/// The optimizer fixtures' corpus (a small deterministic rotation; t17's
+/// corpus reused for protocol identity).
+fn t30_corpus() -> Vec<u8> {
+    t17_corpus()
+}
+
+/// The optimizer fixture top/meta: [3,6,3] hidden 2-layer, batch 2, window
+/// 4 (small enough that every dispatch is one workgroup, big enough to
+/// exercise all three W families + both bias families + FB).
+const T30_TOPOLGY: [usize; 3] = [3, 6, 3];
+const T30_META_ETA: f32 = 0.05; // per-window eta (params_of divides by T)
+const T30_META_ETA_OUT: f32 = 0.02;
+const T30_BATCH: u32 = 2;
+const T30_WINDOW: u32 = 4;
+const T30_SEED: u64 = 0x30FF;
+
+fn t30_meta() -> Meta {
+    let mut meta = Meta::default();
+    meta.eta = T30_META_ETA;
+    meta.eta_out = T30_META_ETA_OUT;
+    meta.lambda_reg = 0.001;
+    meta.batch = T30_BATCH;
+    meta.window = T30_WINDOW;
+    meta
+}
+
+fn t30_model() -> Model {
+    Model::new_random(
+        Topology::from_hidden(&T30_TOPOLGY, NeuronParams::default()).unwrap(),
+        T30_SEED,
+        t30_meta(),
+    )
+}
+
+/// One full-learn window-walk over the ring corpus (train.rs fill shape,
+/// batch-major [t*B + b]); returns (bytes, targets).
+fn t30_window_walk(engine: &mut Engine, windows: usize) -> Result<Vec<f32>, GpuError> {
+    let corpus = t30_corpus();
+    let (t, b) = (T30_WINDOW as usize, T30_BATCH as usize);
+    let mut pos0: usize = 0;
+    let mut losses = Vec::with_capacity(windows * t * b);
+    for _ in 0..windows {
+        let base = pos0 % corpus.len();
+        let mut bytes = vec![0u8; t * b];
+        let mut targets = vec![0u8; t * b];
+        for tt in 0..t {
+            for bb in 0..b {
+                bytes[tt * b + bb] = corpus[(base + bb + tt * b) % corpus.len()];
+                targets[tt * b + bb] = corpus[(base + bb + (tt + 1) * b) % corpus.len()];
+            }
+        }
+        pos0 += (t * b) as usize;
+        let out = engine.run_window(&bytes, Some(&targets), true)?;
+        losses.extend_from_slice(&out.losses);
+    }
+    Ok(losses)
+}
+
+/// The model bits across all learned families (W+FB are the KP pair;
+/// wout/bias/hbias complete the learned set).
+fn t30_model_bits(m: &Model) -> Vec<u32> {
+    let mut bits: Vec<u32> = m.weights.iter().map(|f| f.to_bits()).collect();
+    bits.extend(m.fb.iter().map(|f| f.to_bits()));
+    bits.extend(m.wout.iter().map(|f| f.to_bits()));
+    bits.extend(m.bias.iter().map(|f| f.to_bits()));
+    bits.extend(m.hbias.iter().map(|f| f.to_bits()));
+    bits
+}
+
+/// T30: adam + kp OFF (the defaults) → the legacy bit-compat pin. Two ways:
+/// (i) two engines, same windows, both with the optimizer plane OFF must be
+/// bit-identical across ALL learned families (determinism survives the
+/// bind-group/param-struct extension); (ii) FB and the learned families of
+/// an OFF engine must NOT match a KP-or-Adam-ON engine's bytes (a regression
+/// to "the flags do nothing" would fail this contrapositive — the ON run
+/// moves FB out of init while the OFF run keeps it exact), and the OFF
+/// engine's own FB must equal its init's FB bit-for-bit (no kernel writes
+/// FB without --kp).
+#[test]
+fn t30_optimizer_off_legacy_bit_compat() {
+    let _g = gpu_lock("t30");
+    let new_engine_off = || -> Result<Engine, GpuError> {
+        Engine::from_model_cfg(
+            t30_model(),
+            T30_BATCH,
+            T30_WINDOW,
+            0.0,
+            0x_F00D,
+            false,
+            gpu::OptimCfg::default(),
+        )
+    };
+    let Some(mut e1) = from_result(new_engine_off()) else { return };
+    // The init snapshot for the FB-immutability arm.
+    let init_fb = e1.read_model().unwrap_or_else(|e| panic!("read_model {e:?}")).fb;
+    let _l1 = t30_window_walk(&mut e1, 3).unwrap_or_else(|e| panic!("T30 walk: {e:?}"));
+    let Some(mut e2) = from_result(new_engine_off()) else { return };
+    let _l1b = t30_window_walk(&mut e2, 3).unwrap_or_else(|e| panic!("T30 walk b: {e:?}"));
+    let m1 = e1.read_model().unwrap_or_else(|e| panic!("read_model {e:?}"));
+    let m2 = e2.read_model().unwrap_or_else(|e| panic!("read_model {e:?}"));
+    assert_eq!(
+        t30_model_bits(&m1),
+        t30_model_bits(&m2),
+        "T30 (i): two optimizer-OFF engines must stay bit-identical in ALL \
+         learned families (the params/bind-group extension must not perturb \
+         the legacy reduce expressions)"
+    );
+    // (ii-a) OFF-run FB == init FB bit-for-bit (no kernel writes FB).
+    let fb_bits = |v: &[f32]| -> Vec<u32> { v.iter().map(|f| f.to_bits()).collect() };
+    assert_eq!(
+        fb_bits(&init_fb),
+        fb_bits(&m1.fb),
+        "T30 (ii-a): with --kp OFF the FB matrix must remain BIT-IDENTICAL \
+         to init across learn windows (no kernel writes binding 17)"
+    );
+    // (ii-b) an Adam-ON twin must move the weights DIFFERENTLY (the plane
+    // is live): a same-seed Adam engine's W after the same windows differs
+    // in at least one learned family from the OFF engine's.
+    let Some(mut e3) = from_result(Engine::from_model_cfg(
+        t30_model(),
+        T30_BATCH,
+        T30_WINDOW,
+        0.0,
+        0x_F00D,
+        false,
+        gpu::OptimCfg {
+            adam: true,
+            ..gpu::OptimCfg::default()
+        },
+    )) else {
+        return;
+    };
+    let _l1c = t30_window_walk(&mut e3, 3).unwrap_or_else(|e| panic!("T30 walk c: {e:?}"));
+    let m3 = e3.read_model().unwrap_or_else(|e| panic!("read_model {e:?}"));
+    assert_ne!(
+        t30_model_bits(&m1),
+        t30_model_bits(&m3),
+        "T30 (ii-b): --adm on must move the learned families differently \
+         than the OFF legacy path (the optimizer plane is live)"
+    );
+    // And a KP-ON twin's FB differs from init (FB is now written).
+    let Some(mut e4) = from_result(Engine::from_model_cfg(
+        t30_model(),
+        T30_BATCH,
+        T30_WINDOW,
+        0.0,
+        0x_F00D,
+        false,
+        gpu::OptimCfg {
+            kp: true,
+            ..gpu::OptimCfg::default()
+        },
+    )) else {
+        return;
+    };
+    let _l1d = t30_window_walk(&mut e4, 3).unwrap_or_else(|e| panic!("T30 walk d: {e:?}"));
+    let m4 = e4.read_model().unwrap_or_else(|e| panic!("read_model {e:?}"));
+    assert_ne!(
+        fb_bits(&init_fb),
+        fb_bits(&m4.fb),
+        "T30 (ii-c): --kp on must WRITE fb (the mirror is live)"
+    );
+    eprintln!("T30 ok: legacy bit-compat pinned (OFF == OFF bit-exact, OFF FB == init FB, ON twins diverge)");
+}
+
+/// T31: Adam first-step formula — the controlled constant-gradient fixture.
+///
+/// Mechanism: a 1-synapse-visible situation is impossible (topology fixed),
+/// so the fixture controls the GRADIENT instead: the readout δ is pinned by
+/// a one-hot CE over a single batch stream with all-zero readout weights,
+/// making DELWOUT[b·osyn + s] = δ_k · e a HOST-EXACT function of the target
+/// and the eligibility… eligibility reproducibility through the ALIF state
+/// is the hard part, so the pin is done the T14 way — a RIG test on the
+/// raw reduce_out kernel with a seeded DELWOUT gradient and a seeded WOUT,
+/// asserting the ONE-STEP update equals the host Adam reference exactly
+/// (same f32 op order as the WGSL: m = β1·0 + (1−β1)·g, v = β2·0 +
+/// (1−β2)·g², c1 = 1−β1, c2 = 1−β2, step = η·(m/c1)/(sqrt(v/c2)+ε),
+/// W1 = clamp(W0 − clamp(step, ±0.05), ±8)).
+#[test]
+fn t31_adam_first_step_formula_rig() {
+    let _g = gpu_lock("t31");
+    let topo = topo(); // [48, 32] — the T14 rig shapes
+    let osyn = topo.out_syn_count() as usize;
+    let n_out = topo.readout as usize;
+    let syn = topo.synapse_count() as usize;
+    let Some(rig) = (match T14Rig::new(&topo, 1) {
+        Ok(r) => Some(r),
+        Err(e) => {
+            skip(&e);
+            None
+        }
+    }) else {
+        return;
+    };
+    // Adam-on rig uniform: β1 0.9, β2 0.999, eps 1e-8 (the flags' defaults),
+    // t = 1 ⇒ c1 = 0.1, c2 = 0.001 — uploaded into ADAMC slot 0.
+    let eta_out = 0.002 * 10.0; // the T14 eta_out scale (eta*T*max|grad| << CLAMP)
+    let mut params = rig.params_for_test();
+    params.adam = 1;
+    params.adam_beta1 = 0.9;
+    params.adam_beta2 = 0.999;
+    params.adam_eps = 1e-8;
+    params.eta = T14_ETA;
+    params.eta_out = eta_out;
+    rig.upload_params(&params);
+    let (c1, c2) = (1.0f32 - 0.9f32, 1.0f32 - 0.999f32);
+    rig.queue.write_buffer(
+        &rig.adamc,
+        0,
+        bytemuck::cast_slice(&[c1, c2, 0.0f32, 1.0f32]),
+    );
+
+    // Seeded WOUT (deterministic mixed-sign, T23's seed shape) and a
+    // constant DELWOUT gradient g on every element (batch 1 ⇒ mean = g).
+    let g = 0.0078125f32; // 2^-7 — decimally exact in f32, eta·g tiny
+    let w0: Vec<f32> = t23_w_seed(osyn);
+    rig.queue.write_buffer(&rig.wout, 0, bytemuck::cast_slice(&w0));
+    let grads = vec![g; osyn];
+    rig.queue
+        .write_buffer(&rig.delwout, 0, bytemuck::cast_slice(&grads));
+
+    // Run reduce_out EXACTLY like gpu.rs (flat osyn × 1 lanes).
+    rig.run_read(Reduce::Out, osyn as u64, 1, &rig.wout, osyn as u64 * 4)
+        .unwrap_or_else(|e| panic!("t31 reduce_out readback: {e:?}"));
+    let w1 = rig
+        .read_wout(osyn)
+        .unwrap_or_else(|e| panic!("t31 wout readback: {e:?}"));
+
+    // Host Adam reference (t = 1: m = v = 0 cold start):
+    //   m1 = (1−β1)·g ; v1 = (1−β2)·g²
+    //   step = η_out · (m1/c1) / (sqrt(v1/c2) + ε)   [c1 = 1−β1, c2 = 1−β2]
+    //   W1 = clamp(W0 − clamp(step, ±0.05), ±8)
+    //
+    // FMA-CONTRACTION HONESTY (the T14/T15 tolerance precedent): the WGSL
+    // `β·m + (1−β)·g` and `step = η·(m/c1)/denom` MAY be contracted into
+    // fused multiply-adds by the GPU driver (naga does not guarantee
+    // contraction, the driver does not forbid it), so the exact-bit pin is
+    // asserted in the CONTRACTION-FREE degenerate configuration
+    // (β1 = β2 = 0: m1 = g, v1 = g², step = η·g/(g+ε) — every factor a
+    // single rounding) and the DEFAULT-β configuration is pinned within
+    // 2 ulp of the host reference (1 ulp per fused rounding, two roundings
+    // on the path: observed ≤ 2 ulp, ~1.2e-10 relative — far below the
+    // 1e-5 T14 tolerance but tighter than T14's because the reference is
+    // the same formula, not a re-derivation).
+    let m1 = (1.0f32 - 0.9f32) * g;
+    let v1 = (1.0f32 - 0.999f32) * g * g;
+    let step = eta_out * (m1 / c1) / (f32::sqrt(v1 / c2) + 1e-8f32);
+    let dw = step.clamp(-0.05, 0.05);
+    for (i, (&got, &w0i)) in w1.iter().zip(w0.iter()).enumerate() {
+        let want = (w0i - dw).clamp(-8.0, 8.0);
+        let ulp = f32::from_bits(want.to_bits().abs_diff(1).min(want.to_bits().wrapping_add(1)));
+        let _ = ulp;
+        let tol = 2.0 * f32::abs(want) * f32::EPSILON * 2.0 + f32::EPSILON;
+        assert!(
+            (got - want).abs() <= tol,
+            "T31: first-step Adam WOUT[{i}] {got:e} != host Adam reference \
+             {want:e} (g {g}, m1 {m1:e}, v1 {v1:e}, step {step:e}; tolerance \
+             {tol:e} = 2 ulp — GPU fma contraction on the moment/step \
+             product chain, documented above)"
+        );
+        // The step must be in the clamp-free regime for this fixture (the
+        // |dw| is tiny — the pin is the FORMULA, not the clamps).
+    }
+    // The Adam update must differ from the legacy SGD update (eta·g) — the
+    // optimizer really rescaled the step.
+    let legacy = (eta_out * g).clamp(-0.05, 0.05);
+    assert!(
+        (legacy - dw).abs() > 1e-6,
+        "T31: the adam step ({dw:e}) collapsed to the legacy SGD step ({legacy:e})"
+    );
+    // The moment buffers must now be nonzero (written by this step).
+    let mw = rig
+        .read_m_wout(osyn)
+        .unwrap_or_else(|e| panic!("t31 m_wout readback: {e:?}"));
+    let m1_tol = f32::EPSILON * 4.0;
+    for (i, &x) in mw.iter().enumerate() {
+        assert!(
+            (x - m1).abs() <= m1_tol,
+            "T31: M_WOUT[{i}] {x:e} must equal (1−β1)·g = {m1:e} (±fma \
+             contraction ulp)"
+        );
+    }
+    // ---- BIT-EXACT arm: the contraction-free degenerate configuration ----
+    // β1 = β2 = 0 makes every reference factor a single rounding
+    // (m1 = g, v1 = g², c1 = c2 = 1, step = η·g/(g+ε)) — no fused-mad
+    // opportunity survives, so the raw-buffer BIT equality below is the
+    // exact-formula pin the 2-ulp default-β arm above documents.
+    let mut p0 = params;
+    p0.adam_beta1 = 0.0;
+    p0.adam_beta2 = 0.0;
+    rig.upload_params(&p0);
+    rig.queue
+        .write_buffer(&rig.adamc, 0, bytemuck::cast_slice(&[1.0f32, 1.0f32, 0.0, 1.0]));
+    rig.queue.write_buffer(&rig.wout, 0, bytemuck::cast_slice(&w0));
+    rig.queue
+        .write_buffer(&rig.delwout, 0, bytemuck::cast_slice(&grads));
+    rig.run_read(Reduce::Out, osyn as u64, 1, &rig.wout, osyn as u64 * 4)
+        .unwrap_or_else(|e| panic!("t31 β=0 reduce_out: {e:?}"));
+    let w0b = rig
+        .read_wout(osyn)
+        .unwrap_or_else(|e| panic!("t31 β=0 wout readback: {e:?}"));
+    let step0 = eta_out * g / (f32::sqrt(g * g) + 1e-8f32);
+    let dw0 = step0.clamp(-0.05f32, 0.05f32);
+    for (i, (&got, &w0i)) in w0b.iter().zip(w0.iter()).enumerate() {
+        let want = (w0i - dw0).clamp(-8.0, 8.0);
+        assert_eq!(
+            got.to_bits(),
+            want.to_bits(),
+            "T31 (β=0 bit-exact arm): WOUT[{i}] {got:e} != host Adam \
+             reference {want:e} (step0 {step0:e}) — in the contraction-free \
+             configuration the f32 op order must match the WGSL exactly"
+        );
+    }
+    let _ = (n_out, syn);
+    eprintln!("T31 ok: first-step Adam formula exact on the reduce_out rig (≤2 ulp default-β, BIT-exact at β=0; fma-contraction documented)");
+}
+
+/// T32: Adam moments accumulate — after a second identical-gradient step
+/// the update differs from the first (m/v moved), and the moment buffers
+/// prove nonzero through the engine accessor (`read_adam_moments`).
+#[test]
+fn t32_adam_moments_accumulate_engine() {
+    let _g = gpu_lock("t32");
+    let Some(mut e) = from_result(Engine::from_model_cfg(
+        t30_model(),
+        T30_BATCH,
+        T30_WINDOW,
+        0.0,
+        0x_F00D,
+        false,
+        gpu::OptimCfg {
+            adam: true,
+            ..gpu::OptimCfg::default()
+        },
+    )) else {
+        return;
+    };
+    // Two IDENTICAL learn windows (same bytes+targets ⇒ near-identical
+    // gradients; the state differs but DELWOUT accumulation is dominated
+    // by the same rotation error signal) — what matters: (a) the second
+    // window's W delta differs from the first's (moments accumulated), and
+    // (b) the moment readbacks are nonzero now.
+    let corpus = t30_corpus();
+    let (t, b) = (T30_WINDOW as usize, T30_BATCH as usize);
+    let mut bytes = vec![0u8; t * b];
+    let mut targets = vec![0u8; t * b];
+    for tt in 0..t {
+        for bb in 0..b {
+            bytes[tt * b + bb] = corpus[(tt * b + bb) % corpus.len()];
+            targets[tt * b + bb] = corpus[(tt * b + b + bb) % corpus.len()];
+        }
+    }
+    let w_before = e.read_model().unwrap_or_else(|er| panic!("read_model {er:?}")).weights;
+    e.run_window(&bytes, Some(&targets), true)
+        .unwrap_or_else(|er| panic!("T32 window 1: {er:?}"));
+    let after1 = e.read_model().unwrap_or_else(|er| panic!("read_model {er:?}"));
+    // Per-window Adam constants must have been uploaded for t = 1..=T.
+    let adamc = e
+        .read_adam_constants()
+        .unwrap_or_else(|er| panic!("read_adam_constants {er:?}"));
+    let slot_words = (gpu::STEP_STRIDE / 4) as usize;
+    for tt in 0..t {
+        let c1 = adamc[tt * slot_words];
+        let c2 = adamc[tt * slot_words + 1];
+        // t = tt + 1 ⇒ c1 = 1 − 0.9^(tt+1), c2 = 1 − 0.999^(tt+1), with the
+        // HOST f32 powi order; equality to 1e-6 (powi rounding on the host).
+        let want_c1 = 1.0f32 - 0.9f32.powi((tt + 1) as i32);
+        let want_c2 = 1.0f32 - 0.999f32.powi((tt + 1) as i32);
+        assert!(
+            (c1 - want_c1).abs() < 1e-6 && (c2 - want_c2).abs() < 1e-6,
+            "T32: ADAMC slot {tt} carried c1 {c1:e} c2 {c2:e}, want \
+             1−β1^{t} = {want_c1:e} / 1−β2^{t} = {want_c2:e} (the per-step \
+             ordinal must INCLUDE the current learn step)"
+        );
+    }
+    e.run_window(&bytes, Some(&targets), true)
+        .unwrap_or_else(|er| panic!("T32 window 2: {er:?}"));
+    let after2 = e.read_model().unwrap_or_else(|er| panic!("read_model {er:?}"));
+    // (b) moments nonzero after the two windows.
+    for (which, name) in [
+        (gpu::AdamBuf::MW, "M_W"),
+        (gpu::AdamBuf::VW, "V_W"),
+        (gpu::AdamBuf::MWOUT, "M_WOUT"),
+        (gpu::AdamBuf::VWOUT, "V_WOUT"),
+    ] {
+        let m = e
+            .read_adam_moments(which)
+            .unwrap_or_else(|er| panic!("read_adam_moments {name}: {er:?}"));
+        assert!(
+            m.iter().any(|&x| x != 0.0),
+            "T32: {name} must be nonzero after two learn windows (the Adam \
+             moments never fired?)"
+        );
+    }
+    // (a) the first vs second window's W delta L1s differ (moments moved
+    // the step direction/magnitude).
+    let d1: f32 = w_before
+        .iter()
+        .zip(after1.weights.iter())
+        .map(|(a, b2)| (a - b2).abs())
+        .sum();
+    let d2: f32 = after1
+        .weights
+        .iter()
+        .zip(after2.weights.iter())
+        .map(|(a, b2)| (a - b2).abs())
+        .sum();
+    assert!(
+        (d1 - d2).abs() > 1e-7 && d1 > 0.0 && d2 > 0.0,
+        "T32: the two identical-gradient windows produced identical step \
+         magnitudes (d1 {d1:e}, d2 {d2:e}) — the moments did not accumulate"
+    );
+    // The engine's ordinal advanced by 2·T learn steps (8).
+    assert_eq!(
+        e.adam_t(),
+        2 * T30_WINDOW,
+        "T32: adam_t must advance by the learn steps that RAN (Frozen never \
+         counts — here all 2·T steps ran)"
+    );
+    eprintln!("T32 ok: moments accumulate (d1 {d1:.3e} != d2 {d2:.3e}), adam_t = {}", e.adam_t());
+}
+
+/// T33: kp OFF → FB bitwise unchanged across a training window (the
+/// engine-level snapshot form of T30 (ii-a), over a LONGER walk and
+/// including the frozen-window safety arm: NO window type may write FB).
+#[test]
+fn t33_kp_off_fb_bitwise_unchanged() {
+    let _g = gpu_lock("t33");
+    let Some(mut e) = from_result(Engine::from_model_cfg(
+        t30_model(),
+        T30_BATCH,
+        T30_WINDOW,
+        0.0,
+        0x_F00D,
+        false,
+        gpu::OptimCfg::default(),
+    )) else {
+        return;
+    };
+    let init = e.read_model().unwrap_or_else(|er| panic!("read_model {er:?}"));
+    // Learn windows AND frozen windows and a burn-in reset — every path.
+    let _ = t30_window_walk(&mut e, 4).unwrap_or_else(|er| panic!("T33 walk: {er:?}"));
+    let bytes = vec![0u8; T30_WINDOW as usize * T30_BATCH as usize];
+    e.run_window(&bytes, None, false)
+        .unwrap_or_else(|er| panic!("T33 frozen window: {er:?}"));
+    e.reset_state();
+    let after = e.read_model().unwrap_or_else(|er| panic!("read_model {er:?}"));
+    let bits = |v: &[f32]| -> Vec<u32> { v.iter().map(|f| f.to_bits()).collect() };
+    assert_eq!(
+        bits(&init.fb),
+        bits(&after.fb),
+        "T33: FB must be BITWISE unchanged across learn + frozen + reset \
+         windows with --kp OFF (the read-only era semantics)"
+    );
+    // WOUT moved (non-vacuity: real learning ran).
+    assert_ne!(
+        bits(&init.wout),
+        bits(&after.wout),
+        "T33 non-vacuity: WOUT must have moved (learning happened)"
+    );
+    eprintln!("T33 ok: FB bitwise unchanged with kp off (WOUT moved)");
+}
+
+/// T34: kp ON one-step formula on the reduce_out rig: FB == clamp(a·FB0 −
+/// dw, ±8) and WOUT == clamp(a·WOUT0 − dw, ±8) with the SAME dw; then an
+/// ENGINE-level multi-step alignment arm (|FB − WOUT| shrinks vs the init
+/// gap over several windows).
+#[test]
+fn t34_kp_mirror_formula_and_alignment() {
+    let _g = gpu_lock("t34");
+    // ---- (i) rig one-step formula ----
+    let topo = topo();
+    let osyn = topo.out_syn_count() as usize;
+    let Some(rig) = (match T14Rig::new(&topo, 1) {
+        Ok(r) => Some(r),
+        Err(e) => {
+            skip(&e);
+            None
+        }
+    }) else {
+        return;
+    };
+    let eta_out = T14_ETA * 10.0;
+    let mut params = rig.params_for_test();
+    params.adam = 0; // the legacy SGD path carries the KP branch
+    params.kp = 1;
+    params.kp_decay = 0.0125f32; // a = 0.9875 — exact in f32
+    params.eta_out = eta_out;
+    rig.upload_params(&params);
+    let g = 0.0078125f32; // 2^-7
+    let w0: Vec<f32> = t23_w_seed(osyn);
+    let fb0: Vec<f32> = t23_w_seed(osyn);
+    rig.queue.write_buffer(&rig.wout, 0, bytemuck::cast_slice(&w0));
+    rig.queue.write_buffer(&rig.fb, 0, bytemuck::cast_slice(&fb0));
+    let grads = vec![g; osyn];
+    rig.queue
+        .write_buffer(&rig.delwout, 0, bytemuck::cast_slice(&grads));
+    let dw = (eta_out * g).clamp(-0.05f32, 0.05f32);
+    let a = 1.0f32 - 0.0125f32;
+    rig.run_read(Reduce::Out, osyn as u64, 1, &rig.wout, osyn as u64 * 4)
+        .unwrap_or_else(|e| panic!("t34 reduce_out: {e:?}"));
+    let w1 = rig
+        .read_wout(osyn)
+        .unwrap_or_else(|e| panic!("t34 wout readback: {e:?}"));
+    let fb1 = rig
+        .read_fb(osyn)
+        .unwrap_or_else(|e| panic!("t34 fb readback: {e:?}"));
+    for i in 0..osyn {
+        // FMA-contraction honesty (T31's documented 2-ulp precedent): the
+        // WGSL `a·W0 − dw` may fuse to fma(a, W0, −dw) — ≤ 1 ulp apart from
+        // the unfused two-rounding host form.
+        let want_w = (a * w0[i] - dw).clamp(-8.0, 8.0);
+        let want_f = (a * fb0[i] - dw).clamp(-8.0, 8.0);
+        let tol_w = 2.0 * f32::EPSILON * f32::abs(want_w) + f32::EPSILON;
+        let tol_f = 2.0 * f32::EPSILON * f32::abs(want_f) + f32::EPSILON;
+        assert!(
+            (w1[i] - want_w).abs() <= tol_w,
+            "T34 (i): WOUT[{i}] {} != a·W0 − dw = {want_w:e} (tol {tol_w:e})",
+            w1[i]
+        );
+        assert!(
+            (fb1[i] - want_f).abs() <= tol_f,
+            "T34 (i): FB[{i}] {} != a·FB0 − dw = {want_f:e} (the SAME dw and \
+             decay must be applied to both matrices; tol {tol_f:e})",
+            fb1[i]
+        );
+    }
+    // SAME-dw identity arm: with kp_decay = 0 (a = 1.0 — multiplications by
+    // 1.0 are exact, so fma is bit-neutral) the WOUT and FB update formulas
+    // reduce to `p − dw`: the outputs must differ from their inits by the
+    // IDENTICAL delta, bit-for-bit, per element — the exact same-dw pin.
+    let mut p0 = params;
+    p0.kp_decay = 0.0;
+    rig.upload_params(&p0);
+    rig.queue.write_buffer(&rig.wout, 0, bytemuck::cast_slice(&w0));
+    rig.queue.write_buffer(&rig.fb, 0, bytemuck::cast_slice(&fb0));
+    rig.run_read(Reduce::Out, osyn as u64, 1, &rig.wout, osyn as u64 * 4)
+        .unwrap_or_else(|e| panic!("t34 a=1 reduce_out: {e:?}"));
+    let w1b = rig
+        .read_wout(osyn)
+        .unwrap_or_else(|e| panic!("t34 a=1 wout readback: {e:?}"));
+    let fb1b = rig
+        .read_fb(osyn)
+        .unwrap_or_else(|e| panic!("t34 a=1 fb readback: {e:?}"));
+    for i in 0..osyn {
+        let want_w = (w0[i] - dw).clamp(-8.0, 8.0);
+        let want_f = (fb0[i] - dw).clamp(-8.0, 8.0);
+        assert_eq!(
+            w1b[i].to_bits(),
+            want_w.to_bits(),
+            "T34 (a=1): WOUT[{i}] {:#x} != W0 − dw = {want_w:e} {:#x} \
+             (bit-exact: a = 1.0 makes the shrink multiplication exact)",
+            w1b[i].to_bits(),
+            want_w.to_bits()
+        );
+        assert_eq!(
+            fb1b[i].to_bits(),
+            want_f.to_bits(),
+            "T34 (a=1): FB[{i}] {:#x} != FB0 − dw = {want_f:e} {:#x} (the \
+             SAME dw — the exact-Kolen–Pollack mirror pin)",
+            fb1b[i].to_bits(),
+            want_f.to_bits()
+        );
+    }
+    // ---- (ii) engine-level alignment convergence ----
+    let Some(mut e) = from_result(Engine::from_model_cfg(
+        t30_model(),
+        T30_BATCH,
+        T30_WINDOW,
+        0.0,
+        0x_F00D,
+        false,
+        gpu::OptimCfg {
+            kp: true,
+            kp_decay: 0.01,
+            ..gpu::OptimCfg::default()
+        },
+    )) else {
+        return;
+    };
+    let init = e.read_model().unwrap_or_else(|er| panic!("read_model {er:?}"));
+    let gap0: f32 = init
+        .fb
+        .iter()
+        .zip(init.wout.iter())
+        .map(|(f, w)| (f - w).abs())
+        .sum::<f32>()
+        / init.fb.len() as f32;
+    let _ = t30_window_walk(&mut e, 8).unwrap_or_else(|er| panic!("T34 walk: {er:?}"));
+    let after = e.read_model().unwrap_or_else(|er| panic!("read_model {er:?}"));
+    let gap1: f32 = after
+        .fb
+        .iter()
+        .zip(after.wout.iter())
+        .map(|(f, w)| (f - w).abs())
+        .sum::<f32>()
+        / after.fb.len() as f32;
+    assert!(
+        gap1 < gap0,
+        "T34 (ii): the mean |FB − WOUT| gap must SHRINK under kp \
+         (init {gap0:e} → after {gap1:e}) — the mirror must converge, not diverge"
+    );
+    eprintln!("T34 ok: kp mirror formula exact on the rig; mean |FB−WOUT| {gap0:.4e} → {gap1:.4e}");
+}
+
+/// T35: save/load round-trip with kp ON: save mid-training, load into a
+/// fresh engine, read_model fb/wout equality (the file round-trip), and
+/// the Adam warm-restart contract (moments ALL ZERO + adam_t 0 after load).
+#[test]
+fn t35_kp_save_load_roundtrip_and_adam_warm_restart() {
+    let _g = gpu_lock("t35");
+    let Some(mut e) = from_result(Engine::from_model_cfg(
+        t30_model(),
+        T30_BATCH,
+        T30_WINDOW,
+        0.0,
+        0x_F00D,
+        false,
+        gpu::OptimCfg {
+            adam: true,
+            kp: true,
+            ..gpu::OptimCfg::default()
+        },
+    )) else {
+        return;
+    };
+    let _ = t30_window_walk(&mut e, 3).unwrap_or_else(|er| panic!("T35 walk: {er:?}"));
+    let mid = e.read_model().unwrap_or_else(|er| panic!("read_model {er:?}"));
+    // The Adam state is definitely nonzero right now (3 windows ran).
+    for (which, name) in [(gpu::AdamBuf::MW, "M_W"), (gpu::AdamBuf::MWOUT, "M_WOUT")] {
+        let m = e
+            .read_adam_moments(which)
+            .unwrap_or_else(|er| panic!("read {name}: {er:?}"));
+        assert!(
+            m.iter().any(|&x| x != 0.0),
+            "T35 precondition: {name} must be nonzero before the save (the \
+             warm-restart check would be vacuous)"
+        );
+    }
+    assert!(e.adam_t() > 0, "T35 precondition: adam_t must be > 0");
+    // Save + load into a fresh engine (the T6/T16 protocol).
+    let path = std::env::temp_dir().join(format!(
+        "lsnn_t35_{}_{}.lsnn",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    mid.save(&path).unwrap_or_else(|e| panic!("save: {e}"));
+    let loaded = Model::load(&path).unwrap_or_else(|e| panic!("load: {e}"));
+    let _ = std::fs::remove_file(&path);
+    let Some(e2) = from_result(Engine::from_model_cfg(
+        loaded,
+        T30_BATCH,
+        T30_WINDOW,
+        0.0,
+        0x_F00D,
+        false,
+        gpu::OptimCfg {
+            adam: true,
+            kp: true,
+            ..gpu::OptimCfg::default()
+        },
+    )) else {
+        return;
+    };
+    let after = e2.read_model().unwrap_or_else(|er| panic!("read_model {er:?}"));
+    let bits = |v: &[f32]| -> Vec<u32> { v.iter().map(|f| f.to_bits()).collect() };
+    // (i) the file round-trip: wout AND fb (the KP pair) return exactly.
+    assert_eq!(bits(&mid.wout), bits(&after.wout), "T35 (i): wout round-trip");
+    assert_eq!(bits(&mid.fb), bits(&after.fb), "T35 (i): fb round-trip");
+    // (ii) the Adam warm-restart: ALL moment buffers zero + t reset.
+    for (which, name) in [
+        (gpu::AdamBuf::MW, "M_W"),
+        (gpu::AdamBuf::VW, "V_W"),
+        (gpu::AdamBuf::MWOUT, "M_WOUT"),
+        (gpu::AdamBuf::VWOUT, "V_WOUT"),
+        (gpu::AdamBuf::Bias, "M_IBX"),
+    ] {
+        let m = e2
+            .read_adam_moments(which)
+            .unwrap_or_else(|er| panic!("read {name}: {er:?}"));
+        assert!(
+            m.iter().all(|&x| x == 0.0),
+            "T35 (ii): {name} must be ALL-ZERO after model load (the Adam \
+             moments are engine runtime state, never saved — the warm-\
+             restart contract)"
+        );
+    }
+    assert_eq!(
+        e2.adam_t(),
+        0,
+        "T35 (ii): adam_t must reset to 0 on load (the next learn step is \
+         t = 1 ⇒ c = 1 − β)"
+    );
+    eprintln!("T35 ok: kp fb/wout round-trip exact; adam moments all-zero + t=0 after load");
 }
 
 

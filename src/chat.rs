@@ -95,6 +95,10 @@ pub struct ChatCfg {
     /// accepted flag set is EXACTLY run's (`const CHAT_FLAGS = RUN_FLAGS`),
     /// so the flag rides that slice.
     pub steps_per_byte: u32,
+    /// 3.2/3.3 optimizer-plane configuration (chat shares run's accepted
+    /// flag set; it also learns online on user input). NOT persisted; the
+    /// Adam state warm-restarts at engine construction.
+    pub optim: crate::gpu::OptimCfg,
 }
 
 /// Alias keeping the cfg struct readable (same hyper block in all modes).
@@ -348,8 +352,8 @@ pub fn run_chat(cfg: &ChatCfg) -> Result<(), String> {
     // P7 B3: learn_bias = false — chat never learns the hidden bias
     // further; IBIAS is whatever the loaded v4 model carries (zeros for
     // legacy files) and stays frozen through the session.
-    let mut engine =
-        Engine::from_model(model, 1, cfg.window, 0.0, 42, false).map_err(|e| e.to_string())?;
+    let mut engine = Engine::from_model_cfg(model, 1, cfg.window, 0.0, 42, false, cfg.optim)
+        .map_err(|e| e.to_string())?;
     // Drift baseline for /stats: re-snapshotted by /reset.
     let mut start_model = engine.read_model().map_err(|e| e.to_string())?;
 
@@ -378,6 +382,24 @@ pub fn run_chat(cfg: &ChatCfg) -> Result<(), String> {
                 cfg.steps_per_byte,
                 cfg.steps_per_byte
             ),
+            // 3.2/3.3: the honest per-run optimizer statement (same flag
+            // class as run mode; chat's online learning rides it).
+            {
+                let opt = if cfg.optim.adam {
+                    format!(
+                        "adam(β1 {}, β2 {}, eps {})",
+                        cfg.optim.adam_beta1, cfg.optim.adam_beta2, cfg.optim.adam_eps
+                    )
+                } else {
+                    "sgd".to_string()
+                };
+                let kp = if cfg.optim.kp {
+                    format!(" kp({})", cfg.optim.kp_decay)
+                } else {
+                    String::new()
+                };
+                format!("optimizer: {opt}{kp}")
+            },
             "commands: /help /save [path] /stats /reset /learn on|off /quit"
                 .to_string(),
         ],

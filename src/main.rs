@@ -112,6 +112,34 @@ accepted set is a usage error, exit 2):
                          K = 1-trained model changes the temporal input
                          pattern, which is the user's explicit choice)
                          (default 1 = off; train, run, chat, generate)
+  --adam on|off          adaptive optimizer (Adam) on the per-step gradient
+                         reduction of EVERY learned parameter (hidden W,
+                         readout WOUT, readout bias, hidden bias): replaces
+                         the plain clamped SGD with bias-corrected Adam
+                         moments (memory = 2 f32/parameter, NOT batch
+                         streams). The moments are ENGINE RUNTIME STATE —
+                         NOT saved in the model file — so a save/load or
+                         model load warm-restarts m = v = 0 (t resets to 0)
+                         (default off = the legacy clamped-SGD path;
+                         train, run)
+  --adam-beta1 F         Adam first-moment decay, finite in [0,1) (default
+                         0.9; train, run)
+  --adam-beta2 F         Adam second-moment decay, finite in [0,1) (default
+                         0.999; train, run)
+  --adam-eps F           Adam denominator epsilon, finite > 0 (default
+                         1e-8; train, run)
+  --kp on|off            Kolen-Pollack feedback alignment (weight mirror):
+                         every readout reduce step applies a = 1 -
+                         --kp-decay and a*W - dw to BOTH WOUT and the
+                         feedback matrix FB (same dw, same decay) — FB
+                         becomes learnable and the fixed-random-FB gradient
+                         gap closes toward BPTT-quality signals. FB is
+                         persisted in the model file as usual (section 3)
+                         (default off; train, run)
+  --kp-decay F           KP decay d, finite in [0,1) (default 0.001 — the
+                         mirror step shrinks both matrices by 0.1% per
+                         learn step and recenters them at their common
+                         fixed point; train, run)
   --len N                bytes to generate 1..=1000000 (generate; default 64)
   --temperature F        0 = argmax, > 0 = softmax sampling (default 0.0;
                          generate only)
@@ -181,11 +209,13 @@ const TRAIN_FLAGS: &[&str] = &[
     "--eta-out", "--lambda-reg", "--tau-a", "--beta", "--alif-fraction",
     "--refrac", "--r-target", "--fb-scale", "--seed", "--load", "--save",
     "--allow-big", "--state", "--burn-in", "--reset-every", "--reset-jitter",
-    "--noise-std", "--learn-bias", "--steps-per-byte",
+    "--noise-std", "--learn-bias", "--steps-per-byte", "--adam",
+    "--adam-beta1", "--adam-beta2", "--adam-eps", "--kp", "--kp-decay",
 ];
 const RUN_FLAGS: &[&str] = &[
     "--load", "--save", "--learn", "--autosave-k", "--window", "--state",
-    "--steps-per-byte",
+    "--steps-per-byte", "--adam", "--adam-beta1", "--adam-beta2",
+    "--adam-eps", "--kp", "--kp-decay",
 ];
 /// Chat shares run's surface exactly (same flags, same REPL commands plus
 /// /help) — an alias, not a copy, so the two sets cannot drift apart.
@@ -201,7 +231,8 @@ const KNOWN_FLAGS: &[&str] = &[
     "--alif-fraction", "--refrac", "--r-target", "--fb-scale", "--seed",
     "--load", "--save", "--autosave-k", "--len", "--temperature", "--prompt",
     "--learn", "--state", "--burn-in", "--reset-every", "--reset-jitter",
-    "--noise-std", "--learn-bias", "--steps-per-byte",
+    "--noise-std", "--learn-bias", "--steps-per-byte", "--adam",
+    "--adam-beta1", "--adam-beta2", "--adam-eps", "--kp", "--kp-decay",
 ];
 
 /// Upper bounds enforced by the single validation pass (clear ranges in the
@@ -402,6 +433,14 @@ fn dispatch(cfg: Cfg) -> Result<(), String> {
                 noise_std: f.noise_std,
                 learn_bias: f.learn_bias,
                 steps_per_byte: f.steps_per_byte,
+                optim: gpu::OptimCfg {
+                    adam: f.adam,
+                    adam_beta1: f.adam_beta1,
+                    adam_beta2: f.adam_beta2,
+                    adam_eps: f.adam_eps,
+                    kp: f.kp,
+                    kp_decay: f.kp_decay,
+                },
             };
             train::run_train(&cfg)
         }
@@ -429,6 +468,14 @@ fn dispatch(cfg: Cfg) -> Result<(), String> {
                 autosave_k: f.autosave_k,
                 state: f.state_runtime,
                 steps_per_byte: f.steps_per_byte,
+                optim: gpu::OptimCfg {
+                    adam: f.adam,
+                    adam_beta1: f.adam_beta1,
+                    adam_beta2: f.adam_beta2,
+                    adam_eps: f.adam_eps,
+                    kp: f.kp,
+                    kp_decay: f.kp_decay,
+                },
             };
             run::run_repl(&cfg)
         }
@@ -456,6 +503,14 @@ fn dispatch(cfg: Cfg) -> Result<(), String> {
                 autosave_k: f.autosave_k,
                 state: f.state_runtime,
                 steps_per_byte: f.steps_per_byte,
+                optim: gpu::OptimCfg {
+                    adam: f.adam,
+                    adam_beta1: f.adam_beta1,
+                    adam_beta2: f.adam_beta2,
+                    adam_eps: f.adam_eps,
+                    kp: f.kp,
+                    kp_decay: f.kp_decay,
+                },
             };
             chat::run_chat(&cfg)
         }
@@ -556,6 +611,25 @@ struct Flags {
     /// §D.3). The mode banner states the temporal-pattern change for a
     /// K ≠ 1 run against a K = 1-trained model.
     steps_per_byte: u32,
+    /// 3.2 `--adam` (default off): the Adam adaptive-optimizer gate for the
+    /// reduce kernels (replace plain clamped SGD with bias-corrected Adam
+    /// moments; weights-proportional memory only). Optimizer schedule flag
+    /// class (like `--noise-std`): NOT persisted with the model.
+    adam: bool,
+    /// 3.2 `--adam-beta1` (default 0.9): Adam first-moment decay, 0 ≤ β1 < 1.
+    adam_beta1: f32,
+    /// 3.2 `--adam-beta2` (default 0.999): Adam second-moment decay,
+    /// 0 ≤ β2 < 1.
+    adam_beta2: f32,
+    /// 3.2 `--adam-eps` (default 1e-8): Adam denominator epsilon, finite > 0.
+    adam_eps: f32,
+    /// 3.3 `--kp` (default off): Kolen–Pollack weight-mirror gate — every
+    /// reduce_out step applies `a·W − dw` to BOTH WOUT and FB with the SAME
+    /// a and dw (FB becomes learnable; the random-init gap closes).
+    kp: bool,
+    /// 3.3 `--kp-decay` (default 0.001): the KP decay d (a = 1 − d), finite
+    /// in [0, 1).
+    kp_decay: f32,
 }
 
 impl Default for Flags {
@@ -605,6 +679,15 @@ impl Default for Flags {
             // pre-2.3 engine — one scored step per byte, one engine call
             // per window, bit-identical command streams on every path).
             steps_per_byte: 1,
+            // 3.2/3.3: adaptive optimizer + Kolen–Pollack OFF by default —
+            // the exact legacy reduce path (the moment buffers exist but
+            // are never touched; every existing trajectory byte-identical).
+            adam: false,
+            adam_beta1: 0.9,
+            adam_beta2: 0.999,
+            adam_eps: 1e-8,
+            kp: false,
+            kp_decay: 0.001,
         }
     }
 }
@@ -699,6 +782,34 @@ fn parse_flags(argv: &[String], mode: Mode) -> Result<Flags, FlagError> {
             "--steps-per-byte" => {
                 f.steps_per_byte = num_u32(key, &take_val(&mut i, key)?)?
             }
+            // 3.2 --adam: a boolean-VALUE flag (on|off), the --learn-bias
+            // shape — the default is off; `--adam on` enables the Adam
+            // reduce path.
+            "--adam" => {
+                let v = take_val(&mut i, key)?;
+                match v.as_str() {
+                    "on" => f.adam = true,
+                    "off" => f.adam = false,
+                    other => {
+                        return Err(format!("--adam expects on|off, got '{other}'").into())
+                    }
+                }
+            }
+            "--adam-beta1" => f.adam_beta1 = num_f32(key, &take_val(&mut i, key)?)?,
+            "--adam-beta2" => f.adam_beta2 = num_f32(key, &take_val(&mut i, key)?)?,
+            "--adam-eps" => f.adam_eps = num_f32(key, &take_val(&mut i, key)?)?,
+            // 3.3 --kp: boolean-VALUE flag (on|off) like --adam.
+            "--kp" => {
+                let v = take_val(&mut i, key)?;
+                match v.as_str() {
+                    "on" => f.kp = true,
+                    "off" => f.kp = false,
+                    other => {
+                        return Err(format!("--kp expects on|off, got '{other}'").into())
+                    }
+                }
+            }
+            "--kp-decay" => f.kp_decay = num_f32(key, &take_val(&mut i, key)?)?,
             "--learn-bias" => {
                 let v = take_val(&mut i, key)?;
                 match v.as_str() {
@@ -829,6 +940,35 @@ fn validate_flags(f: &mut Flags) -> Result<(), String> {
     // and with the conventional message shape).
     if !f.noise_std.is_finite() || f.noise_std < 0.0 {
         return Err(format!("--noise-std must be finite >= 0, got {}", f.noise_std));
+    }
+    // 3.2/3.3 optimizer validation (the engine re-validates as defense in
+    // depth): β ∈ [0, 1) (β = 1 would make the moments non-contractive /
+    // c = 0 and divide by zero), eps finite > 0 (0 would divide by zero on
+    // a v == 0 step), KP decay finite ∈ [0, 1) (a = 1 − d must stay in
+    // (0, 1] — decay 1 would invert the matrices).
+    if !f.adam_beta1.is_finite() || !(0.0..1.0).contains(&f.adam_beta1) {
+        return Err(format!(
+            "--adam-beta1 must be finite in [0,1), got {}",
+            f.adam_beta1
+        ));
+    }
+    if !f.adam_beta2.is_finite() || !(0.0..1.0).contains(&f.adam_beta2) {
+        return Err(format!(
+            "--adam-beta2 must be finite in [0,1), got {}",
+            f.adam_beta2
+        ));
+    }
+    if !f.adam_eps.is_finite() || f.adam_eps <= 0.0 {
+        return Err(format!(
+            "--adam-eps must be finite > 0, got {}",
+            f.adam_eps
+        ));
+    }
+    if !f.kp_decay.is_finite() || !(0.0..1.0).contains(&f.kp_decay) {
+        return Err(format!(
+            "--kp-decay must be finite in [0,1), got {}",
+            f.kp_decay
+        ));
     }
     // Part 2 (2.3): --steps-per-byte must sit in 1..=16 AND not exceed the
     // window (the `≤ window` bound is what makes the mode loops'

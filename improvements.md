@@ -43,6 +43,41 @@ At ~13 windows/s (window = 32), the GPU is likely bottlenecked by memory bandwid
 3. Architectural & Data Upgrades (Learning Natural Language)
 
 Even with a faster engine, raw UTF-8 bytes and fixed random feedback struggle on complex text.
+
+> **DONE (3.2 + 3.3, implemented 2026-12-10; 3.1 explicitly skipped by owner
+> decision, 2026-12-10):** `--adam` (with `--adam-beta1/beta2/eps`,
+> defaults 0.9/0.999/1e-8, default OFF) folds a bias-corrected Adam update
+> into the four P8 reduce kernels (packed hidden W, readout WOUT, readout
+> bias, hidden bias) over weights-proportional moment buffers only
+> (bindings 25/26/27/28/29; NO batch-stream memory). The per-step bias
+> corrections c1 = 1−β1^t / c2 = 1−β2^t are host-computed (no pow() in
+> WGSL) and uploaded per learn step into a dynamic-offset constant-slot
+> grid (binding 24, the LOSS/STEPDATA pattern); the engine counts learn
+> steps host-side (`adam_t`: MaskedLearn steps count, Frozen never), so
+> the first learn step uses t = 1 ⇒ c = 1 − β (the standard Adam form).
+> Both the ±0.05 step clamp and the ±8.0 weight clamp are kept on BOTH
+> optimizer paths. Adam moments are engine runtime state — the v4 savefile
+> is NOT bumped; every load warm-restarts m = v = 0, t = 0 (documented in
+> savefile.rs + README). `--kp` (`--kp-decay`, default 0.001, default OFF)
+> turns FB (binding 17, `read` → `read_write`) into a Kolen–Pollack mirror
+> of WOUT: reduce_out applies the SAME decay a = 1 − d and the SAME dw to
+> both matrices (`WOUT = a·WOUT − dw`, `FB = a·FB − dw`) — both integrate
+> the same gradient stream to a common fixed point; cadence = reduce_out's;
+> the one-step staleness of learn_signal's LJ (P4 reads the FB written by
+> P8 of the previous step) is documented on the kernel and in README. With
+> both flags OFF every reduce kernel keeps its legacy expression text —
+> bit-identical trajectories (pinned: T30 legacy bit-compat, T33 FB
+> bitwise-unchanged-while-off, with the whole pre-existing suite green
+> unchanged: T14/T15 batch-mean, T23/T24 spike-skip, T25–T29 K-steps).
+> New coverage: T30–T35 (engine/rig contract tests), CLI e2e
+> (r_optimizer_flags_e2e_smoke: governance + banner + REPL), parser unit
+> tests (p33_*), and the empirical three-arm validation harness
+> tests/adam_kp_e2e.rs (sgd vs --adam vs --adam --kp on the abcabc
+> fixture, batch_control_e2e protocol — trajectories dumped to
+> /tmp/lsnn_adam_kp_data.txt + ./target/adam_kp_mirrors). 3.1 BPE
+> tokenizer: NOT implemented, the user explicitly declined it (2026-12-10);
+> the 256-byte input/readout width is untouched.
+
 • Subword Tokenization (BPE / Unigram): Replacing the 256-byte input/readout with a compact subword vocabulary (e.g., 4,096 or 8,192 tokens) compresses text length by ~3.5×. This immediately triples your effective training throughput and shortens the temporal horizon the ALIF adaptation (τ_a = 2000 ms) needs to remember across sentences.
 • Adaptive Optimizers (Adam / RMSProp): The engine currently uses plain SGD with hard clamping (|ΔW| ≤ 0.05). Adding Adam or signSGD/Lion on the CPU/GPU reduction pass (which only adds memory proportional to model weights, not batch streams) dramatically accelerates convergence on noisy natural language gradients.
 • Symmetric or Learned Feedback Alignment (Kolen-Pollack): Fixed random feedback matrices (FB) hit a ceiling in deeper networks. Periodically mirroring WOUT updates into FB (weight mirror / Kolen-Pollack alignment) requires almost zero extra compute and brings e-prop gradient quality much closer to true Backpropagation Through Time (BPTT).

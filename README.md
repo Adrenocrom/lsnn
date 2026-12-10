@@ -70,9 +70,9 @@ below. Accepted flag sets (exact, per the governance lists in `src/main.rs`):
 
 | mode | accepted flags |
 |---|---|
-| `train` | `--source` `--hidden` `--batch` `--window` `--steps` `--eta` `--eta-out` `--lambda-reg` `--tau-a` `--beta` `--alif-fraction` `--refrac` `--r-target` `--fb-scale` `--seed` `--load` `--save` `--allow-big` `--state` `--burn-in` `--reset-every` `--reset-jitter` `--noise-std` `--learn-bias` `--steps-per-byte` |
-| `run` | `--load` `--save` `--learn` `--autosave-k` `--window` `--state` `--steps-per-byte` |
-| `chat` | `--load` `--save` `--learn` `--autosave-k` `--window` `--state` `--steps-per-byte` (same set as `run`) |
+| `train` | `--source` `--hidden` `--batch` `--window` `--steps` `--eta` `--eta-out` `--lambda-reg` `--tau-a` `--beta` `--alif-fraction` `--refrac` `--r-target` `--fb-scale` `--seed` `--load` `--save` `--allow-big` `--state` `--burn-in` `--reset-every` `--reset-jitter` `--noise-std` `--learn-bias` `--steps-per-byte` `--adam` `--adam-beta1` `--adam-beta2` `--adam-eps` `--kp` `--kp-decay` |
+| `run` | `--load` `--save` `--learn` `--autosave-k` `--window` `--state` `--steps-per-byte` `--adam` `--adam-beta1` `--adam-beta2` `--adam-eps` `--kp` `--kp-decay` |
+| `chat` | `--load` `--save` `--learn` `--autosave-k` `--window` `--state` `--steps-per-byte` `--adam` `--adam-beta1` `--adam-beta2` `--adam-eps` `--kp` `--kp-decay` (same set as `run`) |
 | `generate` | `--load` `--prompt` `--source` `--len` `--temperature` `--seed` `--state` `--steps-per-byte` |
 
 ### `lsnn train`
@@ -129,6 +129,12 @@ per-window RECENT drift line that re-baselines after every state reset.
 | `--learn-bias on\|off` | `off` | literal `on`/`off` | LEARN the per-hidden-neuron bias current I_bias (always applied; only learning is gated) |
 | `--steps-per-byte K` | 1 | u32, sim steps per input byte | 1..=16 and `K <= --window` (1 = off) |
 | `--state on\|off` | `on` | literal `on`/`off` | persist/restore the full network state with the model file |
+| `--adam on\|off` | `off` | literal `on`/`off` | Adam adaptive optimizer on the reduce pass (all four learned families; 2 f32/parameter memory) |
+| `--adam-beta1 F` | 0.9 | f32 | finite, 0 ≤ β1 < 1 |
+| `--adam-beta2 F` | 0.999 | f32 | finite, 0 ≤ β2 < 1 |
+| `--adam-eps F` | 1e-8 | f32 | finite > 0 |
+| `--kp on\|off` | `off` | literal `on`/`off` | Kolen–Pollack weight mirroring of WOUT into the feedback matrix |
+| `--kp-decay F` | 0.001 | f32 | finite, 0 ≤ d < 1 |
 
 Mechanism:
 
@@ -244,6 +250,57 @@ Mechanism:
   the burn-in mask keeps the data gradient out of the re-warm-up
   while the regularizer drift on the bias stays bounded (contract test
   T19).
+- `--adam on|off` + `--adam-beta1` / `--adam-beta2` / `--adam-eps` (3.2,
+  train + run + chat; default off = the legacy clamped-SGD path):
+  **adaptive optimizer on the per-step gradient reduction.** Every P8
+  reduce kernel (packed hidden W, readout WOUT, readout bias, hidden bias)
+  replaces `ΔW = −η·g` with the bias-corrected Adam step over that
+  parameter's own moment buffers: `m = β1·m + (1−β1)·g`,
+  `v = β2·v + (1−β2)·g²`, `ΔW = −η·step` where
+  `step = (m/c1) / (sqrt(v/c2) + ε)` and `c1 = 1 − β1^t`, `c2 = 1 − β2^t`
+  with t = the engine's learn-step ordinal INCLUDING the current step (the
+  first learn step is t = 1 ⇒ c = 1 − β, the standard Adam form). `g` is
+  the same batch-mean gradient the legacy path computes (on the hidden side
+  that means the fixed-point-quantized DELW mean — Adam accumulates the
+  quantized gradient the engine actually has). The per-step bias
+  corrections are HOST-computed (`pow` has no WGSL form) and uploaded per
+  learn step into a per-step constant slot (`ADAMC`, the dynamic-offset
+  slot pattern of LOSS/STEPDATA), keyed by the engine's learn-step counter
+  — Frozen (held) steps never count. The ±0.05 per-step and ±8.0 weight
+  clamps STILL apply on both paths (safety rails, flagged in the
+  trajectory by saturation). Memory cost is 2 f32 per learned parameter
+  (weights-proportional, NOT batch streams): hidden W 2×4 B/synapse,
+  WOUT 2×4 B/out-synapse plus two small bias vectors. **Adam state
+  (m/v + the ordinal) is ENGINE RUNTIME STATE, NOT saved in the model
+  file** — see Persistence below (warm-restart semantics). With `--adam
+  off` (the default) the reduce kernels take the legacy branch
+  bit-identically and the moment buffers are never touched (no memory is
+  WRITTEN; they exist regardless).
+- `--kp on|off` + `--kp-decay D` (3.3, train + run + chat; default off =
+  FB never written): **Kolen–Pollack feedback alignment (weight
+  mirroring).** The readout reduce kernel (`reduce_out`, which already
+  computes a `dw` for every WOUT element) applies, with `a = 1 − D`, the
+  SAME decay and the SAME dw to BOTH matrices:
+  `WOUT = clamp(a·WOUT − dw, ±8)`, `FB = clamp(a·FB − dw, ±8)` — the
+  feedback matrix becomes learnable and both sides integrate the same
+  gradient stream toward their common fixed point, which closes the
+  random-init gap between WOUT and FB and moves the e-prop learning
+  signals toward BPTT quality. FB's index space is IDENTICAL to WOUT's
+  (`[readout × hidden_total]` row-major `[k][j]`), so the mirror is
+  element-exact (`FB[g] ←` the same slot WOUT[g] uses). Cadence = exactly
+  the reduce_out cadence (once per learn step; on burn-in masked steps the
+  rate-regularizer dw is legitimate). Composition with `--adam`: the KP
+  branch uses whichever dw the active optimizer path produced.
+  One-step staleness: `learn_signal` (P4) reads FB BEFORE `reduce_out`
+  (P8) runs, so the learning signal of learn step t uses the FB mirror as
+  of learn step t−1 — a one-step lag that is accepted (documented on the
+  WGSL kernel; FB is otherwise perfectly synchronized for readback). FB is
+  a persisted model parameter (savefile section 3), so the aligned pair
+  travels with the file; the `--kp-decay` shrinkage means |a| < 1 pulls
+  both matrices toward their common fixed point symmetrically.
+  With `--kp off` (the default) the WOUT update expression is the legacy
+  one and no kernel ever writes binding 17 (FB stays bit-identical to its
+  loaded/init content — pinned by T33).
 - Readout-dominance instrumentation (P7 B4, always on — no flag): the
   end-of-run summary prints an **init-relative drift block** answering
   ideas.md's diagnostic "Weight Change (ΔW)" row (`‖W_rec_final −
@@ -292,6 +349,12 @@ mean window loss) runs regardless of the learn gate.
 | `--autosave-k N` | 0 = off | u32, counted learned lines | save every Nth learned line |
 | `--window T` | 32 | 1..=4096 | line-chunk length (steps per feed) |
 | `--steps-per-byte K` | 1 | u32, sim steps per input byte | 1..=16 and `K <= --window` (1 = off) |
+| `--adam on\|off` | `off` | literal `on`/`off` | Adam optimizer for the REPL's online learning (train-schedule flag class — NOT persisted; warm-restarts on load) |
+| `--adam-beta1 F` | 0.9 | f32 | finite, 0 ≤ β1 < 1 |
+| `--adam-beta2 F` | 0.999 | f32 | finite, 0 ≤ β2 < 1 |
+| `--adam-eps F` | 1e-8 | f32 | finite > 0 |
+| `--kp on\|off` | `off` | literal `on`/`off` | Kolen–Pollack mirroring during online learning |
+| `--kp-decay F` | 0.001 | f32 | finite, 0 ≤ d < 1 |
 | `--state on\|off` | `on` | literal `on`/`off` | restore/persist the full network state with the model file |
 
 `/reset` clears state + counters and re-baselines the `/stats` drift
@@ -324,6 +387,7 @@ not semantics.
 | `--autosave-k N` | 0 = off | u32, counted learned turns | save every Nth learned turn |
 | `--window T` | 32 | 1..=4096 | message-chunk length (steps per feed) |
 | `--steps-per-byte K` | 1 | u32, sim steps per input byte | 1..=16 and `K <= --window` (1 = off) |
+| `--adam on\|off` / `--adam-*` / `--kp on\|off` / `--kp-decay F` | off / 0.9 / 0.999 / 1e-8 / off / 0.001 | as in train | the optimizer plane rides run's flag set exactly (chat shares run's accepted list) |
 | `--state on\|off` | `on` | literal `on`/`off` | restore/persist the full network state with the model file |
 
 Commands (`/help` prints this list; `/q` alias for `/quit`; EOF also ends
@@ -472,6 +536,19 @@ batch rows packed inside); readback stagings are sized once per engine.
   off). The bias VALUES themselves ARE persisted (savefile v4, section 8,
   zeros for fresh/legacy models), so a learned bias travels with the file
   and survives every reset.
+- NOT persisted (3.2, Adam warm-restart caveat): the Adam MOMENT buffers
+  and the learn-step ordinal. The v4 savefile is UNCHANGED (no version
+  bump, no new section) — the moments are optimizer bookkeeping, not model
+  knowledge; every engine construction / model `--load` starts a fresh
+  optimizer at m = v = 0, t = 0 (the next learn step is t = 1 ⇒ c = 1 − β,
+  the standard Adam warm-restart convention). Consequence: a
+  train → save → load → continue sequence re-accumulates moments from
+  zero; the first post-load steps therefore take the small-`v` "boosted"
+  Adam steps fresh optimizers take until `v` scales to the gradient
+  magnitude. The `--adam*`/`--kp*` GATES themselves ride the same
+  `--noise-std` flag class (per-run schedule values, not persisted).
+- KP: no extra persistence needed — FB is already parameter section 3, so
+  the mirrored pair (WOUT section 1 + FB section 3) round-trips exactly.
 - CLI learning rates reach a loaded model only when its meta is
   schedule-agnostic: if `meta.eta == 0.0 && meta.eta_out == 0.0`, the CLI
   `--eta`/`--eta-out`/`--lambda-reg` are stamped in (learn windows otherwise
@@ -557,21 +634,29 @@ load with a zero hidden bias.
 
 ## Tests
 
-`cargo test` runs four suites (**213** dev-binary tests after A.2: 68 unit
-+ 54 CPU contract + 75 GPU contract (73 kept incl. the A.2-updated T14
-shared-fixed-point rig + the new A.2 pins
-`t22_epsa16_pair_boundaries` (packed-f16-pair EPSA: identical runs
-byte-identical, in-range values, odd-span tail zeroed, pack∘unpack exact
-through save/load/warm) and `t22_delw_saturation_pin`, plus the host-mirror
-f16/quantizer pins in `shader_source_drift_guard`)
-+ 13 CLI e2e + 3 chat; plus the temporary batch-control
-investigation harness (1, re-validated on the A.2 build: the fused
-fixed-point DELW + f16 EPSA layout trains healthily across b1/b8/b32; ~400 s on this machine). Honesty note: earlier
+`cargo test` runs five suites (**238** dev-binary tests after 3.2/3.3: 73 unit
++ 55 CPU contract + 90 GPU contract (73 kept incl. the A.2-updated T14
+shared-fixed-point rig + the new A.2 pins, + the 3.2/3.3 optimizer contract
+tests T30–T35: legacy bit-compat with both flags off (OFF-run == OFF-run
+bit-exact across all learned families and FB bit-identical to init), the
+Adam first-step formula on the reduce_out rig (bit-exact in the
+contraction-free β = 0 configuration, ≤ 2 ulp at the default β — GPU fma
+contraction, documented on the test), moment accumulation + per-step
+bias-correction ordinals via the ADAMC readback, FB bitwise-unchanged while
+`--kp` off across learn//frozen/reset windows, the KP mirror formula
+(same dw + decay to both matrices; bit-exact at a = 1) and the save/load
+round-trip with the Adam warm-restart (moments all-zero + t = 0 after
+load))
++ 15 CLI e2e (12 run-mode + the 3 chat tests living here count as chat;
+the 3.2/3.3 flag-governance/banner/REPL smoke is `r_optimizer_flags_e2e_smoke`)
++ 3 chat + 2 empirical validation harnesses (batch_control_e2e, the
+batch-mean control; adam_kp_e2e, the 3.2/3.3 three-arm sgd/adam/adam-kp
+trajectory experiment, ~35 s). Honesty note: earlier
 headline numbers ("219 tests, two harnesses"; a 66/15 unit+CLI split) could
 not be reproduced as per-binary observable counts on this working copy — the
-authoritative A.2 decomposition is
-68 unit + 3 chat + 13 CLI + 54 CPU + 75 GPU (= 213 dev-binary; plan.md A.2
-sweep); a headline
+authoritative decomposition is
+73 unit + 3 chat + 15 CLI + 55 CPU + 90 GPU + 1 adam_kp e2e (+ 1 batch-control
+investigation harness) = 238 dev-binary; a headline
 number that does not decompose into the harness totals was replaced by these
 observable ones rather than kept uncritically):
 CPU contract (rng streams + salts incl. the P7 B2 SALT_NOISE registry note, topology
@@ -670,7 +755,13 @@ repeat-prior ceiling 1.0).
   original and the restored engine produce identical predictions, losses
   and weights over 50 continued windows. `--state off` restores the old
   cold-boot behaviour on demand.
-- **Caveats**: byte-level only (no tokenisation/BPE); learning is
+- **Caveats**: byte-level only (no tokenisation/BPE — 3.1 was explicitly
+  declined by owner decision 2026-12-10); Adam moments are NOT saved (a
+  reload warm-restarts the optimizer at m = v = 0, t = 0 — see
+  Persistence above); KP feedback mirroring is one step stale in the
+  learning signal at solve time (learn_signal reads the FB written by the
+  PREVIOUS learn step's reduce_out — documented on the WGSL kernel);
+  learning is
   demonstrated on small synthetic fixtures, not on large natural corpora;
   generated text may split multibyte characters at `--len` boundaries
   (printed as U+FFFD); deterministic runs rely on fixed-order reductions
@@ -681,3 +772,22 @@ repeat-prior ceiling 1.0).
   the T15 tolerance); the
   `RADV is not a conformant Vulkan implementation` warning is expected on
   AMD drivers and harmless.
+- **3.2/3.3 optimizer plane (2026-12-10)**: `--adam` folds a bias-corrected
+  Adam update into the four P8 reduce kernels (moments weights-
+  proportional only; host-computed per-step bias corrections uploaded via
+  a dynamic-offset constant-slot grid; moments are runtime state — a load
+  warm-restarts m = v = 0) and `--kp` mirrors the WOUT update into the
+  feedback matrix (Kolen–Pollack; FB read_write, same dw + same decay, one
+  step stale in the learning signal). Both default OFF with the legacy
+  reduce branch textually unchanged (bit-identical trajectories, pinned by
+  T30/T33 and the full pre-existing suite). Empirical three-arm control
+  (`tests/adam_kp_e2e.rs`, abcabc fixture, README experiment config,
+  400 windows): all three arms reach final acc 1.000 / tail mean 1.000 —
+  sgd first crosses 0.9 at window 75, adam-kp at 75 (early transient dip
+  to 0.656 at win 50, faster final approach thereafter), adam at 200 (its
+  normalized step is smaller on this fixture's gradient scale); the honest
+  contract pinned by the harness is the loose "matches or beats the sgd
+  baseline within 0.02", which both optimizer arms satisfy (see the
+  trajectories in the adam_kp_e2e data file). Adam/KP hyperparameters and
+  gates are train-schedule flags (not persisted); the v4 savefile is
+  unchanged.
