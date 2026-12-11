@@ -1,0 +1,60 @@
+corpus entropy baseline report
+generated_at_unix_secs=1796990290 by tests/tmp_corpus_entropy_baseline.rs (temp instrument; pure std, deterministic, CPU-only)
+source: ./corpus.txt read at runtime as raw bytes (byte-identical to the spiking-LM training input)
+entropies in nats/byte (natural log); uniform ceiling ln(256)=5.545177; external context (NOT computed here): observed training plateau loss~3.00 nats/byte, acc~0.15
+== 1. byte inventory (whole file byte stream, including newline bytes) ==
+total_bytes=1357
+distinct_byte_values=39
+top-10 bytes (count, relfreq; deterministic order: count desc, byte asc):
+  ' ' count=214 relfreq=0.157701
+  'e' count=127 relfreq=0.093589
+  's' count=95 relfreq=0.070007
+  'r' count=87 relfreq=0.064112
+  't' count=83 relfreq=0.061164
+  'a' count=81 relfreq=0.059690
+  'n' count=71 relfreq=0.052321
+  'i' count=70 relfreq=0.051584
+  'o' count=68 relfreq=0.050111
+  'h' count=66 relfreq=0.048637
+== 2. unigram (order-0), distribution over whole byte stream incl. '\n' ==
+H1_nats_per_byte(resubstitution MLE, no smoothing)=3.005218
+H1_nats_per_byte(laplace add-1 over 256 symbols)=3.151930
+unigram_argmax_acc(greedy always-predict ' ', = max relfreq)=0.157701
+unigram_expected_acc(sum_i p_i^2; pred and truth independently drawn from p)=0.066285
+== 3. bigram (order-1) — counting scope: transitions WITHIN each line only; NO wrap across line boundaries; '\n' bytes excluded from transitions; line-initial byte (t=0) unscored ==
+bigram_scored_positions(t>=1 within line)=1317
+bigram_pair_types_distinct=285
+bigram_distinct_contexts=37 avg_distinct_successors_per_context=7.702703
+H2_nats_per_byte(resubstitution MLE = -sum p(a,b) ln p(b|a); equals avg surprisal of MLE count model at scored positions)=2.173735
+H2_nats_per_byte(laplace add-1, p=(c+1)/(N(a)+256))=3.588586
+bigram_argmax_acc(resubstitution)=0.302961
+bigram_resub_context_unseen_positions=0 (self-check: must be 0 — every scored position's context was seen during counting by construction)
+bigram_context_seen_only_here_frac(LOO-equivalent unseen-context share: predecessor used as context exactly once in counting)=0.004556
+note: RESUBSTITUTION (counts and evaluation share the corpus). MLE entropy would be infinite on novel transitions (p=0), so H2_mle is an optimistic lower bracket; Laplace add-1 is the conservative upper bracket; a generalizing bigram model lives between them.
+== 4. trigram (order-2) — counting scope: two previous bytes WITHIN the same line (line-truncated contexts); scored positions t>=2; contexts do NOT reach across '\n' ==
+trigram_scored_positions(t>=2 within line)=1297
+distinct_trigram_contexts=276
+trigram_triple_types_distinct=736 avg_distinct_successors_per_context=2.666667
+H3_nats_per_byte(resubstitution MLE = -sum p(ab,c) ln p(c|ab))=1.218419
+H3_nats_per_byte(laplace add-1, p=(c+1)/(N(ab)+256))=4.303490
+trigram_argmax_acc(resubstitution)=0.504241
+trigram_resub_context_unseen_positions=0 (self-check: must be 0)
+trigram_context_seen_only_here_frac(LOO-equivalent unseen-context fraction: 2-byte context occurs exactly once in counting, i.e. never seen without the very occurrence being predicted)=0.067849
+note: RESUBSTITUTION — evaluated on the same corpus it was counted on: OPTIMISTIC UPPER BOUND on context-memorization performance.
+== 5. lines ==
+line_count=20
+mean_line_len_bytes=66.850000
+median_line_len_bytes=66.000000
+newline_bytes=20
+consistency: content_bytes(1337) + newline_bytes(20) == total_bytes(1357) -> PASS
+== 6. n-gram repeat structure (within lines only, no wrap) ==
+3-grams: occurrences=1297 distinct=736 types_occuring_more_than_once=261 type_repeat_frac=0.354620 occurrence_weighted_share=0.633770
+4-grams: occurrences=1277 distinct=994 types_occuring_more_than_once=170 type_repeat_frac=0.171026 occurrence_weighted_share=0.354738
+whole-stream variants (n-grams allowed to cross '\n' boundaries):
+3-grams: occurrences=1355 distinct=772 types_repeat=274 type_repeat_frac=0.354922 occurrence_weighted_share=0.632472
+4-grams: occurrences=1354 distinct=1063 types_repeat=177 type_repeat_frac=0.166510 occurrence_weighted_share=0.345643
+== 7. plateau positioning (external observations loss~3.0 nats/byte, acc~0.15; arithmetic vs in-corpus baselines only) ==
+observed_loss - H1 = -0.005218 (negative => observed loss is BELOW i.i.d. unigram entropy: model uses context)
+observed_loss - H2_mle = 0.826265 ; observed_loss - H2_laplace = -0.588586
+observed_loss - H3_mle = 1.781581 ; observed_loss - H3_laplace = -1.303490
+observed_acc - unigram_argmax_acc = -0.007701 ; below bigram_argmax_acc(0.302961) above/below trigram depends on acc value
