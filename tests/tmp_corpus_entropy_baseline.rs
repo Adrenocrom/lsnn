@@ -1,0 +1,1 @@
+// tombstoned 2026-12-11: corpus entropy baseline, results in corpus_entropy_stats.txt

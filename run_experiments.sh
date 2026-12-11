@@ -1,0 +1,810 @@
+#!/usr/bin/env bash
+#
+# run_experiments.sh — automates the lsnn GPU byte-trainer experiment ladder
+# documented in task.md: t1 (plateau attribution) -> t2 (learn-bias confound
+# gate) -> t3/t3b (living-readout escape attempts) -> f1..f5 fallbacks (one
+# knob changed per run). Raw output -> runs/<task>.log; judgement -> runs/<task>.verdict.
+
+set -u -o pipefail
+
+# Deliberately NO `set -e`: the trainer returning rc != 0 is experimental DATA
+# (crash/kill = INCOMPLETE run) and must be recorded, not abort the ladder.
+# `set -u` catches unbound/typoed variables; `pipefail` makes the tee pipeline
+# below report the trainer's exit status instead of tee's.
+
+# Deterministic number handling (printf %.3f and awk decimal comparisons must
+# not depend on the user's locale, e.g. LC_NUMERIC=de_DE printing commas).
+export LC_ALL=C
+
+cd "$(dirname "$0")" || exit 1
+# ^ run from the script's directory so runs/, ./test.txt, cargo fallback and
+#   git rev-parse behave identically no matter where the user invokes from.
+
+# SIGINT/SIGTERM: keep the partial log. A killed run has eval lines but no
+# `train done:` line, so the verdict logic counts it INCOMPLETE — exactly the
+# right signal, since an unfinished run must never fake a gate decision.
+trap 'echo "interrupted — partial log kept (no train done line => run counted incomplete)"; exit 130' INT TERM
+
+# --------------------------------------------------------------- binary selection
+# Three modes, first match wins, stored as an ARRAY so both invocation forms are
+# uniform:  "${cmd[@]}" train --source ...
+#   1. LSNN_BIN env var        -> cmd=("$LSNN_BIN")
+#   2. `lsnn` on PATH          -> cmd=(lsnn)
+#   3. cargo fallback          -> cmd=(cargo run --release --quiet --)
+if [ -n "${LSNN_BIN:-}" ]; then
+    cmd=("$LSNN_BIN")
+    bin_desc="LSNN_BIN=$LSNN_BIN"
+elif command -v lsnn >/dev/null 2>&1; then
+    cmd=(lsnn)
+    bin_desc="lsnn (on PATH)"
+else
+    cmd=(cargo run --release --quiet --)
+    bin_desc="cargo run --release --"
+fi
+
+# --------------------------------------------------------------- training source
+# The ladder trains on test.txt (task.md rules); test.txt is NOT in the repo.
+# LSNN_SOURCE overrides the path without editing the script; preflight below
+# explains the two ways to fix it if the file is missing.
+SRC="${LSNN_SOURCE:-corpus.txt}"
+
+RUNS_DIR=runs
+TASKS="t1 t2 t3 t3b f1 f2 f3 f4 f5"   # unquoted $TASKS in `for` is intended: fixed words
+mkdir -p "$RUNS_DIR" || exit 1
+
+# t1 baseline snapshot used by the t2 gate. Initialized empty at top level so
+# standalone `t2` (no t1 ever run) never touches an unbound variable under -u;
+# filled by run_and_verdict t1 or loaded from runs/t1.log.
+t1_final_loss=""
+t1_final_acc=""
+
+now_iso() { date -Is; }   # sortable ISO-8601 stamp for verdict provenance lines
+
+write_usage() {
+    cat <<'USAGE'
+Usage: bash run_experiments.sh <task>
+  <task> ∈ { t1, t2, t3, t3b, f1, f2, f3, f4, f5, all, status, plan, help }
+Env: LSNN_BIN (binary), LSNN_SOURCE (training file, default test.txt)
+USAGE
+    return 0
+}
+
+# --------------------------------------------------------------- command builders
+# Each build_*() writes the fully resolved argument vector into the global array
+# `task_args` (invoked later as "${cmd[@]}" "${task_args[@]}"). Flag spelling and
+# validation windows come from src/main.rs: kp-decay in [0,1), adam-eps > 0,
+# adam-beta2 in [0,1), noise-std >= 0, steps-per-byte in 1..=16 AND <= window.
+# (Multi-line array literals are legal bash: inside ( ... ) newlines separate
+# elements — every element is still individually quoted.)
+
+build_t1() {
+    task_args=(train --source "$SRC" --hidden 1024,1024 --window 64 --batch 1 --steps 1000
+        --adam on --kp on --eta 0.01 --eta-out 0.008 --seed 42 --save "$RUNS_DIR/t1.lsnn")
+    return 0
+}
+
+build_t2() {
+    # t2 = t1 + --learn-bias on ONLY: isolates the learn-bias confound at the
+    # attractor (task.md: expect no meaningful change).
+    task_args=(train --source "$SRC" --hidden 1024,1024 --window 64 --batch 1 --steps 1000
+        --adam on --kp on --learn-bias on --eta 0.01 --eta-out 0.008 --seed 42
+        --save "$RUNS_DIR/t2.lsnn")
+    return 0
+}
+
+build_t3() {
+    task_args=(train --source "$SRC" --hidden 1024,1024 --window 64 --batch 1 --steps 3000
+        --adam on --kp off --learn-bias off --eta 0.01 --eta-out 0.05 --autosave-k 250
+        --seed 42 --save "$RUNS_DIR/t3.lsnn")
+    return 0
+}
+
+build_t3b() {
+    # t3b = t3 with ONLY eta-out bumped 0.05 -> 0.1 (Adam's net motion on WOUT is
+    # proportional to eta_out, which was ~1e-4 of nominal before).
+    task_args=(train --source "$SRC" --hidden 1024,1024 --window 64 --batch 1 --steps 3000
+        --adam on --kp off --learn-bias off --eta 0.01 --eta-out 0.1 --autosave-k 250
+        --seed 42 --save "$RUNS_DIR/t3b.lsnn")
+    return 0
+}
+
+# Fallbacks f1..f5 = t3 base with EXACTLY ONE change each (task.md rule 2: one
+# knob at a time — with two knobs moved, a difference between logs is not
+# attributable to anything).
+
+build_f1() {
+    # f1: kp ON with decay 0 — feedback alignment WITHOUT the annihilating
+    # multiplicative decay. kp-decay 0 is legal (rule: in [0,1)).
+    task_args=(train --source "$SRC" --hidden 1024,1024 --window 64 --batch 1 --steps 3000
+        --adam on --kp on --kp-decay 0 --learn-bias off --eta 0.01 --eta-out 0.05
+        --autosave-k 250 --seed 42 --save "$RUNS_DIR/f1.lsnn")
+    return 0
+}
+
+build_f2() {
+    # f2: larger Adam epsilon — eps 1e-8 can underflow near-zero WOUT gradients;
+    # a bigger eps floor keeps tiny-gradient steps alive.
+    task_args=(train --source "$SRC" --hidden 1024,1024 --window 64 --batch 1 --steps 3000
+        --adam on --kp off --learn-bias off --eta 0.01 --eta-out 0.05 --adam-eps 1e-4
+        --autosave-k 250 --seed 42 --save "$RUNS_DIR/f2.lsnn")
+    return 0
+}
+
+build_f3() {
+    # f3: lower Adam beta2 — shorter second-moment memory lets eta_out move WOUT
+    # sooner after the readout spent epochs nearly motionless.
+    task_args=(train --source "$SRC" --hidden 1024,1024 --window 64 --batch 1 --steps 3000
+        --adam on --kp off --learn-bias off --eta 0.01 --eta-out 0.05 --adam-beta2 0.99
+        --autosave-k 250 --seed 42 --save "$RUNS_DIR/f3.lsnn")
+    return 0
+}
+
+build_f4() {
+    # f4: hold each byte 3 steps (legal: steps-per-byte in 1..=16 and 3 <= window
+    # 64) — changes effective simulation steps per token per gradient update.
+    task_args=(train --source "$SRC" --hidden 1024,1024 --window 64 --batch 1 --steps 3000
+        --adam on --kp off --learn-bias off --eta 0.01 --eta-out 0.05 --steps-per-byte 3
+        --autosave-k 250 --seed 42 --save "$RUNS_DIR/f4.lsnn")
+    return 0
+}
+
+build_f5() {
+    # f5: small current noise (batch-1 only per task.md — the noise field is
+    # shared across stream rows). noise-std >= 0 is the validation window.
+    task_args=(train --source "$SRC" --hidden 1024,1024 --window 64 --batch 1 --steps 3000
+        --adam on --kp off --learn-bias off --eta 0.01 --eta-out 0.05 --noise-std 0.01
+        --autosave-k 250 --seed 42 --save "$RUNS_DIR/f5.lsnn")
+    return 0
+}
+
+build_all() {
+    # `all` is a chain, not a single run; shown by `plan` as a description only.
+    task_args=()
+    return 0
+}
+
+# --------------------------------------------------------------- running one task
+
+append_provenance() {
+    # $1 = log path. Header goes in FIRST, the streamed run is appended after
+    # (tee -a), so even a killed run keeps its full provenance at the top.
+    # git is optional: outside a repo rev-parse fails -> "unknown" (guarded).
+    local logp="$1" a rev
+    rev="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+    {
+        printf '# command:'
+        for a in "${cmd[@]}" "${task_args[@]}"; do printf ' %s' "$a"; done
+        printf '\n'
+        printf '# started: %s\n' "$(now_iso)"
+        printf '# git: %s\n' "$rev"
+    } >> "$logp"
+    return 0
+}
+
+run_task() {
+    # Sets/uses globals: task, task_args (via build_*), run_status, launch_fail.
+    task="$1"
+    local logpath="$RUNS_DIR/$task.log"
+
+    build_"$task"
+
+    # Preflight: no point launching into a missing training file. test.txt is not
+    # in the repo, so say so and name BOTH remedies (local copy / LSNN_SOURCE).
+    if [ ! -f "$SRC" ]; then
+        echo "error: training source '$SRC' does not exist." >&2
+        echo "  test.txt is not in this repository; either place a test.txt next to the script," >&2
+        echo "  or point the ladder at your copy:  LSNN_SOURCE=/path/to/test.txt bash run_experiments.sh $task" >&2
+        exit 1
+    fi
+
+    # Rotate the previous attempt so re-running a task never destroys evidence.
+    if [ -f "$logpath" ]; then
+        mv -f "$logpath" "$logpath.prev"
+    fi
+
+    append_provenance "$logpath"
+
+    echo "[run_experiments] $task: launching with ${bin_desc}"
+    "${cmd[@]}" "${task_args[@]}" 2>&1 | tee -a "$logpath"
+    run_status=$?   # captured IMMEDIATELY: with pipefail, $? is the trainer's rc
+    # 126/127 -> could not launch the binary at all (not a training outcome);
+    # every other nonzero rc is DATA: the run started and crashed/was killed.
+    if [ "$run_status" -eq 126 ] || [ "$run_status" -eq 127 ]; then
+        launch_fail=1
+    else
+        launch_fail=0
+    fi
+    return 0
+}
+
+# --------------------------------------------------------------- metrics extraction
+#
+# Fixed field positions (whitespace-split, awk fields are 1-based) — anchors from
+# the real logs output.txt / output2.txt / output3.txt:
+#
+#   eval line (every 25 windows):
+#     win 3000 loss 4.913 acc 0.062 drift L1 0.0000
+#     $1=win $2=<win#> $3=loss $4=<loss> $5=acc $6=<acc> $7=drift $8=L1 $9=<drift>
+#
+#   terminal summary (unconditional on a completed run; its ABSENCE means the
+#   run was killed/truncated):
+#     train done: windows 3000 bytes 192000 final loss 4.573 final acc 0.074
+#     $1=train $2=done: $3=windows $4=<N> $5=bytes $6=<N> $7=final $8=loss
+#     $9=<loss> $10=final $11=acc $12=<acc>
+#
+#   drift attribution (end of every completed run):
+#     init drift WOUT: l1 2542.1721 rel_l1 0.2748
+#     $1=init $2=drift $3=WOUT: $4=l1 $5=<l1> $6=rel_l1 $7=<rel_l1>
+#     W:/WOUT: carry a numeric $7 (rel_l1 value); BIAS/HBIAS carry "n/a" there.
+#     NOTE: rel_l1's VALUE is field 7 — $5 is the raw l1 (e.g. thousands), which
+#     would be meaningless against the 0.05/0.15 rel_l1 gate thresholds.
+#
+completed_run() {
+    # Completed iff a terminal `train done:` summary exists. grep rc 2 (unreadable
+    # file) also means "not completed", which is what every caller wants.
+    grep -q '^train done:' "$1" 2>/dev/null
+}
+
+extract_final_loss() {
+    # $9 = loss on the LAST `train done:` line; empty output when none present.
+    awk '/^train done:/ { x=$9; f=1 } END { if (f) print x }' "$1" 2>/dev/null
+    return 0
+}
+
+extract_final_acc() {
+    # $12 = acc on the LAST `train done:` line.
+    awk '/^train done:/ { x=$12; f=1 } END { if (f) print x }' "$1" 2>/dev/null
+    return 0
+}
+
+extract_last_eval() {
+    # Regex demands "win <digits> " so header/summary lines can never match.
+    grep '^win [0-9][0-9]* ' "$1" 2>/dev/null | tail -n 1
+    return 0
+}
+
+extract_loss_hits() {
+    # SUSTAINED-escape detector, loss side: how many of the LAST 6 eval lines
+    # have loss < 2.7 ($4). Why sustained: a known-dead run printed ONE lone
+    # `acc 0.203` spike at win 425 while parked on the plateau — single-line
+    # threshold hits lie. 6 evals = 600 windows (evals are every 25 windows);
+    # >= 4 of 6 guards against single-window flukes and still fires promptly on
+    # a genuine escape. val[] is densely indexed 0..N-1, so the END loop never
+    # reads an unset key.
+    awk '/^win [0-9][0-9]* / { val[N++] = $4 } END { k = N - 6; if (k < 0) k = 0; c = 0; for (i = k; i < N; i++) if (val[i] + 0 < 2.7) c++; print c }' "$1" 2>/dev/null
+    return 0
+}
+
+extract_acc_hits() {
+    # SUSTAINED-escape detector, acc side: last 6 eval lines with $6 (acc) > 0.20.
+    awk '/^win [0-9][0-9]* / { val[N++] = $6 } END { k = N - 6; if (k < 0) k = 0; c = 0; for (i = k; i < N; i++) if (val[i] + 0 > 0.20) c++; print c }' "$1" 2>/dev/null
+    return 0
+}
+
+escaped_run() {
+    # ESCAPED iff EITHER criterion is individually sustained over the last 6 evals.
+    # The two counts are deliberately never mixed: 3 loss hits + 3 acc hits is NOT
+    # an escape — each axis must independently clear its own threshold.
+    local lh ah
+    [ -f "$1" ] || return 1
+    lh="$(extract_loss_hits "$1")"
+    ah="$(extract_acc_hits "$1")"
+    [ -n "$lh" ] || lh=0   # robust against a failed awk (should not happen)
+    [ -n "$ah" ] || ah=0
+    [ "$lh" -ge 4 ] || [ "$ah" -ge 4 ]
+}
+
+extract_wout_rel() {
+    # $7 = rel_l1 value on the LAST `init drift WOUT:` line (field map above).
+    awk '/^init drift WOUT:/ { x=$7; f=1 } END { if (f) print x }' "$1" 2>/dev/null
+    return 0
+}
+
+extract_w_rel() {
+    # $7 = rel_l1 value on the LAST `init drift W:` line. Anchored on "^init drift W:"
+    # which cannot match "init drift WOUT:" (third field differs: "W:" vs "WOUT:").
+    awk '/^init drift W:/ { x=$7; f=1 } END { if (f) print x }' "$1" 2>/dev/null
+    return 0
+}
+
+# --------------------------------------------------------------- verdict files
+
+verdict_status_word() {
+    case "$1" in
+        PASS_PROVEN|PASS|CONFOUND|ESCAPED|STALLED|ATTRIBUTION_FAIL|AMBIGUOUS|INCOMPLETE|LAUNCH_FAIL)
+            return 0 ;;
+    esac
+    return 1
+}
+
+write_verdict() {
+    # $1 = status word, $2 = task, rest = metric lines. The FIRST line of every
+    # .verdict file is the bare status word (`status` parsing depends on it), and
+    # the file is written even when the launch itself failed (LAUNCH_FAIL).
+    local v="$1" t="$2"
+    shift 2
+    if verdict_status_word "$v"; then
+        {
+            printf '%s\n' "$v"
+            printf '# finished: %s\n' "$(now_iso)"
+            printf '%s\n' "$@"
+        } > "$RUNS_DIR/$t.verdict"
+    else
+        # Defensive: never write a non-contract word — fall back to INCOMPLETE.
+        printf 'internal error: refusing to write invalid verdict word "%s" for %s\n' "$v" "$t" >&2
+        {
+            printf 'INCOMPLETE\n'
+            printf '# finished: %s\n' "$(now_iso)"
+        } > "$RUNS_DIR/$t.verdict"
+    fi
+    return 0
+}
+
+# --------------------------------------------------------------- gates
+
+load_t1_baseline() {
+    # The t2 gate compares t2 against t1's final numbers. In `all` mode the
+    # snapshot is seconds old (set by run_and_verdict t1); a standalone `t2`
+    # instead falls back to runs/t1.log. The in-memory snapshot wins.
+    [ -n "${t1_final_loss:-}" ] && [ -n "${t1_final_acc:-}" ] && return 0
+    if [ -f "$RUNS_DIR/t1.log" ] && completed_run "$RUNS_DIR/t1.log"; then
+        t1_final_loss="$(extract_final_loss "$RUNS_DIR/t1.log")"
+        t1_final_acc="$(extract_final_acc "$RUNS_DIR/t1.log")"
+    fi
+    return 0
+}
+
+gate_t1() {
+    # t1 thresholds (task.md T1): the kp run must reproduce the ORDER-0 attractor —
+    #   final loss in [2.75, 3.35]  ~= entropy H1 = 3.005 +/- 0.35. BOTH bounds
+    #     matter: too LOW means it learned real structure and "convergence" was
+    #     not mere readout deletion; too HIGH means kp broke the model outright.
+    #   final acc in [0.10, 0.22]   = around the unigram argmax (baseline 0.158).
+    #   WOUT rel_l1 <= 0.05          = kp annihilated the readout as diagnosed.
+    # WOUT rel_l1 >= 0.15 refutes the mechanism entirely (ATTRIBUTION_FAIL);
+    # anything in between is AMBIGUOUS (report numbers, re-diagnose).
+    local logp="$RUNS_DIR/$task.log" fl fa
+    if [ "$launch_fail" -eq 1 ]; then
+        t1_verdict="LAUNCH_FAIL"
+    elif [ "$run_status" -ne 0 ] || ! completed_run "$logp"; then
+        t1_verdict="INCOMPLETE"
+    else
+        fl="$(extract_final_loss "$logp")"
+        fa="$(extract_final_acc "$logp")"
+        if [ -z "$fl" ] || [ -z "$fa" ]; then
+            t1_verdict="INCOMPLETE"   # completed flag but unreadable summary: fail safe
+        elif [ -z "$wout_rel" ] || [ "$wout_rel" = "n/a" ]; then
+            t1_verdict="AMBIGUOUS"    # rel_l1 unextractable: cannot prove OR refute
+        elif awk -v l="$fl" -v a="$fa" -v w="$wout_rel" 'BEGIN { exit !((l+0 <= 3.35) && (l+0 >= 2.75) && (a+0 >= 0.10) && (a+0 <= 0.22) && (w+0 <= 0.05)) }'; then
+            t1_verdict="PASS_PROVEN"
+        elif awk -v w="$wout_rel" 'BEGIN { exit !(w+0 >= 0.15) }'; then
+            t1_verdict="ATTRIBUTION_FAIL"   # kp failed to annihilate the readout
+        else
+            t1_verdict="AMBIGUOUS"
+        fi
+    fi
+    return 0
+}
+
+gate_t2() {
+    # t2 thresholds (task.md T2): learn-bias must move NOTHING at the attractor —
+    # |delta loss| <= 0.15 and |delta acc| <= 0.03. A bigger delta means learn-bias
+    # is entangled with the result and every later comparison is confounded.
+    local logp="$RUNS_DIR/$task.log"
+    if [ "$launch_fail" -eq 1 ]; then
+        t2_verdict="LAUNCH_FAIL"
+    elif [ -z "$t1_final_loss" ] || [ -z "$t1_final_acc" ]; then
+        t2_verdict="INCOMPLETE"   # caller pre-checks this as well: belt and braces
+    elif [ "$run_status" -ne 0 ] || ! completed_run "$logp"; then
+        t2_verdict="INCOMPLETE"
+    elif awk -v l2="$(extract_final_loss "$logp")" -v l1="$t1_final_loss" -v a2="$(extract_final_acc "$logp")" -v a1="$t1_final_acc" 'BEGIN { d = l2+0 - (l1+0); if (d < 0) d = -d; e = a2+0 - (a1+0); if (e < 0) e = -e; exit !(d <= 0.15 && e <= 0.03) }'; then
+        t2_verdict="PASS"
+    else
+        t2_verdict="CONFOUND"
+    fi
+    return 0
+}
+
+gate_escape() {
+    # t3/t3b/f* gates: ESCAPED iff the sustained detector fires on a COMPLETED
+    # run; STALLED iff completed but still on the plateau; INCOMPLETE/LAUNCH_FAIL
+    # otherwise. A crashed run must never be read as STALLED evidence.
+    local logp="$RUNS_DIR/$task.log" verdict
+    if [ "$launch_fail" -eq 1 ]; then
+        verdict="LAUNCH_FAIL"
+    elif [ "$run_status" -ne 0 ] || ! completed_run "$logp"; then
+        verdict="INCOMPLETE"
+    elif escaped_run "$logp"; then
+        verdict="ESCAPED"
+    else
+        verdict="STALLED"
+    fi
+    escape_verdict="$verdict"
+    return 0
+}
+
+# --------------------------------------------------------------- verdict blocks
+
+print_verdict_block_generic() {
+    # $1 task, $2 verdict, $3 log path, $4 final loss, $5 final acc, $6 last eval,
+    # $7.. = extra metric lines. ALL floats go through printf %.3f (never echo).
+    local t="$1" v="$2" logp="$3" fl="$4" fa="$5" lev="$6" extra
+    if [ "$#" -lt 6 ]; then
+        printf 'internal error: print_verdict_block_generic needs >= 6 args\n' >&2
+        return 1
+    fi
+    shift 6
+    printf '== %s: %s ==\n' "$t" "$v"
+    if completed_run "$logp"; then
+        # Guard empty extraction (corrupt summary) against printf %.3f, which
+        # errors on an empty numeric argument.
+        [ -n "$fl" ] || fl="0"
+        [ -n "$fa" ] || fa="0"
+        printf 'final loss: %.3f   final acc: %.3f\n' "$fl" "$fa"
+    else
+        printf 'final loss/acc: n/a (no train done line => run incomplete)\n'
+    fi
+    if [ -n "$lev" ]; then
+        printf 'last eval: %s\n' "$lev"
+    else
+        printf 'last eval: n/a\n'
+    fi
+    for extra in "$@"; do printf '%s\n' "$extra"; done
+    return 0
+}
+
+# --------------------------------------------------------------- run one task: run + judge
+
+run_and_verdict() {
+    # $1 = task name. Runs it, extracts metrics, applies the task's gate, writes
+    # runs/<task>.verdict, prints a readable verdict block. Sets globals:
+    # task, run_status, launch_fail, task_verdict; on a completed t1 also the
+    # t1_final_loss/t1_final_acc snapshot that gate_t2 compares against.
+    local t="$1" logp
+    logp="$RUNS_DIR/$t.log"
+    t1_verdict="" t2_verdict="" escape_verdict=""
+    wout_rel="n/a" w_rel="n/a"
+    loss_hits="0" acc_hits="0"
+    delta_loss="n/a" delta_acc="n/a"
+
+    run_task "$t"
+
+    task_final_loss="$(extract_final_loss "$logp")"
+    task_final_acc="$(extract_final_acc "$logp")"
+    task_last_eval="$(extract_last_eval "$logp")"
+    loss_hits="$(extract_loss_hits "$logp")"
+    acc_hits="$(extract_acc_hits "$logp")"
+    [ -n "$loss_hits" ] || loss_hits=0   # keep the [ -ge 4 ] tests well-formed
+    [ -n "$acc_hits" ] || acc_hits=0
+
+    case "$t" in
+        t1)
+            wout_rel="$(extract_wout_rel "$logp")"
+            w_rel="$(extract_w_rel "$logp")"
+            [ -n "$wout_rel" ] || wout_rel="n/a"   # absent on truncated runs
+            [ -n "$w_rel" ] || w_rel="n/a"
+            gate_t1
+            task_verdict="$t1_verdict"
+            # t1 completes => snapshot the baseline for the t2 gate (only meaningful
+            # on a completed run; empty otherwise so gate_t2 refuses to guess).
+            if [ "$run_status" -eq 0 ] && completed_run "$logp"; then
+                t1_final_loss="$task_final_loss"
+                t1_final_acc="$task_final_acc"
+            fi
+            ;;
+        t2)
+            load_t1_baseline
+            if [ -z "$t1_final_loss" ] || [ -z "$t1_final_acc" ]; then
+                # Without a t1 baseline the confound gate cannot judge anything.
+                echo "error: the t2 gate needs t1's final loss/acc — run t1 first: bash run_experiments.sh t1" >&2
+                task_verdict="INCOMPLETE"
+                write_verdict INCOMPLETE "$t" \
+                    "trainer rc: $run_status" \
+                    "t1 baseline missing (run t1 first) => t2 gate skipped"
+                print_verdict_block_generic "$t" "$task_verdict" "$logp" \
+                    "$task_final_loss" "$task_final_acc" "$task_last_eval" \
+                    "t1 baseline: missing"
+                return 0
+            fi
+            gate_t2
+            task_verdict="$t2_verdict"
+            delta_loss="$(awk -v x="$task_final_loss" -v y="$t1_final_loss" 'BEGIN { d = x+0 - (y+0); if (d < 0) d = -d; printf "%.3f", d }')"
+            delta_acc="$(awk -v x="$task_final_acc" -v y="$t1_final_acc" 'BEGIN { d = x+0 - (y+0); if (d < 0) d = -d; printf "%.3f", d }')"
+            ;;
+        t3|t3b|f1|f2|f3|f4|f5)
+            gate_escape
+            task_verdict="$escape_verdict"
+            ;;
+    esac
+
+    # Persist verdict + the metrics that back it (spec: written even on launch fail).
+    case "$task_verdict" in
+        PASS_PROVEN)
+            write_verdict PASS_PROVEN "$t" \
+                "final loss: $task_final_loss" "final acc: $task_final_acc" \
+                "WOUT rel_l1: $wout_rel (gate <= 0.05)" "W rel_l1: $w_rel" \
+                "sustained loss_hits: $loss_hits/6" "sustained acc_hits: $acc_hits/6"
+            ;;
+        ATTRIBUTION_FAIL)
+            write_verdict ATTRIBUTION_FAIL "$t" \
+                "final loss: $task_final_loss" "final acc: $task_final_acc" \
+                "WOUT rel_l1: $wout_rel (>= 0.15: kp failed to annihilate the readout)" \
+                "W rel_l1: $w_rel"
+            ;;
+        AMBIGUOUS)
+            write_verdict AMBIGUOUS "$t" \
+                "final loss: $task_final_loss" "final acc: $task_final_acc" \
+                "WOUT rel_l1: $wout_rel (between 0.05 and 0.15, or missing)" \
+                "W rel_l1: $w_rel" "re-diagnose before proceeding"
+            ;;
+        PASS)
+            write_verdict PASS "$t" \
+                "final loss: $task_final_loss" "final acc: $task_final_acc" \
+                "t1 baseline: loss $t1_final_loss / acc $t1_final_acc" \
+                "delta loss: $delta_loss (gate <= 0.15)" "delta acc: $delta_acc (gate <= 0.03)"
+            ;;
+        CONFOUND)
+            write_verdict CONFOUND "$t" \
+                "final loss: $task_final_loss" "final acc: $task_final_acc" \
+                "t1 baseline: loss $t1_final_loss / acc $t1_final_acc" \
+                "delta loss: $delta_loss (gate <= 0.15)" "delta acc: $delta_acc (gate <= 0.03)"
+            ;;
+        ESCAPED)
+            write_verdict ESCAPED "$t" \
+                "final loss: $task_final_loss" "final acc: $task_final_acc" \
+                "sustained loss_hits: $loss_hits/6 (loss < 2.7 over last 6 evals)" \
+                "sustained acc_hits: $acc_hits/6 (acc > 0.20 over last 6 evals)"
+            ;;
+        STALLED)
+            write_verdict STALLED "$t" \
+                "final loss: $task_final_loss" "final acc: $task_final_acc" \
+                "sustained loss_hits: $loss_hits/6 (loss < 2.7 over last 6 evals)" \
+                "sustained acc_hits: $acc_hits/6 (acc > 0.20 over last 6 evals)"
+            ;;
+        INCOMPLETE)
+            write_verdict INCOMPLETE "$t" \
+                "trainer rc: $run_status" \
+                "no train done line => run killed/truncated"
+            ;;
+        LAUNCH_FAIL)
+            write_verdict LAUNCH_FAIL "$t" \
+                "trainer rc: $run_status (126/127 => could not launch)" \
+                "command: ${cmd[*]} ${task_args[*]}"
+            ;;
+    esac
+
+    # Readable terminal verdict block, echoing every extracted number.
+    case "$task_verdict" in
+        PASS_PROVEN)
+            print_verdict_block_generic "$t" "$task_verdict" "$logp" \
+                "$task_final_loss" "$task_final_acc" "$task_last_eval" \
+                "WOUT rel_l1: $wout_rel   (gate: <= 0.05)" "W rel_l1: $w_rel"
+            ;;
+        ATTRIBUTION_FAIL)
+            print_verdict_block_generic "$t" "$task_verdict" "$logp" \
+                "$task_final_loss" "$task_final_acc" "$task_last_eval" \
+                "WOUT rel_l1: $wout_rel   (>= 0.15: kp failed to annihilate the readout)" \
+                "W rel_l1: $w_rel"
+            ;;
+        AMBIGUOUS)
+            print_verdict_block_generic "$t" "$task_verdict" "$logp" \
+                "$task_final_loss" "$task_final_acc" "$task_last_eval" \
+                "WOUT rel_l1: $wout_rel   (gate: <= 0.05)" "W rel_l1: $w_rel" \
+                "neither proven nor refuted — re-diagnose before proceeding"
+            ;;
+        PASS|CONFOUND)
+            print_verdict_block_generic "$t" "$task_verdict" "$logp" \
+                "$task_final_loss" "$task_final_acc" "$task_last_eval" \
+                "t1 baseline: loss $t1_final_loss / acc $t1_final_acc" \
+                "delta loss: $delta_loss   (gate: <= 0.15)" \
+                "delta acc: $delta_acc   (gate: <= 0.03)"
+            ;;
+        ESCAPED|STALLED)
+            print_verdict_block_generic "$t" "$task_verdict" "$logp" \
+                "$task_final_loss" "$task_final_acc" "$task_last_eval" \
+                "sustained loss_hits: $loss_hits/6   (loss < 2.7 over last 6 evals)" \
+                "sustained acc_hits: $acc_hits/6   (acc > 0.20 over last 6 evals)"
+            ;;
+        INCOMPLETE)
+            print_verdict_block_generic "$t" "$task_verdict" "$logp" \
+                "$task_final_loss" "$task_final_acc" "$task_last_eval" \
+                "trainer exit code: $run_status" \
+                "no train done line => run killed/truncated"
+            ;;
+        LAUNCH_FAIL)
+            print_verdict_block_generic "$t" "$task_verdict" "$logp" \
+                "$task_final_loss" "$task_final_acc" "$task_last_eval" \
+                "trainer exit code: $run_status (126/127 => could not launch)"
+            ;;
+    esac
+    return 0
+}
+
+# --------------------------------------------------------------- status subcommand
+
+recommended_next() {
+    # The first task without a passing/escaped verdict = recommended next step.
+    # PASS_PROVEN/PASS/ESCAPED mean the ladder can move past a task; any other
+    # verdict word (or a missing verdict file) means: run it (next).
+    local t w
+    for t in $TASKS; do
+        if [ ! -f "$RUNS_DIR/$t.verdict" ]; then
+            echo "$t"
+            return 0
+        fi
+        w="$(head -n 1 "$RUNS_DIR/$t.verdict")"
+        case "$w" in
+            PASS_PROVEN|PASS|ESCAPED) ;;
+            *)
+                echo "$t"
+                return 0 ;;
+        esac
+    done
+    return 0
+}
+
+show_recommended_next() {
+    local next
+    next="$(recommended_next)"
+    if [ -z "$next" ]; then
+        echo "recommended next step: none — every task has a passing/escaped verdict"
+        return 0
+    fi
+    build_"$next"
+    echo "recommended next step: $next"
+    echo "  run:   bash run_experiments.sh $next"
+    echo "  cmd:   ${cmd[*]} ${task_args[*]}"
+    return 0
+}
+
+show_status() {
+    # One compact line per existing log: task, verdict word (or INCOMPLETE when
+    # no verdict file), final loss/acc when extractable, last eval line.
+    local t verdict_word logp floss facc lev w
+    printf '%-5s %-17s %-11s %-9s %s\n' task verdict final_loss final_acc "last-eval"
+    for t in $TASKS; do
+        logp="$RUNS_DIR/$t.log"
+        if [ ! -f "$logp" ]; then
+            printf '%-5s %-17s %-11s %-9s %s\n' "$t" "-" "-" "-" "(no log yet)"
+            continue
+        fi
+        if [ -f "$RUNS_DIR/$t.verdict" ]; then
+            w="$(head -n 1 "$RUNS_DIR/$t.verdict")"
+            if verdict_status_word "$w"; then verdict_word="$w"; else verdict_word="INCOMPLETE"; fi
+        else
+            verdict_word="INCOMPLETE"   # log exists, verdict missing => killed run
+        fi
+        if completed_run "$logp"; then
+            floss="$(extract_final_loss "$logp")"
+            facc="$(extract_final_acc "$logp")"
+            # Guard against empty extraction (corrupt summary) before printf %.3f.
+            [ -n "$floss" ] || floss="0"
+            [ -n "$facc" ] || facc="0"
+            printf '%-5s %-17s %-11.3f %-9.3f %s\n' "$t" "$verdict_word" "$floss" "$facc" "$(extract_last_eval "$logp")"
+        else
+            lev="$(extract_last_eval "$logp")"
+            if [ -z "$lev" ]; then lev="(no eval line)"; fi
+            printf '%-5s %-17s %-11s %-9s %s\n' "$t" "$verdict_word" "n/a" "n/a" "$lev"
+        fi
+    done
+    echo
+    show_recommended_next
+    return 0
+}
+
+# --------------------------------------------------------------- plan / help
+
+show_plan() {
+    # Print every task's fully resolved command (actual binary form chosen at
+    # startup + env-resolved source) WITHOUT running anything.
+    local t
+    echo "resolved plan (binary form: ${bin_desc}; source: $SRC) — nothing executed:"
+    echo
+    for t in $TASKS; do
+        build_"$t"
+        printf '%-4s: %s %s\n' "$t" "${cmd[*]}" "${task_args[*]}"
+    done
+    build_all
+    printf '%-4s: bash run_experiments.sh all   # t1 -> t2 -> t3 -> t3b with gates, then fallback hint\n' all
+    return 0
+}
+
+show_help() {
+    write_usage
+    cat <<'HELP'
+
+Automates the ladder from task.md against the lsnn GPU byte-trainer: each task
+runs the trainer once, streams output into runs/<task>.log (with a provenance
+header) and writes a judgement to runs/<task>.verdict.
+
+Escape criterion (t3/t3b/f1..f5): ESCAPED requires SUSTAINED improvement — among
+the last 6 eval lines (evals print every 25 windows, so 6 evals = 600 windows) at
+least 4 must show loss < 2.7, OR at least 4 must show acc > 0.20, each criterion
+counted independently and never mixed. 4-of-6 is required because a known-dead
+run produced a single lone `acc 0.203` spike (win 425) while parked on the
+unigram plateau: single-line threshold hits lie.
+
+Gate thresholds: t1 PASS_PROVEN iff final loss in [2.75, 3.35] (order-0 entropy
+H1 = 3.005 +/- 0.35), final acc in [0.10, 0.22] (unigram argmax ~ 0.158) and WOUT
+rel_l1 <= 0.05 (kp must annihilate the readout); WOUT rel_l1 >= 0.15 is
+ATTRIBUTION_FAIL, anything between is AMBIGUOUS. t2 PASS iff |final_loss(t2) -
+final_loss(t1)| <= 0.15 and |final_acc(t2) - final_acc(t1)| <= 0.03 — learn-bias
+must change nothing.
+HELP
+    return 0
+}
+
+exit_bad_task() {
+    write_usage
+    exit 2
+}
+
+# --------------------------------------------------------------- all chain
+
+run_all() {
+    # t1 -> gate -> t2 -> gate -> t3 -> (t3b if not escaped) -> fallback hint.
+    # Gates are never skipped: each stage's data is only interpretable if the
+    # previous gate passed, so any failed/ambiguous gate stops the chain.
+    echo "ladder: t1 -> gate -> t2 -> gate -> t3 -> (t3b if not escaped) -> fallback hint"
+
+    run_and_verdict t1
+    if [ "$task_verdict" = "PASS_PROVEN" ]; then
+        echo "-- t1 PASS_PROVEN: mechanism reproduced; proceeding to t2"
+    elif [ "$task_verdict" = "AMBIGUOUS" ]; then
+        echo "-- t1 AMBIGUOUS: re-diagnose (see numbers above) before touching anything else"
+        return 1
+    else
+        echo "-- t1 $task_verdict: stopping — attribution gate failed (fix t1 first)"
+        return 1
+    fi
+
+    run_and_verdict t2
+    if [ "$task_verdict" = "PASS" ]; then
+        echo "-- t2 PASS: learn-bias confound excluded; proceeding to t3"
+    else
+        echo "-- t2 $task_verdict: stopping in all-mode — confound gate failed"
+        return 1
+    fi
+
+    run_and_verdict t3
+    if [ "$task_verdict" = "ESCAPED" ]; then
+        echo "-- t3 ESCAPED: plateau broken — per task.md the next lever is T4 tuning/data, not more knobs"
+        return 0
+    fi
+    if [ "$task_verdict" != "STALLED" ]; then
+        # INCOMPLETE/LAUNCH_FAIL t3 = no gate data; running t3b would skip a failed gate.
+        echo "-- t3 $task_verdict: stopping in all-mode — t3 must complete before t3b is comparable"
+        return 1
+    fi
+    echo "-- t3 STALLED at the plateau; trying t3b (eta-out 0.1, nothing else changed)"
+
+    run_and_verdict t3b
+    if [ "$task_verdict" = "ESCAPED" ]; then
+        echo "-- t3b ESCAPED: plateau broken — per task.md the next lever is T4 tuning/data"
+        return 0
+    fi
+    echo "-- t3b $task_verdict: still stalled at the unigram baseline"
+    echo "try fallbacks one at a time: f1..f5"
+    echo "  reminder: each fallback is one run, one knob change (so any improvement is attributable):"
+    echo "    f1 = t3 + --kp on --kp-decay 0      f2 = t3 + --adam-eps 1e-4"
+    echo "    f3 = t3 + --adam-beta2 0.99         f4 = t3 + --steps-per-byte 3"
+    echo "    f5 = t3 + --noise-std 0.01"
+    echo "  e.g.: bash run_experiments.sh f1"
+    return 0
+}
+
+# --------------------------------------------------------------- main dispatch
+
+case "${1:-}" in
+    t1|t2|t3|t3b|f1|f2|f3|f4|f5)
+        run_and_verdict "$1"
+        # A trainer failure or crashed run is recorded in its verdict file — the
+        # script itself succeeded and must not end with a traceback.
+        exit 0
+        ;;
+    all)    run_all ;;    # exit code mirrors the chain outcome (1 when a gate stops it)
+    status) show_status ;;
+    plan)   show_plan ;;
+    help)   show_help ;;
+    *)      exit_bad_task ;;
+esac
