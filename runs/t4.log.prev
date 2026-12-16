@@ -1,0 +1,7 @@
+# command: lsnn train --source corpus.txt --hidden 1024,1024 --window 64 --batch 1 --steps 3000 --adam on --kp off --learn-bias off --eta 0.01 --eta-out 0.008 --init-wout zero --seed 42 --save runs/t4.lsnn
+# started: 2026-12-16T14:45:45+01:00
+# git: 4ded656
+error: unknown flag '--init-wout'
+
+usage: lsnn <MODE> [FLAGS]        modes: train, run, chat, generate
+try `lsnn --help` for the full flag table
