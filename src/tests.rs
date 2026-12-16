@@ -297,6 +297,26 @@ fn mode_governance_rejects_foreign_flags() {
     .is_ok());
 }
 
+// -- --autosave-k is a TRAIN flag too (window-interval checkpointing;
+// TrainCfg consumes it, train.rs saves every Kth window) — a train
+// parse must accept it (pin added after the governance list wrongly
+// rejected it; see runs/t3.log).
+#[test]
+fn train_mode_governance_accepts_autosave_k() {
+    let f = parse_flags(
+        &[
+            "--source", "corpus.txt", "--hidden", "16,16", "--autosave-k",
+            "250",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect::<Vec<_>>(),
+        Mode::Train,
+    )
+    .unwrap_or_else(|e| panic!("train --autosave-k failed: {}", flag_err_str(e)));
+    assert_eq!(f.autosave_k, 250);
+}
+
 #[test]
 fn mode_flagsets_match_contract() {
     // Every documented mode set is a subset of the known flags.

@@ -2,8 +2,8 @@
 #
 # run_experiments.sh — automates the lsnn GPU byte-trainer experiment ladder
 # documented in task.md: t1 (plateau attribution) -> t2 (learn-bias confound
-# gate) -> t3/t3b (living-readout escape attempts) -> f1..f5 fallbacks (one
-# knob changed per run). Raw output -> runs/<task>.log; judgement -> runs/<task>.verdict.
+# gate) -> t3/t3b/t3c/t3d (living-readout escape attempts) -> f1..f5 fallbacks
+# (one knob changed per run). Raw output -> runs/<task>.log; judgement -> runs/<task>.verdict.
 
 set -u -o pipefail
 
@@ -49,7 +49,7 @@ fi
 SRC="${LSNN_SOURCE:-corpus.txt}"
 
 RUNS_DIR=runs
-TASKS="t1 t2 t3 t3b f1 f2 f3 f4 f5"   # unquoted $TASKS in `for` is intended: fixed words
+TASKS="t1 t2 t3 t3b t3c t3d f1 f2 f3 f4 f5"   # unquoted $TASKS in `for` is intended: fixed words
 mkdir -p "$RUNS_DIR" || exit 1
 
 # t1 baseline snapshot used by the t2 gate. Initialized empty at top level so
@@ -63,7 +63,7 @@ now_iso() { date -Is; }   # sortable ISO-8601 stamp for verdict provenance lines
 write_usage() {
     cat <<'USAGE'
 Usage: bash run_experiments.sh <task>
-  <task> ∈ { t1, t2, t3, t3b, f1, f2, f3, f4, f5, all, status, plan, help }
+  <task> ∈ { t1, t2, t3, t3b, t3c, t3d, f1, f2, f3, f4, f5, all, status, plan, help }
 Env: LSNN_BIN (binary), LSNN_SOURCE (training file, default test.txt)
 USAGE
     return 0
@@ -105,6 +105,24 @@ build_t3b() {
     task_args=(train --source "$SRC" --hidden 1024,1024 --window 64 --batch 1 --steps 3000
         --adam on --kp off --learn-bias off --eta 0.01 --eta-out 0.1 --autosave-k 250
         --seed 42 --save "$RUNS_DIR/t3b.lsnn")
+    return 0
+}
+
+build_t3c() {
+    # t3c eta-magnitude discriminator: t3 runaway at eta-out 0.05; 0.008 should
+    # keep WOUT alive without runaway (only flag changed vs t3: --eta-out).
+    task_args=(train --source "$SRC" --hidden 1024,1024 --window 64 --batch 1 --steps 3000
+        --adam on --kp off --learn-bias off --eta 0.01 --eta-out 0.008 --autosave-k 250
+        --seed 42 --save "$RUNS_DIR/t3c.lsnn")
+    return 0
+}
+
+build_t3d() {
+    # t3d bias-learn discriminator: does learning BIAS damp the readout runaway
+    # vs t3 (only flag changed vs t3: --learn-bias)?
+    task_args=(train --source "$SRC" --hidden 1024,1024 --window 64 --batch 1 --steps 3000
+        --adam on --kp off --learn-bias on --eta 0.01 --eta-out 0.05 --autosave-k 250
+        --seed 42 --save "$RUNS_DIR/t3d.lsnn")
     return 0
 }
 
@@ -237,7 +255,8 @@ run_task() {
 #     $1=init $2=drift $3=WOUT: $4=l1 $5=<l1> $6=rel_l1 $7=<rel_l1>
 #     W:/WOUT: carry a numeric $7 (rel_l1 value); BIAS/HBIAS carry "n/a" there.
 #     NOTE: rel_l1's VALUE is field 7 — $5 is the raw l1 (e.g. thousands), which
-#     would be meaningless against the 0.05/0.15 rel_l1 gate thresholds.
+#     would be meaningless against the rel_l1 gate thresholds (corrected
+#     2026-12-16: PASS band rel_l1 in [0.8, 1.5], refutation rel_l1 <= 0.3).
 #
 completed_run() {
     # Completed iff a terminal `train done:` summary exists. grep rc 2 (unreadable
@@ -360,9 +379,23 @@ gate_t1() {
     #     matter: too LOW means it learned real structure and "convergence" was
     #     not mere readout deletion; too HIGH means kp broke the model outright.
     #   final acc in [0.10, 0.22]   = around the unigram argmax (baseline 0.158).
-    #   WOUT rel_l1 <= 0.05          = kp annihilated the readout as diagnosed.
-    # WOUT rel_l1 >= 0.15 refutes the mechanism entirely (ATTRIBUTION_FAIL);
-    # anything in between is AMBIGUOUS (report numbers, re-diagnose).
+    # WOUT rel_l1 semantics (CALIBRATION CORRECTED 2026-12-16 after run t1):
+    #   rel_l1 = ||final - init||_1 / ||init||_1 is measured against the PINNED
+    #   init, so kp ANNIHILATING the readout (its ~x0.938-per-window multiplicative
+    #   decay sweeps WOUT to zero) drives rel_l1 -> 1.0: the whole init norm is
+    #   swept away (t1: 1.0123 = full sweep plus a ~1% overshoot past zero). A
+    #   readout PINNED near its init would instead give rel_l1 ~ 0. The old gate
+    #   had this backwards (it demanded rel_l1 <= 0.05 for PASS and called
+    #   rel_l1 >= 0.15 a refutation); in-band + rel_l1 ~ 1.0 PROVES the mechanism.
+    # Classification: decide IN-BAND first (loss AND acc inside the attractor
+    #   band; same thresholds as before), then read the drift evidence:
+    #   PASS_PROVEN       in-band AND 0.8 <= rel_l1 <= 1.5 — WOUT swept to ~zero
+    #                     = annihilated = kp-decay mechanism PROVEN.
+    #   ATTRIBUTION_FAIL  in-band AND rel_l1 <= 0.3 — attractor reached while the
+    #                     readout is still near its init: kp-decay annihilation
+    #                     is REFUTED (some other mechanism made the unigram plateau).
+    #   AMBIGUOUS         everything else — out-of-band run (uninterpretable
+    #                     either way) or rel_l1 in the grey zones 0.3-0.8 / > 1.5.
     local logp="$RUNS_DIR/$task.log" fl fa
     if [ "$launch_fail" -eq 1 ]; then
         t1_verdict="LAUNCH_FAIL"
@@ -375,12 +408,22 @@ gate_t1() {
             t1_verdict="INCOMPLETE"   # completed flag but unreadable summary: fail safe
         elif [ -z "$wout_rel" ] || [ "$wout_rel" = "n/a" ]; then
             t1_verdict="AMBIGUOUS"    # rel_l1 unextractable: cannot prove OR refute
-        elif awk -v l="$fl" -v a="$fa" -v w="$wout_rel" 'BEGIN { exit !((l+0 <= 3.35) && (l+0 >= 2.75) && (a+0 >= 0.10) && (a+0 <= 0.22) && (w+0 <= 0.05)) }'; then
-            t1_verdict="PASS_PROVEN"
-        elif awk -v w="$wout_rel" 'BEGIN { exit !(w+0 >= 0.15) }'; then
-            t1_verdict="ATTRIBUTION_FAIL"   # kp failed to annihilate the readout
         else
-            t1_verdict="AMBIGUOUS"
+            # Decide IN-BAND first (same loss/acc bounds as before): the WOUT
+            # drift is only attribution evidence when the run actually sits on
+            # the order-0 attractor. Fail-safe: anything uncomputable falls to
+            # AMBIGUOUS below.
+            if awk -v l="$fl" -v a="$fa" 'BEGIN { exit !((l+0 <= 3.35) && (l+0 >= 2.75) && (a+0 >= 0.10) && (a+0 <= 0.22)) }'; then
+                if awk -v w="$wout_rel" 'BEGIN { exit !((w+0 >= 0.8) && (w+0 <= 1.5)) }'; then
+                    t1_verdict="PASS_PROVEN"      # rel_l1 ~1.0: WOUT swept to ~zero = annihilated = proven
+                elif awk -v w="$wout_rel" 'BEGIN { exit !(w+0 <= 0.3) }'; then
+                    t1_verdict="ATTRIBUTION_FAIL" # in-band yet readout near init: kp-annihilation refuted
+                else
+                    t1_verdict="AMBIGUOUS"        # grey zones: 0.3 < rel_l1 < 0.8 (or > 1.5)
+                fi
+            else
+                t1_verdict="AMBIGUOUS"            # out-of-band run: no attribution evidence either way
+            fi
         fi
     fi
     return 0
@@ -406,7 +449,7 @@ gate_t2() {
 }
 
 gate_escape() {
-    # t3/t3b/f* gates: ESCAPED iff the sustained detector fires on a COMPLETED
+    # t3/t3b/t3c/t3d/f* gates: ESCAPED iff the sustained detector fires on a COMPLETED
     # run; STALLED iff completed but still on the plateau; INCOMPLETE/LAUNCH_FAIL
     # otherwise. A crashed run must never be read as STALLED evidence.
     local logp="$RUNS_DIR/$task.log" verdict
@@ -511,7 +554,7 @@ run_and_verdict() {
             delta_loss="$(awk -v x="$task_final_loss" -v y="$t1_final_loss" 'BEGIN { d = x+0 - (y+0); if (d < 0) d = -d; printf "%.3f", d }')"
             delta_acc="$(awk -v x="$task_final_acc" -v y="$t1_final_acc" 'BEGIN { d = x+0 - (y+0); if (d < 0) d = -d; printf "%.3f", d }')"
             ;;
-        t3|t3b|f1|f2|f3|f4|f5)
+        t3|t3b|t3c|t3d|f1|f2|f3|f4|f5)
             gate_escape
             task_verdict="$escape_verdict"
             ;;
@@ -522,19 +565,19 @@ run_and_verdict() {
         PASS_PROVEN)
             write_verdict PASS_PROVEN "$t" \
                 "final loss: $task_final_loss" "final acc: $task_final_acc" \
-                "WOUT rel_l1: $wout_rel (gate <= 0.05)" "W rel_l1: $w_rel" \
+                "WOUT rel_l1: $wout_rel (pass: in-band AND rel_l1 in [0.8, 1.5])" "W rel_l1: $w_rel" \
                 "sustained loss_hits: $loss_hits/6" "sustained acc_hits: $acc_hits/6"
             ;;
         ATTRIBUTION_FAIL)
             write_verdict ATTRIBUTION_FAIL "$t" \
                 "final loss: $task_final_loss" "final acc: $task_final_acc" \
-                "WOUT rel_l1: $wout_rel (>= 0.15: kp failed to annihilate the readout)" \
+                "WOUT rel_l1: $wout_rel (fail: in-band AND rel_l1 <= 0.3: readout alive at the attractor)" \
                 "W rel_l1: $w_rel"
             ;;
         AMBIGUOUS)
             write_verdict AMBIGUOUS "$t" \
                 "final loss: $task_final_loss" "final acc: $task_final_acc" \
-                "WOUT rel_l1: $wout_rel (between 0.05 and 0.15, or missing)" \
+                "WOUT rel_l1: $wout_rel (grey zone 0.3-0.8 / >1.5, out-of-band, or missing)" \
                 "W rel_l1: $w_rel" "re-diagnose before proceeding"
             ;;
         PASS)
@@ -578,18 +621,18 @@ run_and_verdict() {
         PASS_PROVEN)
             print_verdict_block_generic "$t" "$task_verdict" "$logp" \
                 "$task_final_loss" "$task_final_acc" "$task_last_eval" \
-                "WOUT rel_l1: $wout_rel   (gate: <= 0.05)" "W rel_l1: $w_rel"
+                "WOUT rel_l1: $wout_rel   (pass: in-band AND rel_l1 in [0.8, 1.5])" "W rel_l1: $w_rel"
             ;;
         ATTRIBUTION_FAIL)
             print_verdict_block_generic "$t" "$task_verdict" "$logp" \
                 "$task_final_loss" "$task_final_acc" "$task_last_eval" \
-                "WOUT rel_l1: $wout_rel   (>= 0.15: kp failed to annihilate the readout)" \
+                "WOUT rel_l1: $wout_rel   (fail: in-band AND rel_l1 <= 0.3: readout alive at the attractor)" \
                 "W rel_l1: $w_rel"
             ;;
         AMBIGUOUS)
             print_verdict_block_generic "$t" "$task_verdict" "$logp" \
                 "$task_final_loss" "$task_final_acc" "$task_last_eval" \
-                "WOUT rel_l1: $wout_rel   (gate: <= 0.05)" "W rel_l1: $w_rel" \
+                "WOUT rel_l1: $wout_rel   (grey zone, out-of-band, or missing)" "W rel_l1: $w_rel" \
                 "neither proven nor refuted — re-diagnose before proceeding"
             ;;
         PASS|CONFOUND)
@@ -705,7 +748,7 @@ show_plan() {
         printf '%-4s: %s %s\n' "$t" "${cmd[*]}" "${task_args[*]}"
     done
     build_all
-    printf '%-4s: bash run_experiments.sh all   # t1 -> t2 -> t3 -> t3b with gates, then fallback hint\n' all
+    printf '%-4s: bash run_experiments.sh all   # t1 -> t2 -> t3 -> (t3b if not escaped) -> (t3c+t3d if t3b STALLED) -> fallback hint\n' all
     return 0
 }
 
@@ -717,17 +760,22 @@ Automates the ladder from task.md against the lsnn GPU byte-trainer: each task
 runs the trainer once, streams output into runs/<task>.log (with a provenance
 header) and writes a judgement to runs/<task>.verdict.
 
-Escape criterion (t3/t3b/f1..f5): ESCAPED requires SUSTAINED improvement — among
+Escape criterion (t3/t3b/t3c/t3d/f1..f5): ESCAPED requires SUSTAINED improvement — among
 the last 6 eval lines (evals print every 25 windows, so 6 evals = 600 windows) at
 least 4 must show loss < 2.7, OR at least 4 must show acc > 0.20, each criterion
 counted independently and never mixed. 4-of-6 is required because a known-dead
 run produced a single lone `acc 0.203` spike (win 425) while parked on the
 unigram plateau: single-line threshold hits lie.
 
-Gate thresholds: t1 PASS_PROVEN iff final loss in [2.75, 3.35] (order-0 entropy
-H1 = 3.005 +/- 0.35), final acc in [0.10, 0.22] (unigram argmax ~ 0.158) and WOUT
-rel_l1 <= 0.05 (kp must annihilate the readout); WOUT rel_l1 >= 0.15 is
-ATTRIBUTION_FAIL, anything between is AMBIGUOUS. t2 PASS iff |final_loss(t2) -
+Gate thresholds (t1): decide IN-BAND first — final loss in [2.75, 3.35] (order-0
+entropy H1 = 3.005 +/- 0.35) AND final acc in [0.10, 0.22] (unigram argmax ~
+0.158). In-band, judge the WOUT drift rel_l1 = ||final-init||_1 / ||init||_1
+(measured against PINNED init): kp decays the readout TO ZERO, so annihilation
+sweeps the whole init norm => rel_l1 ~ 1.0; PASS_PROVEN iff 0.8 <= rel_l1 <=
+1.5. A PINNED readout would give rel_l1 ~ 0; in-band with rel_l1 <= 0.3 means
+the attractor was reached with the readout alive — kp-decay annihilation is
+REFUTED (ATTRIBUTION_FAIL). Out-of-band runs, and rel_l1 in the grey zones
+(0.3, 0.8) or (1.5, inf), are AMBIGUOUS. t2 PASS iff |final_loss(t2) -
 final_loss(t1)| <= 0.15 and |final_acc(t2) - final_acc(t1)| <= 0.03 — learn-bias
 must change nothing.
 HELP
@@ -742,10 +790,11 @@ exit_bad_task() {
 # --------------------------------------------------------------- all chain
 
 run_all() {
-    # t1 -> gate -> t2 -> gate -> t3 -> (t3b if not escaped) -> fallback hint.
-    # Gates are never skipped: each stage's data is only interpretable if the
-    # previous gate passed, so any failed/ambiguous gate stops the chain.
-    echo "ladder: t1 -> gate -> t2 -> gate -> t3 -> (t3b if not escaped) -> fallback hint"
+    # t1 -> gate -> t2 -> gate -> t3 -> (t3b if not escaped) -> (t3c+t3d if
+    # t3b STALLED) -> fallback hint. Gates are never skipped: each stage's data is
+    # only interpretable if the previous gate passed, so any failed/ambiguous
+    # gate stops the chain.
+    echo "ladder: t1 -> gate -> t2 -> gate -> t3 -> (t3b if not escaped) -> (t3c+t3d if t3b STALLED) -> fallback hint"
 
     run_and_verdict t1
     if [ "$task_verdict" = "PASS_PROVEN" ]; then
@@ -783,7 +832,27 @@ run_all() {
         echo "-- t3b ESCAPED: plateau broken — per task.md the next lever is T4 tuning/data"
         return 0
     fi
-    echo "-- t3b $task_verdict: still stalled at the unigram baseline"
+    if [ "$task_verdict" != "STALLED" ]; then
+        # INCOMPLETE/LAUNCH_FAIL t3b = no gate data; t3c/t3d replicate t3's exact
+        # dynamics, so they can only be read against a completed t3 STALLED state.
+        echo "-- t3b $task_verdict: stopping in all-mode — t3b must complete STALLED before t3c/t3d are comparable"
+        return 1
+    fi
+    echo "-- t3b $task_verdict: eta-out 0.1 did not escape either; probing the two one-knob discriminators (t3c/t3d)"
+
+    run_and_verdict t3c
+    if [ "$task_verdict" = "ESCAPED" ]; then
+        echo "-- t3c ESCAPED: eta magnitude was the t3 runaway cause — per task.md the next lever is T4 tuning/data"
+        return 0
+    fi
+    echo "-- t3c $task_verdict: eta-out 0.008 did not escape; compare its drift lines with t3's runaway before concluding"
+
+    run_and_verdict t3d
+    if [ "$task_verdict" = "ESCAPED" ]; then
+        echo "-- t3d ESCAPED: learning BIAS damped/parked the t3 runaway — per task.md the next lever is T4 tuning/data"
+        return 0
+    fi
+    echo "-- t3d $task_verdict: learn-bias did not break the plateau either"
     echo "try fallbacks one at a time: f1..f5"
     echo "  reminder: each fallback is one run, one knob change (so any improvement is attributable):"
     echo "    f1 = t3 + --kp on --kp-decay 0      f2 = t3 + --adam-eps 1e-4"
@@ -796,7 +865,7 @@ run_all() {
 # --------------------------------------------------------------- main dispatch
 
 case "${1:-}" in
-    t1|t2|t3|t3b|f1|f2|f3|f4|f5)
+    t1|t2|t3|t3b|t3c|t3d|f1|f2|f3|f4|f5)
         run_and_verdict "$1"
         # A trainer failure or crashed run is recorded in its verdict file — the
         # script itself succeeded and must not end with a traceback.

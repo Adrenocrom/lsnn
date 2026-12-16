@@ -70,7 +70,7 @@ below. Accepted flag sets (exact, per the governance lists in `src/main.rs`):
 
 | mode | accepted flags |
 |---|---|
-| `train` | `--source` `--hidden` `--batch` `--window` `--steps` `--eta` `--eta-out` `--lambda-reg` `--tau-a` `--beta` `--alif-fraction` `--refrac` `--r-target` `--fb-scale` `--seed` `--load` `--save` `--allow-big` `--state` `--burn-in` `--reset-every` `--reset-jitter` `--noise-std` `--learn-bias` `--steps-per-byte` `--adam` `--adam-beta1` `--adam-beta2` `--adam-eps` `--kp` `--kp-decay` |
+| `train` | `--source` `--hidden` `--batch` `--window` `--steps` `--eta` `--eta-out` `--lambda-reg` `--tau-a` `--beta` `--alif-fraction` `--refrac` `--r-target` `--fb-scale` `--seed` `--load` `--save` `--autosave-k` `--allow-big` `--state` `--burn-in` `--reset-every` `--reset-jitter` `--noise-std` `--learn-bias` `--steps-per-byte` `--adam` `--adam-beta1` `--adam-beta2` `--adam-eps` `--kp` `--kp-decay` |
 | `run` | `--load` `--save` `--learn` `--autosave-k` `--window` `--state` `--steps-per-byte` `--adam` `--adam-beta1` `--adam-beta2` `--adam-eps` `--kp` `--kp-decay` |
 | `chat` | `--load` `--save` `--learn` `--autosave-k` `--window` `--state` `--steps-per-byte` `--adam` `--adam-beta1` `--adam-beta2` `--adam-eps` `--kp` `--kp-decay` (same set as `run`) |
 | `generate` | `--load` `--prompt` `--source` `--len` `--temperature` `--seed` `--state` `--steps-per-byte` |
@@ -121,6 +121,7 @@ per-window RECENT drift line that re-baselines after every state reset.
 | `--seed N` | 42 | u64 | full u64 range |
 | `--load PATH` | — | path | v2 `.lsnn` only (strict load) |
 | `--save PATH` | `model.lsnn` | path | atomic write (`.tmp` + rename) |
+| `--autosave-k N` | 0 = off | u32, counted windows | save every Nth window |
 | `--allow-big` | off | boolean (no value) | lifts the 2048-neuron-per-layer cap |
 | `--burn-in B` | 0 | u32, masked steps | any u32 (0 = off; B > T clamps to T) |
 | `--reset-every K` | off | u32, windows | K >= 1 |

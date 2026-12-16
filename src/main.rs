@@ -81,8 +81,9 @@ accepted set is a usage error, exit 2):
                          train, run, chat, generate)
   --learn on|off         start the REPL learning on/off (default on;
                          run, chat)
-  --autosave-k N         autosave every N learned lines (default 0 = off;
-                         run, chat)
+  --autosave-k N         autosave every N windows (train) / N learned lines
+                         (run) / N learned turns (chat)
+                         (default 0 = off; train, run, chat)
   --burn-in B            NO_TARGET-mask the first min(B, T) STEPS of reset
                          windows (loss/gradient stay 0; bytes still feed the
                          engine) (default 0 = off; B without --reset-every is
@@ -208,9 +209,10 @@ const TRAIN_FLAGS: &[&str] = &[
     "--source", "--hidden", "--batch", "--window", "--steps", "--eta",
     "--eta-out", "--lambda-reg", "--tau-a", "--beta", "--alif-fraction",
     "--refrac", "--r-target", "--fb-scale", "--seed", "--load", "--save",
-    "--allow-big", "--state", "--burn-in", "--reset-every", "--reset-jitter",
-    "--noise-std", "--learn-bias", "--steps-per-byte", "--adam",
-    "--adam-beta1", "--adam-beta2", "--adam-eps", "--kp", "--kp-decay",
+    "--autosave-k", "--allow-big", "--state", "--burn-in", "--reset-every",
+    "--reset-jitter", "--noise-std", "--learn-bias", "--steps-per-byte",
+    "--adam", "--adam-beta1", "--adam-beta2", "--adam-eps", "--kp",
+    "--kp-decay",
 ];
 const RUN_FLAGS: &[&str] = &[
     "--load", "--save", "--learn", "--autosave-k", "--window", "--state",

@@ -49,7 +49,12 @@ lsnn train --source test.txt --hidden 1024,1024 --window 64 --batch 1 \
   --steps 1000 --adam on --kp on --eta 0.01 --eta-out 0.008 \
   --seed 42 --save run_t1.lsnn
 ```
-Expect loss ≈ 3.0, acc ≈ 0.16, and `init drift WOUT rel_l1` far below 0.27.
+Expect loss ~= 3.0, acc ~= 0.16, and `init drift WOUT rel_l1` ~= 1.0 — kp decays
+the readout TO ZERO, so drift rel_l1 sweeps the full init norm (a pinned readout
+would give ~0; that outcome while loss sits at H1 refutes the annihilation
+mechanism). t1 (2026-12-16, seed 42): final loss 3.240 / acc 0.144, WOUT rel_l1
+1.0123 (readout annihilated, ~1% overshoot), W rel_l1 0.2473, OUT-BIAS drifted
+l1 174 (bias-only softmax carrying the empirical frequency).
 - PASS → mechanism proven locally; go to T2.
 - FAIL → stop, re-diagnose before touching anything else.
 
@@ -65,6 +70,15 @@ lsnn train --source test.txt --hidden 1024,1024 --window 64 --batch 1 \
 ```
 Adam's net motion on WOUT is ∝ eta_out (it was ~1e-4 of nominal before).
 - If acc/loss stalls at/near baseline → bump `--eta-out 0.1` (T3b), nothing else.
+- t3 result recorded 2026-12-16: STALLED, loss 30.712 acc 0.065, WOUT rel_l1
+  1.5738, W rel_l1 0.0305 — readout freed by kp-off runs away to
+  confidently-wrong; ladder premise "too small eta" falsified (failure is at
+  large eta-out). STALLED is the escape gate's only non-escape verdict for a
+  completed run (the gate has no RUNAWAY word), hence the paradoxical label.
+- t3c: kp off, learn-bias off, eta-out 0.008 — eta-magnitude discriminator for
+  t3's runaway (was 0.05); alive readout (WOUT rel_l1 << 1) with loss in [3,6]
+  would point to a workable kp-free regime.
+- t3d: kp off, learn-bias ON, eta-out 0.05 — does learning BIAS damp the runaway?
 - Fallbacks if T3/T3b still stall, one per run:
   - `--kp on --kp-decay 0` (feedback alignment without decay; the a=1 arm is test-pinned)
   - `--adam-eps 1e-4`
