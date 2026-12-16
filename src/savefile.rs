@@ -154,6 +154,37 @@ const INHIB_SCALE: f32 = -4.0;
 /// diverged; ×1 stayed input-blind and stalled at the byte marginal).
 const INPUT_STD_SCALE: f32 = 8.0;
 
+/// `--init-wout` (train): fresh-model READOUT WOUT init mode. `gauss` = the
+/// legacy per-synapse draw (`gauss(0, 1/sqrt(hidden_total))`, the exact
+/// pre-flag behaviour — the bit-identity default), `zero` = all zeros (the
+/// saturated-softmax on-ramp: the readout starts UNsaturated by
+/// construction, so the softmax dead zone is never reached), `small` = the
+/// same seed-deterministic gauss draws scaled by [`WOUT_SMALL_SCALE`].
+/// Fresh-init only: a loaded model keeps its file's WOUT and the mode is
+/// never persisted (schedule-flag class, like `--noise-std`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WoutInit {
+    Gauss,
+    Zero,
+    Small,
+}
+
+impl WoutInit {
+    /// Banner name (`init-wout: <name>` line in the train banner).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WoutInit::Gauss => "gauss",
+            WoutInit::Zero => "zero",
+            WoutInit::Small => "small",
+        }
+    }
+}
+
+/// `--init-wout small` scale: the pre-flag gauss values keep their exact
+/// seed-deterministic bits, scaled by 0.01 elementwise AFTER the
+/// 1/sqrt(hidden_total) std (same stream, same draw order).
+pub const WOUT_SMALL_SCALE: f32 = 0.01;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Meta {
     pub steps_trained: u64,
@@ -311,10 +342,32 @@ impl Model {
     ///   entries `gauss(0, 1/sqrt(cols))`, entries of inhibited presyn
     ///   columns scaled x(-4.0). Input/Readout blocks: no mask draws, no
     ///   inhibition, entries `gauss(0, 1/sqrt(cols))`.
-    /// * wout stream: `out_syn_count` draws `gauss(0, 1/sqrt(hidden_total))`.
+    /// * wout stream: `out_syn_count` draws `gauss(0, 1/sqrt(hidden_total))`
+    ///   for `wout_mode = Gauss`/`Small` (identical draw sequence — Small
+    ///   only scales the SAME draws by [`WOUT_SMALL_SCALE`] after the std);
+    ///   `Zero` draws NOTHING (all zeros, the stream stays unused).
     /// * bias: zeros (no draws).
     /// * fb stream: `readout * hidden_total` draws `gauss(0, 1) * fb_scale`.
+    ///
+    /// BIASES (readout bias, hidden bias I_bias) are NEVER affected by the
+    /// mode — they stay at their all-zero fresh init on every path.
     pub fn new_random(topology: Topology, seed: u64, meta: Meta) -> Model {
+        Model::new_random_wout_mode(topology, seed, meta, WoutInit::Gauss)
+    }
+
+    /// `--init-wout` variant of [`Model::new_random`]: the READOUT (WOUT)
+    /// init mode only. `Gauss` (the default) IS `new_random` — it returns
+    /// BIT-IDENTICAL weights/wout/bias/fb for every seed (same salted
+    /// streams, same draw order, no scaling pass). `Zero` writes all-zero
+    /// WOUT and consumes no wout-stream draws (so every other family's
+    /// stream and order is untouched). `Small` scales the exact gauss
+    /// draws by 0.01. The biases (BIAS/HBIAS) are zeros on every path.
+    pub fn new_random_wout_mode(
+        topology: Topology,
+        seed: u64,
+        meta: Meta,
+        wout_mode: WoutInit,
+    ) -> Model {
         let mut wr = SplitMix64::new(salt(seed, SALT_WEIGHTS));
         let mut weights = Vec::with_capacity(topology.synapse_count() as usize);
         for block in &topology.blocks {
@@ -345,9 +398,18 @@ impl Model {
         let total = topology.hidden_total() as usize;
         let std_out = 1.0 / (total as f32).sqrt();
         let mut or = SplitMix64::new(salt(seed, SALT_WOUT));
-        let wout: Vec<f32> = (0..topology.out_syn_count() as usize)
-            .map(|_| or.gauss() * std_out)
-            .collect();
+        // `--init-wout` per-mode WOUT init (see the fn doc): gauss keeps the
+        // exact pre-flag expression (bit-identity), small rescales the same
+        // draws, zero skips the stream entirely.
+        let wout: Vec<f32> = match wout_mode {
+            WoutInit::Gauss => (0..topology.out_syn_count() as usize)
+                .map(|_| or.gauss() * std_out)
+                .collect(),
+            WoutInit::Small => (0..topology.out_syn_count() as usize)
+                .map(|_| or.gauss() * std_out * WOUT_SMALL_SCALE)
+                .collect(),
+            WoutInit::Zero => vec![0.0f32; topology.out_syn_count() as usize],
+        };
         let bias = vec![0.0f32; topology.readout as usize];
         // P7 B3: the hidden bias starts at zeros (bit-exact identity with
         // the pre-B3 engine); `--learn-bias on` grows it during training.
@@ -1831,12 +1893,81 @@ mod tests {
         assert_bits_eq(&a.weights, &b.weights);
         assert_bits_eq(&a.wout, &b.wout);
         assert_bits_eq(&a.fb, &b.fb);
-        let c = Model::new_random(topo, 8, Meta::default());
+            let c = Model::new_random(topo, 8, Meta::default());
         assert!(a
             .weights
             .iter()
             .zip(&c.weights)
             .any(|(x, y)| x.to_bits() != y.to_bits()));
+    }
+
+    // ---------- --init-wout: fresh-readout init modes ----------
+
+    #[test]
+    fn init_wout_modes_gauss_pin_bounds_and_biases_untouched() {
+        let topo = Topology::from_hidden(&[512, 2048, 768], NeuronParams::default()).unwrap();
+        let seed = 42u64;
+        let gauss = Model::new_random_wout_mode(topo.clone(), seed, Meta::default(), WoutInit::Gauss);
+        let zero = Model::new_random_wout_mode(topo.clone(), seed, Meta::default(), WoutInit::Zero);
+        let small = Model::new_random_wout_mode(topo.clone(), seed, Meta::default(), WoutInit::Small);
+
+        // Pre-flag regression pin: the Gauss arm must reproduce the EXACT
+        // legacy expression — the `SALT_WOUT` salted stream, one
+        // `gauss()` draw per out-synapse, scaled by 1/sqrt(hidden_total)
+        // (bit-identical, replayed independently of the constructor).
+        let total = topo.hidden_total() as usize;
+        let std_out = 1.0 / (total as f32).sqrt();
+        let mut r = SplitMix64::new(salt(seed, SALT_WOUT));
+        for (i, w) in gauss.wout.iter().enumerate() {
+            let expected = r.gauss() * std_out;
+            assert_eq!(
+                w.to_bits(), expected.to_bits(),
+                "gauss wout[{i}] drifted off the pre-flag expression"
+            );
+        }
+
+        // zero: every WOUT element is the exact +0.0 (all-zero bits).
+        assert_eq!(zero.wout.len() as u64, topo.out_syn_count());
+        assert!(
+            zero.wout.iter().all(|&x| x.to_bits() == 0.0f32.to_bits()),
+            "zero mode must be bit-zero everywhere"
+        );
+        // small: bit-exactly the SAME draws scaled by 0.01 (one f32
+        // multiply after the gauss*std product), so every |value| stays
+        // within the gauss bound x 0.01 (+ an epsilon for the multiply's
+        // own rounding).
+        let gauss_max = gauss.wout.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        for (i, w) in small.wout.iter().enumerate() {
+            assert_eq!(
+                w.to_bits(),
+                (gauss.wout[i] * WOUT_SMALL_SCALE).to_bits(),
+                "small wout[{i}] is not the gauss draw x 0.01"
+            );
+            assert!(
+                w.abs() <= gauss_max * WOUT_SMALL_SCALE + 1e-9,
+                "small wout[{i}] {w} exceeds gauss bound {gauss_max} x 0.01"
+            );
+        }
+
+        // BIASES are NEVER affected: readout bias and hidden HBIAS stay at
+        // their all-zero fresh init on every path (bit-zero).
+        for (label, m) in [("gauss", &gauss), ("zero", &zero), ("small", &small)] {
+            assert!(
+                m.bias.iter().all(|&x| x.to_bits() == 0.0f32.to_bits()),
+                "{label}: readout bias must stay zero"
+            );
+            assert!(
+                m.hbias.iter().all(|&x| x.to_bits() == 0.0f32.to_bits()),
+                "{label}: hidden bias must stay zero"
+            );
+        }
+        // Only WOUT differs: the packed weights and FB buffers are
+        // bit-identical across the three modes (the zero mode consumes no
+        // wout-stream draws, so no other family's stream can shift).
+        assert_bits_eq(&gauss.weights, &zero.weights);
+        assert_bits_eq(&gauss.fb, &zero.fb);
+        assert_bits_eq(&zero.weights, &small.weights);
+        assert_bits_eq(&zero.fb, &small.fb);
     }
 
     #[test]

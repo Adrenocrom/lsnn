@@ -127,6 +127,7 @@ per-window RECENT drift line that re-baselines after every state reset.
 | `--reset-every K` | off | u32, windows | K >= 1 |
 | `--reset-jitter J` | off | u32, windows | J < K; requires `--reset-every` |
 | `--noise-std S` | 0.0 | f32 | finite >= 0 (0 = off, an accepted no-op) |
+| `--init-wout <mode>` | `gauss` | literal `gauss`/`zero`/`small` | fresh-model readout WOUT init: gauss = seeded random (unchanged), zero = all zeros, small = gauss × 0.01 |
 | `--learn-bias on\|off` | `off` | literal `on`/`off` | LEARN the per-hidden-neuron bias current I_bias (always applied; only learning is gated) |
 | `--steps-per-byte K` | 1 | u32, sim steps per input byte | 1..=16 and `K <= --window` (1 = off) |
 | `--state on\|off` | `on` | literal `on`/`off` | persist/restore the full network state with the model file |
@@ -219,6 +220,28 @@ Mechanism:
   streams share the same per-(step, neuron) noise sample (the field is per
   step, not per stream). S rides the same class as `--seed`: not persisted
   with the model file (a resumed run uses the CLI value).
+- `Readout init on-ramp` — `--init-wout <mode>` (train-only, default
+  `gauss`): **fresh-model readout init, to never reach the saturated-softmax
+  dead zone.** A fresh model's random WOUT (`gauss(0, 1/√hidden_total)` per
+  synapse) has large mass; multiplied over an entire hidden layer it
+  saturates the readout softmax, the per-class gradients collapse, and a
+  kp-off run never learns (measured runs t3/t3b/t3c/t3d/t3e: final losses
+  4.7–45 across `--eta-out` 0.008–0.10, WOUT free-walking/running away at
+  every rate — the eta-out axis is closed, the mass is the cause). The
+  modes: `gauss` = the exact pre-flag behaviour (same salted stream, same
+  draws, bit-identical for every seed); `zero` = WOUT initialized to all
+  zeros, so the readout integrator starts AT the softmax's linear regime
+  and saturation is never reached by construction; `small` = the same
+  deterministic gauss draws rescaled by 0.01 (a gentler on-ramp with the
+  same per-seed reproducibility). Recommended usage: `--init-wout zero`
+  with a small `--eta-out` — the t4 ladder run is `--adam on --kp off
+  --learn-bias off --eta 0.01 --eta-out 0.008 --init-wout zero --seed 42
+  --steps 3000`. The flag touches ONLY the readout WOUT on the
+  fresh-build path: the biases (readout BIAS, hidden HBIAS) are never
+  affected, a `--load`ed model keeps its file's WOUT, and the mode is not
+  persisted in the savefile (schedule-flag class, like `--noise-std`) —
+  the train banner states it per run (`init-wout: <mode> (fresh-model
+  readout init; gauss|zero|small)`).
 - `--learn-bias on|off` (P7 B3, train-only): **learnable hidden bias
   current I_bias** (ideas.md §3/§4 `Prevent Baseline Drift with Learnable
   Neuron Biases`). On continuous streams the slow adaptive-threshold state

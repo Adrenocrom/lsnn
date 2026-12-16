@@ -1,0 +1,64 @@
+# command: lsnn train --source corpus.txt --hidden 1024,1024 --window 64 --batch 1 --steps 1000 --adam on --kp on --eta 0.01 --eta-out 0.008 --seed 42 --save runs/t1.lsnn
+# started: 2026-12-16T10:01:50+01:00
+# git: 9edee73
+lsnn gpu: adapter NVIDIA GeForce RTX 5060 Ti (Vulkan)
+lsnn train
+adapter: NVIDIA GeForce RTX 5060 Ti (Vulkan)
+lsnn topology: in 256 → 1024 ⟷ 1024 → out 256 (synapses 4.7M, blocks 6)
+hyper: eta 0.01 eta_out 0.008 lambda 0.001 tau_a 2000 beta 0.07 alif 0.25 refrac 2 r_target 10 window 64 batch 1 seed 42
+source: corpus.txt (1357 bytes) save: runs/t1.lsnn
+state: cold
+noise: Gaussian current std 0 (train+burn-in windows; 0 = off)
+bias: I_bias always applied (learning off; learn gate --learn-bias)
+steps-per-byte: 1 (each input byte held 1 simulation steps; scored at the group boundary)
+optimizer: adam(β1 0.9, β2 0.999, eps 0.00000001) kp(0.001) (adam warm-restarts m=v=0 on load/save/load)
+win 1 loss 6.206 acc 0.125 drift L1 0.0006
+win 25 loss 4.417 acc 0.016 drift L1 0.0022
+win 50 loss 4.866 acc 0.062 drift L1 0.0003
+win 75 loss 4.944 acc 0.031 drift L1 0.0001
+win 100 loss 4.746 acc 0.047 drift L1 0.0001
+win 125 loss 3.894 acc 0.031 drift L1 0.0018
+win 150 loss 3.196 acc 0.172 drift L1 0.0022
+win 175 loss 2.844 acc 0.188 drift L1 0.0019
+win 200 loss 3.094 acc 0.172 drift L1 0.0017
+win 225 loss 3.017 acc 0.156 drift L1 0.0020
+win 250 loss 3.042 acc 0.188 drift L1 0.0021
+win 275 loss 3.109 acc 0.141 drift L1 0.0022
+win 300 loss 3.093 acc 0.172 drift L1 0.0021
+win 325 loss 3.074 acc 0.172 drift L1 0.0021
+win 350 loss 3.140 acc 0.141 drift L1 0.0016
+win 375 loss 3.056 acc 0.141 drift L1 0.0015
+win 400 loss 3.177 acc 0.094 drift L1 0.0017
+win 425 loss 2.790 acc 0.203 drift L1 0.0017
+win 450 loss 2.949 acc 0.156 drift L1 0.0016
+win 475 loss 2.957 acc 0.156 drift L1 0.0015
+win 500 loss 2.992 acc 0.141 drift L1 0.0015
+win 525 loss 3.031 acc 0.141 drift L1 0.0016
+win 550 loss 3.245 acc 0.125 drift L1 0.0015
+win 575 loss 2.998 acc 0.172 drift L1 0.0015
+win 600 loss 3.027 acc 0.188 drift L1 0.0015
+win 625 loss 3.022 acc 0.141 drift L1 0.0014
+win 650 loss 3.008 acc 0.141 drift L1 0.0015
+win 675 loss 2.885 acc 0.156 drift L1 0.0014
+win 700 loss 2.956 acc 0.172 drift L1 0.0014
+win 725 loss 2.991 acc 0.156 drift L1 0.0014
+win 750 loss 3.140 acc 0.125 drift L1 0.0014
+win 775 loss 3.049 acc 0.141 drift L1 0.0014
+win 800 loss 3.049 acc 0.141 drift L1 0.0013
+win 825 loss 3.157 acc 0.141 drift L1 0.0014
+win 850 loss 2.911 acc 0.172 drift L1 0.0014
+win 875 loss 2.968 acc 0.156 drift L1 0.0014
+win 900 loss 3.036 acc 0.172 drift L1 0.0013
+win 925 loss 2.884 acc 0.156 drift L1 0.0013
+win 950 loss 2.983 acc 0.172 drift L1 0.0013
+win 975 loss 3.042 acc 0.141 drift L1 0.0013
+win 1000 loss 3.053 acc 0.156 drift L1 0.0014
+train done: windows 1000 bytes 64000 final loss 3.240 final acc 0.144
+repeat-baseline acc 0.158 (always predicting the corpus majority byte)
+init drift (vs pinned init, ideas.md readout-dominance check):
+init drift W: l1 69038.9062 rel_l1 0.2473
+init drift WOUT: l1 9364.2188 rel_l1 1.0123
+init drift BIAS: l1 174.4896 rel_l1 n/a
+init drift HBIAS: l1 0.0000 rel_l1 n/a
+verdict: recurrent W moved substantially off init (W rel_l1 0.2473)
+model saved: runs/t1.lsnn (steps_trained 64000)

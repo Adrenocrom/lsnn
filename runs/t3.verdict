@@ -1,0 +1,6 @@
+STALLED
+# finished: 2026-12-16T10:43:15+01:00
+final loss: 30.712
+final acc: 0.065
+sustained loss_hits: 0/6 (loss < 2.7 over last 6 evals)
+sustained acc_hits: 0/6 (acc > 0.20 over last 6 evals)

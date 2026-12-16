@@ -1,0 +1,7 @@
+PASS
+# finished: 2026-12-16T10:12:46+01:00
+final loss: 3.258
+final acc: 0.142
+t1 baseline: loss 3.240 / acc 0.144
+delta loss: 0.018 (gate <= 0.15)
+delta acc: 0.002 (gate <= 0.03)

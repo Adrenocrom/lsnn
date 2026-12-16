@@ -1,0 +1,7 @@
+# command: lsnn train --source corpus.txt --hidden 1024,1024 --window 64 --batch 1 --steps 3000 --adam on --kp off --learn-bias off --eta 0.01 --eta-out 0.05 --autosave-k 250 --seed 42 --save runs/t3.lsnn
+# started: 2026-12-16T10:30:19+01:00
+# git: 9edee73
+error: --autosave-k is not valid in train mode (accepted: --source, --hidden, --batch, --window, --steps, --eta, --eta-out, --lambda-reg, --tau-a, --beta, --alif-fraction, --refrac, --r-target, --fb-scale, --seed, --load, --save, --allow-big, --state, --burn-in, --reset-every, --reset-jitter, --noise-std, --learn-bias, --steps-per-byte, --adam, --adam-beta1, --adam-beta2, --adam-eps, --kp, --kp-decay)
+
+usage: lsnn <MODE> [FLAGS]        modes: train, run, chat, generate
+try `lsnn --help` for the full flag table

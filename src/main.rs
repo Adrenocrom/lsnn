@@ -30,6 +30,7 @@ mod textgen;
 
 use chat::ChatCfg;
 use run::RunCfg;
+use savefile::WoutInit;
 use std::path::PathBuf;
 use textgen::GenCfg;
 use train::TrainCfg;
@@ -100,6 +101,7 @@ accepted set is a usage error, exit 2):
                          masking; deterministic per --seed + window index)
                          (default 0.0 = off; --noise-std 0 is an accepted
                          no-op) (train only)
+  --init-wout <mode>     fresh-readout init: gauss|zero|small (train only, default gauss)
   --learn-bias on|off    LEARN the per-hidden-neuron bias current I_bias
                          (ideas.md: move the baseline excitability OUT of
                          the volatile adaptive-threshold state into model
@@ -210,7 +212,8 @@ const TRAIN_FLAGS: &[&str] = &[
     "--eta-out", "--lambda-reg", "--tau-a", "--beta", "--alif-fraction",
     "--refrac", "--r-target", "--fb-scale", "--seed", "--load", "--save",
     "--autosave-k", "--allow-big", "--state", "--burn-in", "--reset-every",
-    "--reset-jitter", "--noise-std", "--learn-bias", "--steps-per-byte",
+    "--reset-jitter", "--noise-std", "--init-wout", "--learn-bias",
+    "--steps-per-byte",
     "--adam", "--adam-beta1", "--adam-beta2", "--adam-eps", "--kp",
     "--kp-decay",
 ];
@@ -233,7 +236,8 @@ const KNOWN_FLAGS: &[&str] = &[
     "--alif-fraction", "--refrac", "--r-target", "--fb-scale", "--seed",
     "--load", "--save", "--autosave-k", "--len", "--temperature", "--prompt",
     "--learn", "--state", "--burn-in", "--reset-every", "--reset-jitter",
-    "--noise-std", "--learn-bias", "--steps-per-byte", "--adam",
+    "--noise-std", "--init-wout", "--learn-bias", "--steps-per-byte",
+    "--adam",
     "--adam-beta1", "--adam-beta2", "--adam-eps", "--kp", "--kp-decay",
 ];
 
@@ -433,6 +437,7 @@ fn dispatch(cfg: Cfg) -> Result<(), String> {
                 reset_every: f.reset_every,
                 reset_jitter: f.reset_jitter,
                 noise_std: f.noise_std,
+                init_wout: f.init_wout,
                 learn_bias: f.learn_bias,
                 steps_per_byte: f.steps_per_byte,
                 optim: gpu::OptimCfg {
@@ -604,6 +609,16 @@ struct Flags {
     /// ALWAYS exists and is ALWAYS applied (zeros ⇒ the bit-exact pre-B3
     /// run); only LEARNING it is gated. Default off (bit-identical legacy).
     learn_bias: bool,
+    /// `--init-wout <mode>` (train, default Gauss): fresh-model READOUT
+    /// WOUT init — `gauss` keeps the seeded random init (BIT-IDENTICAL to
+    /// the pre-flag default), `zero` starts the readout at all zeros (the
+    /// saturated-softmax on-ramp: the dead zone is never reached by
+    /// construction), `small` rescales the SAME gauss draws by 0.01.
+    /// Fresh-init only (a loaded model keeps its file's WOUT) and NEVER
+    /// persisted (schedule-flag class, like `--noise-std`). BIASES are
+    /// never affected. Unknown values are a parse error listing the
+    /// choices (`--noise-std`-class flag, train-only).
+    init_wout: WoutInit,
     /// Part 2 (2.3) `--steps-per-byte K` (default 1 = OFF, the pre-2.3
     /// engine): a fed byte occupies K simulation steps — K−1 Frozen (held)
     /// steps + 1 scored group-boundary step. Train-schedule flag class
@@ -677,6 +692,9 @@ impl Default for Flags {
             // exists + applies; zeros keep the trajectory bit-identical to
             // the pre-B3 engine).
             learn_bias: false,
+            // --init-wout default gauss = the exact pre-flag gauss draw
+            // (bit-identical fresh init for every seed).
+            init_wout: WoutInit::Gauss,
             // Part 2 (2.3): K steps per byte OFF by default (1 = the exact
             // pre-2.3 engine — one scored step per byte, one engine call
             // per window, bit-identical command streams on every path).
@@ -781,6 +799,23 @@ fn parse_flags(argv: &[String], mode: Mode) -> Result<Flags, FlagError> {
                 f.reset_jitter = Some(num_u32(key, &take_val(&mut i, key)?)?)
             }
             "--noise-std" => f.noise_std = num_f32(key, &take_val(&mut i, key)?)?,
+            // --init-wout <mode>: fresh-readout init (train-only). Unknown
+            // values are a parse error listing the choices (the exact
+            // house message shape of the --adam/--kp on|off arms).
+            "--init-wout" => {
+                let v = take_val(&mut i, key)?;
+                f.init_wout = match v.as_str() {
+                    "gauss" => WoutInit::Gauss,
+                    "zero" => WoutInit::Zero,
+                    "small" => WoutInit::Small,
+                    other => {
+                        return Err(format!(
+                            "--init-wout expects gauss|zero|small, got '{other}'"
+                        )
+                        .into())
+                    }
+                }
+            }
             "--steps-per-byte" => {
                 f.steps_per_byte = num_u32(key, &take_val(&mut i, key)?)?
             }

@@ -1,0 +1,156 @@
+# command: lsnn train --source corpus.txt --hidden 1024,1024 --window 64 --batch 1 --steps 3000 --adam on --kp off --learn-bias off --eta 0.01 --eta-out 0.025 --autosave-k 250 --seed 42 --save runs/t3e.lsnn
+# started: 2026-12-16T13:45:50+01:00
+# git: 5e0d694
+lsnn gpu: adapter NVIDIA GeForce RTX 5060 Ti (Vulkan)
+lsnn train
+adapter: NVIDIA GeForce RTX 5060 Ti (Vulkan)
+lsnn topology: in 256 → 1024 ⟷ 1024 → out 256 (synapses 4.7M, blocks 6)
+hyper: eta 0.01 eta_out 0.025 lambda 0.001 tau_a 2000 beta 0.07 alif 0.25 refrac 2 r_target 10 window 64 batch 1 seed 42
+source: corpus.txt (1357 bytes) save: runs/t3e.lsnn
+state: cold
+noise: Gaussian current std 0 (train+burn-in windows; 0 = off)
+bias: I_bias always applied (learning off; learn gate --learn-bias)
+steps-per-byte: 1 (each input byte held 1 simulation steps; scored at the group boundary)
+optimizer: adam(β1 0.9, β2 0.999, eps 0.00000001) (adam warm-restarts m=v=0 on load/save/load)
+win 1 loss 9.062 acc 0.094 drift L1 0.0008
+win 25 loss 16.467 acc 0.062 drift L1 0.0011
+win 50 loss 17.701 acc 0.016 drift L1 0.0001
+win 75 loss 15.728 acc 0.047 drift L1 0.0001
+win 100 loss 19.662 acc 0.078 drift L1 0.0001
+win 125 loss 20.490 acc 0.047 drift L1 0.0001
+win 150 loss 17.230 acc 0.078 drift L1 0.0001
+win 175 loss 16.362 acc 0.047 drift L1 0.0001
+win 200 loss 15.169 acc 0.047 drift L1 0.0001
+win 225 loss 16.661 acc 0.047 drift L1 0.0001
+win 250 loss 15.142 acc 0.109 drift L1 0.0001
+autosave: runs/t3e.lsnn (win 250, steps_trained 16000)
+win 275 loss 14.291 acc 0.062 drift L1 0.0001
+win 300 loss 16.093 acc 0.078 drift L1 0.0001
+win 325 loss 14.629 acc 0.047 drift L1 0.0001
+win 350 loss 16.055 acc 0.000 drift L1 0.0001
+win 375 loss 16.259 acc 0.031 drift L1 0.0001
+win 400 loss 19.619 acc 0.062 drift L1 0.0001
+win 425 loss 11.882 acc 0.094 drift L1 0.0001
+win 450 loss 11.316 acc 0.062 drift L1 0.0001
+win 475 loss 20.275 acc 0.109 drift L1 0.0001
+win 500 loss 12.971 acc 0.078 drift L1 0.0001
+autosave: runs/t3e.lsnn (win 500, steps_trained 32000)
+win 525 loss 18.280 acc 0.047 drift L1 0.0001
+win 550 loss 19.371 acc 0.078 drift L1 0.0001
+win 575 loss 17.192 acc 0.047 drift L1 0.0001
+win 600 loss 14.376 acc 0.156 drift L1 0.0001
+win 625 loss 14.711 acc 0.016 drift L1 0.0001
+win 650 loss 13.647 acc 0.109 drift L1 0.0001
+win 675 loss 16.267 acc 0.062 drift L1 0.0001
+win 700 loss 15.219 acc 0.094 drift L1 0.0001
+win 725 loss 12.527 acc 0.094 drift L1 0.0001
+win 750 loss 15.445 acc 0.094 drift L1 0.0001
+autosave: runs/t3e.lsnn (win 750, steps_trained 48000)
+win 775 loss 16.814 acc 0.062 drift L1 0.0001
+win 800 loss 17.256 acc 0.078 drift L1 0.0001
+win 825 loss 19.458 acc 0.031 drift L1 0.0001
+win 850 loss 14.648 acc 0.078 drift L1 0.0001
+win 875 loss 15.375 acc 0.047 drift L1 0.0001
+win 900 loss 15.530 acc 0.062 drift L1 0.0001
+win 925 loss 18.067 acc 0.047 drift L1 0.0000
+win 950 loss 15.606 acc 0.062 drift L1 0.0001
+win 975 loss 14.231 acc 0.062 drift L1 0.0001
+win 1000 loss 16.648 acc 0.062 drift L1 0.0000
+autosave: runs/t3e.lsnn (win 1000, steps_trained 64000)
+win 1025 loss 13.989 acc 0.062 drift L1 0.0000
+win 1050 loss 14.315 acc 0.062 drift L1 0.0000
+win 1075 loss 19.241 acc 0.016 drift L1 0.0000
+win 1100 loss 14.145 acc 0.047 drift L1 0.0001
+win 1125 loss 15.982 acc 0.094 drift L1 0.0000
+win 1150 loss 13.188 acc 0.062 drift L1 0.0000
+win 1175 loss 14.480 acc 0.078 drift L1 0.0000
+win 1200 loss 14.194 acc 0.047 drift L1 0.0000
+win 1225 loss 16.695 acc 0.078 drift L1 0.0001
+win 1250 loss 15.879 acc 0.078 drift L1 0.0001
+autosave: runs/t3e.lsnn (win 1250, steps_trained 80000)
+win 1275 loss 17.572 acc 0.047 drift L1 0.0000
+win 1300 loss 18.286 acc 0.047 drift L1 0.0001
+win 1325 loss 15.501 acc 0.047 drift L1 0.0000
+win 1350 loss 20.870 acc 0.047 drift L1 0.0001
+win 1375 loss 15.756 acc 0.062 drift L1 0.0000
+win 1400 loss 12.669 acc 0.125 drift L1 0.0000
+win 1425 loss 15.260 acc 0.062 drift L1 0.0000
+win 1450 loss 16.638 acc 0.078 drift L1 0.0000
+win 1475 loss 13.874 acc 0.078 drift L1 0.0000
+win 1500 loss 20.649 acc 0.094 drift L1 0.0000
+autosave: runs/t3e.lsnn (win 1500, steps_trained 96000)
+win 1525 loss 17.483 acc 0.078 drift L1 0.0000
+win 1550 loss 15.562 acc 0.047 drift L1 0.0000
+win 1575 loss 13.092 acc 0.078 drift L1 0.0000
+win 1600 loss 11.647 acc 0.031 drift L1 0.0000
+win 1625 loss 16.143 acc 0.094 drift L1 0.0000
+win 1650 loss 12.307 acc 0.031 drift L1 0.0001
+win 1675 loss 16.365 acc 0.047 drift L1 0.0001
+win 1700 loss 14.706 acc 0.062 drift L1 0.0000
+win 1725 loss 15.134 acc 0.094 drift L1 0.0001
+win 1750 loss 15.698 acc 0.094 drift L1 0.0000
+autosave: runs/t3e.lsnn (win 1750, steps_trained 112000)
+win 1775 loss 13.269 acc 0.094 drift L1 0.0001
+win 1800 loss 14.003 acc 0.062 drift L1 0.0000
+win 1825 loss 21.644 acc 0.031 drift L1 0.0000
+win 1850 loss 14.703 acc 0.047 drift L1 0.0000
+win 1875 loss 14.564 acc 0.047 drift L1 0.0000
+win 1900 loss 12.734 acc 0.062 drift L1 0.0000
+win 1925 loss 15.927 acc 0.078 drift L1 0.0000
+win 1950 loss 10.926 acc 0.109 drift L1 0.0000
+win 1975 loss 14.092 acc 0.094 drift L1 0.0000
+win 2000 loss 14.485 acc 0.062 drift L1 0.0000
+autosave: runs/t3e.lsnn (win 2000, steps_trained 128000)
+win 2025 loss 16.302 acc 0.094 drift L1 0.0000
+win 2050 loss 12.997 acc 0.047 drift L1 0.0000
+win 2075 loss 18.306 acc 0.078 drift L1 0.0000
+win 2100 loss 15.997 acc 0.109 drift L1 0.0000
+win 2125 loss 13.502 acc 0.094 drift L1 0.0000
+win 2150 loss 15.215 acc 0.078 drift L1 0.0000
+win 2175 loss 13.617 acc 0.078 drift L1 0.0000
+win 2200 loss 19.784 acc 0.062 drift L1 0.0000
+win 2225 loss 21.538 acc 0.047 drift L1 0.0000
+win 2250 loss 19.366 acc 0.047 drift L1 0.0000
+autosave: runs/t3e.lsnn (win 2250, steps_trained 144000)
+win 2275 loss 16.142 acc 0.047 drift L1 0.0000
+win 2300 loss 16.840 acc 0.109 drift L1 0.0000
+win 2325 loss 15.948 acc 0.078 drift L1 0.0000
+win 2350 loss 14.279 acc 0.047 drift L1 0.0000
+win 2375 loss 15.443 acc 0.078 drift L1 0.0000
+win 2400 loss 11.879 acc 0.062 drift L1 0.0000
+win 2425 loss 16.857 acc 0.031 drift L1 0.0000
+win 2450 loss 15.330 acc 0.062 drift L1 0.0000
+win 2475 loss 18.917 acc 0.062 drift L1 0.0000
+win 2500 loss 21.756 acc 0.031 drift L1 0.0000
+autosave: runs/t3e.lsnn (win 2500, steps_trained 160000)
+win 2525 loss 17.780 acc 0.047 drift L1 0.0000
+win 2550 loss 15.355 acc 0.016 drift L1 0.0000
+win 2575 loss 16.542 acc 0.031 drift L1 0.0000
+win 2600 loss 15.093 acc 0.062 drift L1 0.0000
+win 2625 loss 19.891 acc 0.078 drift L1 0.0000
+win 2650 loss 16.348 acc 0.062 drift L1 0.0000
+win 2675 loss 15.785 acc 0.047 drift L1 0.0000
+win 2700 loss 14.380 acc 0.078 drift L1 0.0000
+win 2725 loss 15.627 acc 0.031 drift L1 0.0000
+win 2750 loss 18.515 acc 0.047 drift L1 0.0000
+autosave: runs/t3e.lsnn (win 2750, steps_trained 176000)
+win 2775 loss 15.342 acc 0.047 drift L1 0.0000
+win 2800 loss 13.636 acc 0.188 drift L1 0.0000
+win 2825 loss 15.817 acc 0.125 drift L1 0.0000
+win 2850 loss 18.282 acc 0.047 drift L1 0.0000
+win 2875 loss 12.020 acc 0.062 drift L1 0.0000
+win 2900 loss 17.109 acc 0.062 drift L1 0.0000
+win 2925 loss 20.547 acc 0.000 drift L1 0.0000
+win 2950 loss 16.704 acc 0.078 drift L1 0.0000
+win 2975 loss 13.615 acc 0.125 drift L1 0.0000
+win 3000 loss 15.155 acc 0.125 drift L1 0.0000
+autosave: runs/t3e.lsnn (win 3000, steps_trained 192000)
+train done: windows 3000 bytes 192000 final loss 15.804 final acc 0.068
+repeat-baseline acc 0.158 (always predicting the corpus majority byte)
+init drift (vs pinned init, ideas.md readout-dominance check):
+init drift W: l1 8888.5371 rel_l1 0.0318
+init drift WOUT: l1 6034.4307 rel_l1 0.6523
+init drift BIAS: l1 7.4210 rel_l1 n/a
+init drift HBIAS: l1 0.0000 rel_l1 n/a
+verdict: weak-to-moderate recurrent drift (W rel_l1 0.0318, inside ideas.md's 1-5% reservoir band)
+model saved: runs/t3e.lsnn (steps_trained 192000)

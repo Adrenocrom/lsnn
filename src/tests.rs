@@ -929,3 +929,65 @@ fn p33_optimizer_flags_governance() {
         assert!(crate::mode_flagset(Mode::Run).contains(&name));
     }
 }
+
+// ---- --init-wout (train-only fresh-readout init) --------------------------
+
+#[test]
+fn init_wout_parse_default_values_and_governance() {
+    // Default: gauss (the bit-identical legacy WOUT draw).
+    let f = parse_ok(&[]);
+    assert_eq!(f.init_wout, crate::WoutInit::Gauss);
+    // All three values parse.
+    let f = parse_ok(&["--init-wout", "gauss"]);
+    assert_eq!(f.init_wout, crate::WoutInit::Gauss);
+    let f = parse_ok(&["--init-wout", "zero"]);
+    assert_eq!(f.init_wout, crate::WoutInit::Zero);
+    let f = parse_ok(&["--init-wout", "small"]);
+    assert_eq!(f.init_wout, crate::WoutInit::Small);
+    // Unknown value: parse error listing the choices (house message shape
+    // of the --adam/--kp on|off arms).
+    assert_eq!(
+        parse_err(&["--init-wout", "tiny"]),
+        "--init-wout expects gauss|zero|small, got 'tiny'"
+    );
+    assert_eq!(
+        parse_err(&["--init-wout", ""]),
+        "--init-wout expects gauss|zero|small, got ''"
+    );
+    // Missing value is the generic take_val error.
+    assert!(parse_err(&["--init-wout"]).contains("flag --init-wout needs a value"));
+
+    // Train-only: run/chat/generate governance-reject it (chat rides run's
+    // slice; all three messages carry the standard accepted-list shape).
+    for (mode, name) in [
+        (Mode::Run, "run"),
+        (Mode::Chat, "chat"),
+        (Mode::Generate, "generate"),
+    ] {
+        let e = mode_err(mode, &["--init-wout", "zero"]);
+        assert!(
+            e.starts_with(&format!("--init-wout is not valid in {name} mode")),
+            "--init-wout must be a governance error in {name} mode: {e}"
+        );
+        // The accepted list names the OTHER flags (and never this one).
+        assert!(e.contains("(accepted: "), "{e}");
+        assert!(!e.contains("--init-wout, --init-wout"), "{e}");
+    }
+    // Train accepts it (value pinned above); the flag is known + in the
+    // train set only.
+    assert!(crate::KNOWN_FLAGS.contains(&"--init-wout"));
+    assert!(crate::mode_flagset(Mode::Train).contains(&"--init-wout"));
+    assert!(!crate::mode_flagset(Mode::Run).contains(&"--init-wout"));
+    assert!(!crate::mode_flagset(Mode::Generate).contains(&"--init-wout"));
+
+    // The --help flag table documents the flag (one row, same column style).
+    let usage = crate::USAGE;
+    assert!(
+        usage.contains("--init-wout <mode>"),
+        "usage must document --init-wout:\n{usage}"
+    );
+    assert!(
+        usage.contains("gauss|zero|small"),
+        "usage must list the three init modes:\n{usage}"
+    );
+}

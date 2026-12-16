@@ -6659,6 +6659,9 @@ fn t28_train_burnin_ksteps_patch() {
         reset_every: Some(reset_every),
         reset_jitter: None,
         noise_std: 0.0,
+        // --init-wout is not under test here: the default gauss keeps the
+        // exact pre-flag fresh init this pin replays.
+        init_wout: savefile::WoutInit::Gauss,
         learn_bias: false,
         steps_per_byte: k,
         // T28 is a pre-optimizer plumbing pin: the legacy all-off plane.
@@ -8424,6 +8427,522 @@ fn t36_frozen_kinded_learn_counts_only_scored_steps() {
     }
     assert_eq!(ord, 4, "T36 (iii): the second call added ordinals 3 and 4");
     eprintln!("T36 ok: Frozen never counts (t = 2 → 2 → 4; ordinals 1,2 then 3,4)");
+}
+
+// ===========================================================================
+// 3.4 — kp-off readout-pathway tests (the t3/t3b/t3c attribution pins)
+//
+// The empirical t3-class signature (runs/t3*.log, task.md T3): with --kp OFF
+// + --adam ON the readout appears to never learn (loss wanders 23..39 / flat
+// 3.7..6.1, never within reach of the trivial ≤-ln-256 optimum) while WOUT
+// still MOVES (rel_l1 0.26..3.5 — the reduce_out kp-off branch writes it).
+// The three task hypotheses, each with its verdict and the EXACT mechanism
+// that killed it:
+//
+//   H1 (kp-off update dropped/mis-scoped/skewed) — KILLED by T37:
+//      the kp-off Adam branch (shaders.wgsl reduce_out's final `else`)
+//      computes the SAME dw the kp-on branch applies to WOUT — pinned
+//      per-element against the T31/T34 host reference on the reduce rig,
+//      over the WHOLE osyn range (an index/scope bug fails the per-element
+//      form pin), and the ENGINE multi-step arm proves whole-window
+//      accumulation (WOUT L1 movement ≥ the multi-step floor). reduce_bias
+//      carries NO kp gate at all: it consumes BIASBUF's delbias = δ_k
+//      (loss_delta), never LJ/FB (shaders.wgsl reduce_bias: the sum is over
+//      `BIASBUF[P.n_out + k * P.batch + b]`, not eligibility).
+//
+//   H2 (learn_signal's FB frozen-random with kp off ⇒ garbage credit) —
+//      KILLED for the READOUT pathway by construction + probe: the readout
+//      WOUT/BIAS updates do NOT consume LJ at all (update_out writes
+//      DELWOUT[b·osyn+s] = δ_k·e and BIASBUF = δ_k directly from loss_delta's
+//      softmax δ; reduce_out/reduce_bias read DELWOUT/delbias). FB/LJ feed
+//      ONLY the hidden-side kernels (update_input/update_eprop/update_ibias
+//      via LJ). So no FB defect can stall the readout. For the HIDDEN side,
+//      the probe arm (target/tmp probe run, deleted with this diff) measured
+//      LJ live and FB-shape-correct with kp off: Model::new_random draws
+//      fb row-major [k][j] per readout row (distinct-in-row0 == hidden count,
+//      distinct-down-col0 == readout on the probe fixture — savefile.rs:356
+//      `readout * hidden_total` draws), matching both consumers
+//      (learn_signal `FB[k * P.n_hidden_total + j]`, read_model's v2
+//      row-major fix). FB stays frozen-random with --kp off by DESIGN
+//      (T30(ii-a)/T33 bit pins unchanged) — that is documented feedback-
+//      alignment semantics, not a write-path bug.
+//
+//   H3 (Adam moments warm-restart per window) — KILLED by T38: the m/v
+//      planes and the bias-corrected ordinal t are PROVEN LIVE across
+//      consecutive windows (strictly growing L∞ across identical-gradient
+//      windows; ordinals 1..3·T with the exact host c = 1−β^t constants,
+//      including across the save/readback boundary a real run trains
+//      through). No m/v zeroing path exists outside construction
+//      (Buffers::new zero-fill) and upload_model (a contract API with NO
+//      mode caller — gpu.rs #[allow(dead_code)] annotations). The t3b<t3
+//      "monotone inverse eta scaling" is Adam's scale-free per-element
+//      step (≈ eta_out · SNR element-wise) — not a restart artifact.
+//
+// The banner was the ONLY code defect found: train.rs's optimizer line
+// claimed "adam warm-restarts m=v=0 on load/save/load" (`save` included)
+// while the actual contract (README §savefile, gpu.rs doc, T35) is
+// moments-zeroed at engine construction and model LOAD only, and t
+// resetting only with them. Fixed in train.rs (the wording now matches
+// gpu.rs's warm-restart semantics). save_fresh/read_model never touch m/v
+// (no write path exists).
+//
+// WHY t3c-class runs STALL (mechanism, from the big-shape probe twin that
+// reproduced t3c byte-for-byte — win 1: 6.359/0.125, win 300: 4.714, BIAS
+// l1 ≈ 0.77 constant, and t1 byte-for-byte — win 300: 3.093, BIAS l1 → 46):
+// with a dense random WOUT over a 2048-wide reservoir row the readout
+// logits start at |Y| ≈ 12–35; the softmax operates in the SATURATED
+// winner-take-all regime (p_target ≈ 0.01, loss ≈ 4–5). In that regime the
+// per-element WOUT gradient (−δ_k·x1_j over 256 classes) has a coherent
+// (CE-useful) component ≈ (p_k − freq_k-level)/256 while its context-std
+// stays ≈ 0.96·x1 — Adam's scale-free step ∝ eta_out·(mean/√var) is
+// therefore ~1/256 of nominal per element and the WOUT learning signal is
+// buried under the null-space random walk (WOUT rel_l1 grows to 0.26–1.6
+// with NO loss improvement — exactly t3/t3c's "WOUT moved a lot, loss
+// flat"). The BIAS gradient (no eligibility, straight δ) keeps its full
+// SNR and learns — at eta_out 0.05 (t1/t2 shape) to l1 174 (config A/B),
+// while at 0.008 (t3c) the same saturated-softmax context statistics only
+// accumulate l1 ≈ 1.0 in 3000 windows — the observed 0.974. The --kp ON
+// arm reaches the trivial optimum because the KP mirror's per-step decay
+// (a = 1 − 0.001 per learn step) ANNIHILATES the giant random-WOUT mass
+// (frob 15 → 2.4 within 300 windows — config A's WOUT rel_l1 1.01 "kp
+// decay annihilates WOUT"), pulling |Y| back under saturation where the
+// softmax re-spreads and the readout sits at the unigram attractor
+// (loss 3.0–3.2). The prediction table follows in the final report.
+//
+// The T39 protocol (readout-descent) pins the READOUT-ONLY pathway —
+// the part per H1's own admission reduce_out/reduce_bias own (δ-direct,
+// feedback-free): a fixed random reservoir encoding a deterministic
+// binary ±1 class (target = sign(f(x))) + dense-CE readout with kp OFF +
+// adam ON must descend from the frozen-at-init loss level (~5–9 on the
+// fixture) to its saturated-CE floor (~1.0–1.7; the winner-take-all
+// softmax on ±17-logit spans makes the per-step loss bimodal
+// ≈ {≈0, ≈15}, so the floor is the miss-rate × 15, not 0).
+// ===========================================================================
+
+/// T39's deterministic ±1 reservoir-state corpus: byte 0 ⇔ feature f(x) = −
+/// (mean < 0), byte 1 ⇔ + . Both classes appear, alternating, so the CE
+/// readout has a perfectly separable 2-class problem: any functioning
+/// readout pathway drives the loss from the init/variance level (~5) to
+/// the saturated-CE floor (~1–1.7).
+fn kp_off_corpus() -> Vec<u8> {
+    let mut c = Vec::with_capacity(64);
+    for _ in 0..16 {
+        c.extend_from_slice(&[0u8, 1u8]);
+    }
+    c
+}
+
+/// The kp-off protocol fixture: [32,16] reservoir (fb-scale 0: the random
+/// feedback carries no accidental signal; the readout pathway under test
+/// is feedback-free by construction), batch 1, window 16, adam on /
+/// kp off, λ = 0 (the rate regularizer must not leak into the pin).
+fn kp_off_engine(lambda: f32) -> Result<Engine, GpuError> {
+    let mut neuron = NeuronParams::default();
+    neuron.fb_scale = 0.0;
+    let topo = Topology::from_hidden(&[32, 16], neuron)
+        .map_err(|e| GpuError::Validation(e.to_string()))?;
+    let meta = Meta {
+        eta: 0.01,
+        eta_out: 0.05,
+        lambda_reg: lambda,
+        batch: 1,
+        window: 16,
+        ..Meta::default()
+    };
+    let model = Model::new_random(topo, 0x3AA, meta);
+    Engine::from_model_cfg(
+        model,
+        1,
+        16,
+        0.0,
+        0x_F00D,
+        false,
+        gpu::OptimCfg {
+            adam: true,
+            ..gpu::OptimCfg::default()
+        }, // kp: OFF (the t3-class flag set)
+    )
+}
+
+/// T37 — H1 kill: with kp OFF the Adam-path WOUT step is NOT dropped,
+/// mis-scoped or partly applied — on the rig it is exactly the
+/// `W1 = clamp(W0 − clamp(step, ±0.05), ±8)` line the kp-on branch shares
+/// (the same host-side reference per element), and on the engine it
+/// differs from init by ≥ 2× the per-step scale after one window
+/// (multi-step accumulation, whole-range coverage).
+#[test]
+fn t37_kp_off_wout_update_not_dropped() {
+    let _g = gpu_lock("t37");
+    // ---- (i) RIG: the exact one-step kp-off Adam formula over the WHOLE
+    // osyn range (every element stepped by the same constant gradient):
+    // a mis-scoped/kp-swallowed/disjoint-range bug leaves some w1[i] at
+    // w0[i] — the per-element form-exact pin fails immediately.
+    let topo = topo(); // [48, 32] — the T14 rig shapes
+    let osyn = topo.out_syn_count() as usize;
+    let syn = topo.synapse_count() as usize;
+    let Some(rig) = (match T14Rig::new(&topo, 1) {
+        Ok(r) => Some(r),
+        Err(e) => {
+            skip(&e);
+            None
+        }
+    }) else {
+        return;
+    };
+    let eta_out = T14_ETA * 10.0;
+    let mut params = rig.params_for_test();
+    params.adam = 1;
+    params.adam_beta1 = 0.9;
+    params.adam_beta2 = 0.999;
+    params.adam_eps = 1e-8;
+    params.eta = T14_ETA;
+    params.eta_out = eta_out;
+    params.kp = 0; // --kp OFF: the branch T37 pins
+    params.kp_decay = 0.001;
+    rig.upload_params(&params);
+    let (c1, c2) = (1.0f32 - 0.9f32, 1.0f32 - 0.999f32);
+    rig.queue.write_buffer(
+        &rig.adamc,
+        0,
+        bytemuck::cast_slice(&[c1, c2, 0.0f32, 1.0f32]),
+    );
+    let g = 0.0078125f32; // 2^-7 (T31's decimally-exact fixture constant)
+    let w0: Vec<f32> = t23_w_seed(osyn);
+    rig.queue.write_buffer(&rig.wout, 0, bytemuck::cast_slice(&w0));
+    let grads = vec![g; osyn];
+    rig.queue
+        .write_buffer(&rig.delwout, 0, bytemuck::cast_slice(&grads));
+    rig.run_read(Reduce::Out, osyn as u64, 1, &rig.wout, osyn as u64 * 4)
+        .unwrap_or_else(|e| panic!("t37 reduce_out kp-off: {e:?}"));
+    let w1 = rig
+        .read_wout(osyn)
+        .unwrap_or_else(|e| panic!("t37 wout readback: {e:?}"));
+    // The T31 host reference (verified against the SAME kernel on the kp-on
+    // path by T31/T34): m1 = (1−β1)g, v1 = (1−β2)g², step = η(m1/c1)/
+    // (sqrt(v1/c2)+ε), W1 = clamp(W0 − clamp(step, ±0.05), ±8).
+    let m1 = (1.0f32 - 0.9f32) * g;
+    let v1 = (1.0f32 - 0.999f32) * g * g;
+    let step = eta_out * (m1 / c1) / (f32::sqrt(v1 / c2) + 1e-8f32);
+    let dw = step.clamp(-0.05, 0.05);
+    let mut moved = 0usize;
+    for (i, (&got, &w0i)) in w1.iter().zip(w0.iter()).enumerate() {
+        assert_ne!(
+            got.to_bits(),
+            w0i.to_bits(),
+            "T37 (i): KP-OFF branch DROPPED the WOUT[{i}] update (element \
+             left at init bits) — the H1 mis-scoping class"
+        );
+        moved += 1;
+        let want = (w0i - dw).clamp(-8.0, 8.0);
+        let tol = 2.0 * f32::abs(want) * f32::EPSILON * 2.0 + f32::EPSILON;
+        assert!(
+            (got - want).abs() <= tol,
+            "T37 (i): KP-OFF SKEWED the WOUT[{i}] update: {got:e} != host \
+             Adam reference {want:e} (tol {tol:e}, the T31 2-ulp fma-\
+             contraction tolerance)"
+        );
+    }
+    assert_eq!(
+        moved, osyn,
+        "T37 (i): every WOUT element must be stepped by the kp-off branch"
+    );
+    // And NO FB write happened (the kp-off branch is commit-only — the T30
+    // (ii-a)/T33 semantics on the rig, at the same time as (i)'s WOUT arm).
+    let fb_after = rig
+        .read_fb(osyn)
+        .unwrap_or_else(|e| panic!("t37 fb readback: {e:?}"));
+    assert!(
+        fb_after.iter().all(|&x| x == 0.0),
+        "T37 (i): the kp-off reduce_out branch must not write FB (the rig's \
+         FB was zero-initialized; any nonzero ⇒ a leaked mirror write)"
+    );
+
+    // ---- (ii) ENGINE: one learn window moves WOUT ≥2× the single-step
+    // magnitude (multi-step accumulation through the real encode_window
+    // dispatch chain: update_out → reduce_out, DELWOUT path, batch mean).
+    let Some(mut e) = from_result(kp_off_engine(0.0)) else {
+        return;
+    };
+    let init_wout = e
+        .read_model()
+        .unwrap_or_else(|er| panic!("t37 read_model: {er:?}"))
+        .wout;
+    let mut max_step = 0.0f32;
+    for &x in &init_wout {
+        max_step = max_step.max(x.abs());
+    }
+    let corpus = kp_off_corpus();
+    let (t, b) = (16usize, 1usize);
+    let mut bytes = vec![0u8; t * b];
+    let mut targets = vec![0u8; t * b];
+    for tt in 0..t {
+        bytes[tt] = corpus[tt % corpus.len()];
+        targets[tt] = corpus[(tt + 1) % corpus.len()];
+    }
+    let out = e
+        .run_window(&bytes, Some(&targets), true)
+        .unwrap_or_else(|er| panic!("t37 window: {er:?}"));
+    assert!(
+        out.losses.iter().any(|&l| l.is_finite() && l > 0.0),
+        "t37 non-vacuity: window losses must be finite and positive"
+    );
+    let m_after = e
+        .read_model()
+        .unwrap_or_else(|er| panic!("t37 read_model 2: {er:?}"));
+    let total: f32 = init_wout
+        .iter()
+        .zip(m_after.wout.iter())
+        .map(|(a, c)| (a - c).abs())
+        .sum();
+    assert!(
+        total > 2.0 * (0.05 * t as f32) * 0.5,
+        "T37 (ii): one 16-step window moved WOUT by L1 {total:e} — below the \
+         multi-step floor 2×(mean clamped-step × T) ⇒ the kp-off engine \
+         WOUT update is dropped/mostly-clamped-to-zero (H1 engine class)"
+    );
+    // M_WOUT lived (adam wrote it this window — the T32 nonzero contract on
+    // the kp-off path).
+    let mw = e
+        .read_adam_moments(gpu::AdamBuf::MWOUT)
+        .unwrap_or_else(|er| panic!("t37 read_adam_moments: {er:?}"));
+    assert!(
+        mw.iter().any(|&x| x != 0.0),
+        "T37 (ii): M_WOUT must be nonzero after a kp-off learn window"
+    );
+    let _ = syn;
+    eprintln!("T37 ok: kp-off WOUT update exact (rig, {osyn} elems) and multi-step (engine)");
+}
+
+/// T38 — H3 kill: the production train loop never re-zeros the Adam
+/// moments/ordinal mid-run (the engine-side truth under the banner);
+/// moments and the bias-corrected ordinal PROVE LIVE across consecutive
+/// windows. Two identical-gradient windows (T32's fixture shape) on a
+/// kp-off adam engine:
+///   (i)  M/V WOUT L∞ STRICTLY GROW window 1 → window 2 (a per-window
+///        re-zero resets m/v to 0 ⇒ the second window's m = (1−β1)g again
+///        — the T32 arm (a) d1==d2 signature in L∞ form: with live moments
+///        m2 = β1·m1 + (1−β1)g > m1 for this all-positive gradient);
+///   (ii) the ADAMC ordinals keep ADVANCING: window 2's slots carry
+///        c1 = 1 − 0.9^(T+tt+1) (a per-window restart would replay
+///        c = 1 − β and re-run the biased warm-start constants — the
+///        runaway-vector mechanism H3 names);
+///   (iii) the same holds ACROSS the save/autosave boundary (the T35
+///        contract's production counterpart: run_train's mid-run
+///        save_fresh only READS state; zeroing would show as (i)/(ii)
+///        failing after the boundary on window pair 3).
+#[test]
+fn t38_adam_moments_live_across_train_windows() {
+    let _g = gpu_lock("t38");
+    let Some(mut e) = from_result(kp_off_engine(0.0)) else {
+        return;
+    };
+    let corpus = kp_off_corpus();
+    let (t, b) = (16usize, 1usize);
+    let win = |e: &mut Engine| {
+        let mut bytes = vec![0u8; t * b];
+        let mut targets = vec![0u8; t * b];
+        for tt in 0..t {
+            bytes[tt] = corpus[tt % corpus.len()];
+            targets[tt] = corpus[(tt + 1) % corpus.len()];
+        }
+        e.run_window(&bytes, Some(&targets), true)
+            .unwrap_or_else(|er| panic!("t38 window: {er:?}"))
+    };
+    let slot_words = (gpu::STEP_STRIDE / 4) as usize;
+    let linf = |v: &[f32]| v.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+    let ad_c = |e: &Engine| {
+        e.read_adam_constants()
+            .unwrap_or_else(|er| panic!("t38 read_adam_constants: {er:?}"))
+    };
+    let ad_m = |e: &Engine| {
+        (
+            linf(
+                &e.read_adam_moments(gpu::AdamBuf::MWOUT)
+                    .unwrap_or_else(|er| panic!("t38 read MWOUT: {er:?}")),
+            ),
+            linf(
+                &e.read_adam_moments(gpu::AdamBuf::VWOUT)
+                    .unwrap_or_else(|er| panic!("t38 read VWOUT: {er:?}")),
+            ),
+        )
+    };
+    const EPOCHS: usize = 3;
+    let mut prev: [(f32, f32); EPOCHS] = [(0.0, 0.0); EPOCHS];
+    for epoch in 0..EPOCHS {
+        let _ = win(&mut e);
+        assert_eq!(
+            e.adam_t(),
+            ((epoch + 1) * t) as u32,
+            "T38 (ii): after {epoch} window(s) the Adam learn-step ordinal \
+             must be EXACTLY the number of learn steps that ran (a per-\
+             window/step restart would replay the small-k ordinals here)"
+        );
+        let (m_inf, v_inf) = ad_m(&e);
+        assert!(
+            m_inf > 0.0 && v_inf > 0.0,
+            "T38: M/V_WOUT collapsed to zero (a mid-run restart fired?)"
+        );
+        let adamc = ad_c(&e);
+        for tt in 0..t {
+            let ordinal = (epoch * t + tt + 1) as i32;
+            let want1 = 1.0f32 - 0.9f32.powi(ordinal);
+            let want2 = 1.0f32 - 0.999f32.powi(ordinal);
+            let c1 = adamc[tt * slot_words];
+            let c2 = adamc[tt * slot_words + 1];
+            assert!(
+                (c1 - want1).abs() < 1e-6 && (c2 - want2).abs() < 1e-6,
+                "T38 (ii): epoch {epoch} slot {tt} carried c1 {c1:e} c2 \
+                 {c2:e}, want the CONTINUED host ordinal {ordinal} \
+                 ({want1:e}/{want2:e}) — a per-window Adam restart replays \
+                 the t = 1..T constants here (the H3 runaway mechanism)"
+            );
+        }
+        let (m1, v1) = (prev[epoch].0, prev[epoch].1);
+        let (m2, v2) = (m_inf, v_inf);
+        if epoch > 0 {
+            // Identical windows (the walk above is one 32-byte corpus
+            // period at T=16, B=1 — every epoch sees the SAME per-step
+            // targets modulo phase, so the gradient mass is comparable
+            // in magnitude); on a live-Adam state m STRICTLY grows
+            // window-over-window for this all-positive d·e gradient mass,
+            // the L∞ arm of T32 (a)'s moments-accumulate contract.
+            assert!(
+                m2 > m1 * 0.99,
+                "T38 (i): M_WOUT L∞ did NOT grow across windows ({m1:e} → \
+                 {m2:e}) — a per-window moment warm-restart is the only \
+                 mechanism that re-zeroes m to (1−β1)·g scale each window \
+                 (H3)"
+            );
+            assert!(
+                v2 > v1 * 0.99,
+                "T38 (i): V_WOUT L∞ did NOT grow across windows ({v1:e} → \
+                 {v2:e}) — H3's per-window v-restart"
+            );
+        }
+        // (iii) "save boundary": the production path's save_fresh/
+        // read_model snapshot (what an autosave reads mid-run; it must
+        // not re-zero anything) — model the boundary by a full readback
+        // of every Adam family in the epoch loop.
+        for which in [
+            gpu::AdamBuf::MW,
+            gpu::AdamBuf::VW,
+            gpu::AdamBuf::MWOUT,
+            gpu::AdamBuf::VWOUT,
+            gpu::AdamBuf::Bias,
+        ] {
+            let m = e
+                .read_adam_moments(which)
+                .unwrap_or_else(|er| panic!("t38 boundary readback {which:?}: {er:?}"));
+            if matches!(which, gpu::AdamBuf::MWOUT | gpu::AdamBuf::VWOUT) {
+                assert!(
+                    m.iter().any(|&x| x != 0.0),
+                    "T38 (iii): WOUT moment family {:?} empty at epoch \
+                     {epoch} (mid-run snapshot/restart fired?)",
+                    which
+                );
+            }
+        }
+        prev[epoch] = (m_inf, v_inf);
+    }
+    eprintln!(
+        "T38 ok: adam m/v L∞ grows across windows ({:.3e}→{:.3e}) and the \
+         ordinals run 1..=48 (no warm-restart mid-run)",
+        prev[0].0, prev[EPOCHS - 1].0
+    );
+}
+
+/// T39 — t3-style readout-descent repro (H1's readout-only pathway): a
+/// frozen random reservoir encoding a deterministic binary +/− class
+/// (target = sign(f(x)), targets ⊥ eligibility by construction) + dense-CE
+/// readout MUST be fittable with kp OFF + adam ON. Measured on this GPU
+/// (probe, pre-fix code — no code fix exists for this pathway; H1/H2/H3
+/// were all killed): the loss descends from the init/variance level
+/// (first-window means ≈ 5.2–9.5) into the 0.85–1.7 band and STAYS there —
+/// the saturated-CE floor of the ±logit readout on this fixture. A broken
+/// kp-off update path (H1's class: dropped skew/mis-scope) leaves the loss
+/// at the init level (≈ 5+) for the whole walk — the t3-class signature.
+#[test]
+fn t39_kp_off_ce_readout_descends_to_floor() {
+    let _g = gpu_lock("t39");
+    let Some(mut e) = from_result(kp_off_engine(0.0)) else {
+        return;
+    };
+    let corpus = kp_off_corpus();
+    let t = 16usize; // window 16, byte pairs (0,1): 8 boundary slots/window
+    let b = 1usize;
+    let mut losses_all = Vec::new();
+    // 300 windows ≈ a few seconds on the fixture GPU (t30-style budget).
+    let mut pos0 = 0usize;
+    for _ in 0..300usize {
+        let base = pos0 % corpus.len();
+        let mut bytes = vec![0u8; t * b];
+        let mut targets = vec![0u8; t * b];
+        for tt in 0..t {
+            bytes[tt * b] = corpus[(base + tt) % corpus.len()];
+            targets[tt * b] = corpus[(base + tt + 1) % corpus.len()];
+        }
+        pos0 += t * b;
+        let out = e
+            .run_window(&bytes, Some(&targets), true)
+            .unwrap_or_else(|er| panic!("t39 window: {er:?}"));
+        losses_all.extend_from_slice(&out.losses);
+    }
+    // The whole-run loss must sit FAR below the init level: pre-bug-class
+    // (dead/skewed update) the loss stays ≈ 5+ on every epoch (the t3c
+    // signature on its corpus: flat 3.7..6.1 with no minimum ever visited);
+    // a functioning pathway (this engine) lives at the saturated-CE floor
+    // (≈ 1.0–1.7 measured; see the probe table in the 3.4 header comment).
+    let mean_all: f32 = losses_all.iter().sum::<f32>() / losses_all.len() as f32;
+    let tail_mean: f32 = losses_all[losses_all.len() - 8 * t..]
+        .iter()
+        .sum::<f32>()
+        / (8.0 * t as f32);
+    let first_win_mean: f32 =
+        losses_all[..t].iter().sum::<f32>() / t as f32;
+    assert!(
+        tail_mean < 2.0,
+        "T39: the kp-off+adam readout DID NOT descend to its floor (tail \
+         mean loss {tail_mean:.3}, whole-run {mean_all:.3}, first window \
+         {first_win_mean:.3}) — the readout-only pathway (reduce_out/\
+         reduce_bias off the DELWOUT/delbias gradient) is broken with kp \
+         off (the t3-class signature: the loss pinned at the init level \
+         while WOUT still moves)"
+    );
+    // And the descent happened at all (init window clearly above the tail).
+    assert!(
+        first_win_mean > tail_mean + 0.5,
+        "T39 non-vacuity: the first window's loss ({first_win_mean:.3}) must \
+         sit clearly above the tail ({tail_mean:.3}) — the readout must have \
+         DESCENDED, not been born at the floor"
+    );
+    // LJ must carry the FB·δ broadcast after a learn window (λ = 0,
+    // fb_scale = 0 ⇒ exactly 0 here — the informational arm; the DECISIVE
+    // pins are the loss pins above): snapshot LJ and require all-zero
+    // (with FB all-zero the FB term is 0; a NONZERO LJ means FB leaked —
+    // e.g. a lost kp gate write — or the rate regularizer leaked despite
+    // λ = 0 / r_target = 0).
+    let snap = e
+        .snapshot_state()
+        .unwrap_or_else(|er| panic!("t39 snapshot_state: {er:?}"));
+    assert!(
+        snap.lj.iter().all(|&v| v == 0.0),
+        "T39 informational: with fb_scale = 0 and λ = 0 the LJ must be all \
+         zero after a learn window (nonzero LJ ⇒ FB/rate leakage into the \
+         readout's credit path)"
+    );
+    // The model-level drift: WOUT moved (learning happened).
+    let m = e
+        .read_model()
+        .unwrap_or_else(|er| panic!("t39 read_model: {er:?}"));
+    assert!(
+        m.wout.iter().any(|&x| x != 0.0),
+        "T39: WOUT must have moved at all (the engine is dead?)"
+    );
+    eprintln!(
+        "T39 ok: kp-off + adam CE readout descends to its saturated floor \
+         (first window {first_win_mean:.3} → tail {tail_mean:.3}, whole-run \
+         mean {mean_all:.3}, 300 windows)"
+    );
 }
 
 

@@ -2,8 +2,10 @@
 #
 # run_experiments.sh — automates the lsnn GPU byte-trainer experiment ladder
 # documented in task.md: t1 (plateau attribution) -> t2 (learn-bias confound
-# gate) -> t3/t3b/t3c/t3d (living-readout escape attempts) -> f1..f5 fallbacks
-# (one knob changed per run). Raw output -> runs/<task>.log; judgement -> runs/<task>.verdict.
+# gate) -> t3/t3b/t3c/t3d/t3e (living-readout escape attempts) -> t4 (the
+# structural on-ramp: zero-init readout, saturation never reached) ->
+# f1..f5 fallbacks (one knob changed per run). Raw output -> runs/<task>.log;
+# judgement -> runs/<task>.verdict.
 
 set -u -o pipefail
 
@@ -49,7 +51,7 @@ fi
 SRC="${LSNN_SOURCE:-corpus.txt}"
 
 RUNS_DIR=runs
-TASKS="t1 t2 t3 t3b t3c t3d f1 f2 f3 f4 f5"   # unquoted $TASKS in `for` is intended: fixed words
+TASKS="t1 t2 t3 t3b t3c t3d t3e t4 f1 f2 f3 f4 f5"   # unquoted $TASKS in `for` is intended: fixed words
 mkdir -p "$RUNS_DIR" || exit 1
 
 # t1 baseline snapshot used by the t2 gate. Initialized empty at top level so
@@ -63,7 +65,7 @@ now_iso() { date -Is; }   # sortable ISO-8601 stamp for verdict provenance lines
 write_usage() {
     cat <<'USAGE'
 Usage: bash run_experiments.sh <task>
-  <task> ∈ { t1, t2, t3, t3b, t3c, t3d, f1, f2, f3, f4, f5, all, status, plan, help }
+  <task> ∈ { t1, t2, t3, t3b, t3c, t3d, t3e, t4, f1, f2, f3, f4, f5, all, status, plan, help }
 Env: LSNN_BIN (binary), LSNN_SOURCE (training file, default test.txt)
 USAGE
     return 0
@@ -123,6 +125,25 @@ build_t3d() {
     task_args=(train --source "$SRC" --hidden 1024,1024 --window 64 --batch 1 --steps 3000
         --adam on --kp off --learn-bias on --eta 0.01 --eta-out 0.05 --autosave-k 250
         --seed 42 --save "$RUNS_DIR/t3d.lsnn")
+    return 0
+}
+
+build_t3e() {
+    # t3e = t3 + eta-out 0.025 (midpoint of the unmeasured 0.008..0.05 eta-out gap)
+    task_args=(train --source "$SRC" --hidden 1024,1024 --window 64 --batch 1 --steps 3000
+        --adam on --kp off --learn-bias off --eta 0.01 --eta-out 0.025 --autosave-k 250
+        --seed 42 --save "$RUNS_DIR/t3e.lsnn")
+    return 0
+}
+
+build_t4() {
+    # t4: on-ramp, zero-init readout (saturation never reached). Same shape
+    # as t3 with eta-out at the low end (0.008, t3c's alive-readout rate) —
+    # the fresh WOUT starts at zero, so the saturated-softmax dead zone is
+    # never reached by construction.
+    task_args=(train --source "$SRC" --hidden 1024,1024 --window 64 --batch 1 --steps 3000
+        --adam on --kp off --learn-bias off --eta 0.01 --eta-out 0.008 --init-wout zero
+        --seed 42 --save "$RUNS_DIR/t4.lsnn")
     return 0
 }
 
@@ -554,7 +575,7 @@ run_and_verdict() {
             delta_loss="$(awk -v x="$task_final_loss" -v y="$t1_final_loss" 'BEGIN { d = x+0 - (y+0); if (d < 0) d = -d; printf "%.3f", d }')"
             delta_acc="$(awk -v x="$task_final_acc" -v y="$t1_final_acc" 'BEGIN { d = x+0 - (y+0); if (d < 0) d = -d; printf "%.3f", d }')"
             ;;
-        t3|t3b|t3c|t3d|f1|f2|f3|f4|f5)
+        t3|t3b|t3c|t3d|t3e|t4|f1|f2|f3|f4|f5)
             gate_escape
             task_verdict="$escape_verdict"
             ;;
@@ -748,7 +769,7 @@ show_plan() {
         printf '%-4s: %s %s\n' "$t" "${cmd[*]}" "${task_args[*]}"
     done
     build_all
-    printf '%-4s: bash run_experiments.sh all   # t1 -> t2 -> t3 -> (t3b if not escaped) -> (t3c+t3d if t3b STALLED) -> fallback hint\n' all
+    printf '%-4s: bash run_experiments.sh all   # t1 -> t2 -> t3 -> (t3b if not escaped) -> (t3c+t3d if t3b STALLED) -> (t3e if t3d STALLED) -> t4 -> fallback hint\n' all
     return 0
 }
 
@@ -760,12 +781,17 @@ Automates the ladder from task.md against the lsnn GPU byte-trainer: each task
 runs the trainer once, streams output into runs/<task>.log (with a provenance
 header) and writes a judgement to runs/<task>.verdict.
 
-Escape criterion (t3/t3b/t3c/t3d/f1..f5): ESCAPED requires SUSTAINED improvement — among
+Escape criterion (t3/t3b/t3c/t3d/t4/f1..f5): ESCAPED requires SUSTAINED improvement — among
 the last 6 eval lines (evals print every 25 windows, so 6 evals = 600 windows) at
 least 4 must show loss < 2.7, OR at least 4 must show acc > 0.20, each criterion
 counted independently and never mixed. 4-of-6 is required because a known-dead
 run produced a single lone `acc 0.203` spike (win 425) while parked on the
 unigram plateau: single-line threshold hits lie.
+
+t4 = the structural on-ramp: t3's shape with eta-out 0.008 and `--init-wout zero`
+(fresh-model readout initialized to all zeros, so the saturated-softmax dead zone
+is never reached by construction). The on-ramp needs small eta-out; usage:
+`t3 + --eta-out 0.008 --init-wout zero`.
 
 Gate thresholds (t1): decide IN-BAND first — final loss in [2.75, 3.35] (order-0
 entropy H1 = 3.005 +/- 0.35) AND final acc in [0.10, 0.22] (unigram argmax ~
@@ -791,10 +817,10 @@ exit_bad_task() {
 
 run_all() {
     # t1 -> gate -> t2 -> gate -> t3 -> (t3b if not escaped) -> (t3c+t3d if
-    # t3b STALLED) -> fallback hint. Gates are never skipped: each stage's data is
-    # only interpretable if the previous gate passed, so any failed/ambiguous
-    # gate stops the chain.
-    echo "ladder: t1 -> gate -> t2 -> gate -> t3 -> (t3b if not escaped) -> (t3c+t3d if t3b STALLED) -> fallback hint"
+    # t3b STALLED) -> (t3e if t3d STALLED) -> t4 -> fallback hint. Gates are
+    # never skipped: each stage's data is only interpretable if the previous
+    # gate passed, so any failed/ambiguous gate stops the chain.
+    echo "ladder: t1 -> gate -> t2 -> gate -> t3 -> (t3b if not escaped) -> (t3c+t3d if t3b STALLED) -> (t3e if t3d STALLED) -> t4 -> fallback hint"
 
     run_and_verdict t1
     if [ "$task_verdict" = "PASS_PROVEN" ]; then
@@ -845,6 +871,11 @@ run_all() {
         echo "-- t3c ESCAPED: eta magnitude was the t3 runaway cause — per task.md the next lever is T4 tuning/data"
         return 0
     fi
+    if [ "$task_verdict" != "STALLED" ]; then
+        # INCOMPLETE/LAUNCH_FAIL t3c = no gate data; same convention as t3/t3b.
+        echo "-- t3c $task_verdict: stopping in all-mode — t3c must complete before t3d is comparable"
+        return 1
+    fi
     echo "-- t3c $task_verdict: eta-out 0.008 did not escape; compare its drift lines with t3's runaway before concluding"
 
     run_and_verdict t3d
@@ -853,19 +884,35 @@ run_all() {
         return 0
     fi
     echo "-- t3d $task_verdict: learn-bias did not break the plateau either"
+    echo "the eta-out map middle (0.008..0.05) is unmeasured; probing it with t3e = t3 + --eta-out 0.025"
+
+    run_and_verdict t3e
+    if [ "$task_verdict" = "ESCAPED" ]; then
+        echo "-- t3e ESCAPED: the mid-gap eta-out 0.025 broke the plateau — per task.md the next lever is T4 tuning/data"
+        return 0
+    fi
+    echo "-- t3e $task_verdict: eta-out 0.025 did not escape either — running t4, the structural on-ramp (--init-wout zero: the saturated-softmax dead zone is never reached by construction)"
+
+    run_and_verdict t4
+    if [ "$task_verdict" = "ESCAPED" ]; then
+        echo "-- t4 ESCAPED: zero-init readout broke the plateau — the on-ramp is the structural fix; per task.md the next lever is T4 tuning/data"
+        return 0
+    fi
+    echo "-- t4 $task_verdict: --init-wout zero did not escape either — on-ramp exhausted; the remaining candidates are L2/decay on WOUT and temperature/clamp"
     echo "try fallbacks one at a time: f1..f5"
     echo "  reminder: each fallback is one run, one knob change (so any improvement is attributable):"
     echo "    f1 = t3 + --kp on --kp-decay 0      f2 = t3 + --adam-eps 1e-4"
     echo "    f3 = t3 + --adam-beta2 0.99         f4 = t3 + --steps-per-byte 3"
     echo "    f5 = t3 + --noise-std 0.01"
     echo "  e.g.: bash run_experiments.sh f1"
+    echo "  help: bash run_experiments.sh help   # t3e = t3 + --eta-out 0.025 (midpoint)"
     return 0
 }
 
 # --------------------------------------------------------------- main dispatch
 
 case "${1:-}" in
-    t1|t2|t3|t3b|t3c|t3d|f1|f2|f3|f4|f5)
+    t1|t2|t3|t3b|t3c|t3d|t3e|t4|f1|f2|f3|f4|f5)
         run_and_verdict "$1"
         # A trainer failure or crashed run is recorded in its verdict file — the
         # script itself succeeded and must not end with a traceback.

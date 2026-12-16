@@ -94,7 +94,7 @@
 
 use crate::gpu::{Engine, OptimCfg, StepKind};
 use crate::rng::{salt, SplitMix64};
-use crate::savefile::{Meta, Model};
+use crate::savefile::{Meta, Model, WoutInit};
 use crate::topology::{NeuronParams, Topology};
 use std::path::{Path, PathBuf};
 
@@ -142,6 +142,16 @@ pub struct TrainCfg {
     /// masking). 0.0 = off (the exact zero path, bit-identical to the
     /// legacy engine).
     pub noise_std: f32,
+    /// `--init-wout <mode>` (default Gauss = the exact pre-flag behaviour):
+    /// fresh-model READOUT WOUT init — gauss keeps the seeded random draws
+    /// (bit-identical for every seed), zero starts the readout at all
+    /// zeros (the saturated-softmax on-ramp; the dead zone is never
+    /// reached by construction), small rescales the SAME gauss draws by
+    /// 0.01. Applied ONLY on the fresh-build path (`--hidden`);
+    /// a `--load`ed model keeps its file's WOUT (the flag is not
+    /// persisted — schedule-flag class, like `--noise-std`). BIASES
+    /// (readout BIAS, hidden HBIAS) are never affected.
+    pub init_wout: WoutInit,
     /// P7 B3 `--learn-bias`: LEARN the per-hidden-neuron bias current
     /// I_bias while training (the buffer is always applied; learning off
     /// leaves it at whatever the model carries — zeros for fresh/legacy
@@ -221,6 +231,7 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
         cfg.batch,
         cfg.window,
         cfg.state,
+        cfg.init_wout,
     )?;
     // ── P7 B4: the PINNED INIT snapshot ─────────────────────────────────
     //
@@ -294,6 +305,14 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
                 "bias: I_bias always applied ({}; learn gate --learn-bias)",
                 if cfg.learn_bias { "learning on" } else { "learning off" }
             ),
+            // --init-wout: the fresh-readout init mode (the flag is never
+            // persisted in the model — the banner is the honest per-run
+            // statement of the fresh init, exactly like the noise/bias
+            // lines; gauss = the default seeded WOUT draw).
+            format!(
+                "init-wout: {} (fresh-model readout init; gauss|zero|small)",
+                cfg.init_wout.as_str()
+            ),
             // Part 2 (2.3): the steps-per-byte schedule line (the flag is
             // never persisted in the model — the banner is the honest
             // per-run statement, exactly like the noise/bias lines).
@@ -319,7 +338,9 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
                 } else {
                     String::new()
                 };
-                format!("optimizer: {opt}{kp} (adam warm-restarts m=v=0 on load/save/load)")
+                format!(
+                    "optimizer: {opt}{kp} (adam moments m=v=0 warm-restart on engine construction and model load -- NOT on save, NOT per window/step)"
+                )
             },
         ],
     );
@@ -1087,6 +1108,11 @@ pub fn reservoir_verdict(w_rel_l1: Option<f32>) -> String {
 /// NO learning rates (eta == eta_out == 0.0) gets the CLI rates so learn
 /// windows pass the engine guard (frozen/save-only models stay frozen).
 ///
+/// `--init-wout` (train only) rides the FRESH-BUILD branch only: `wout_init`
+/// is `WoutInit::Gauss` (the callers' default = the exact pre-flag
+/// behaviour, bit-identical for every seed) or `Zero`/`Small` from the CLI
+/// flag; a LOADED model always keeps its file's WOUT in every mode.
+///
 /// `state` decides whether the loaded model's FULL NETWORK STATE survives
 /// the load: `true` keeps it (the engine starts WARM — the recurrent and
 /// adaptive buffers continue where the saved run left off), `false` strips
@@ -1106,6 +1132,7 @@ pub fn load_or_build_model(
     batch: u32,
     window: u32,
     state: bool,
+    wout_init: WoutInit,
 ) -> Result<Model, String> {
     match (load, hidden) {
         (Some(_), Some(_)) => Err("--hidden cannot be combined with --load".to_string()),
@@ -1121,6 +1148,9 @@ pub fn load_or_build_model(
             if !state {
                 m.state = None;
             }
+            // --init-wout is fresh-init only: a loaded model's WOUT is
+            // whatever the file carries (never zeroed/rescaled on load).
+            let _ = wout_init;
             Ok(m)
         }
         (None, Some(layers)) => {
@@ -1138,7 +1168,7 @@ pub fn load_or_build_model(
                 window,
                 ..Meta::now()
             };
-            Ok(Model::new_random(topo, seed, meta))
+            Ok(Model::new_random_wout_mode(topo, seed, meta, wout_init))
         }
         (None, None) => {
             Err("no model source: pass --hidden \"n1,n2\" or --load model.lsnn".to_string())

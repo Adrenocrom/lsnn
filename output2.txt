@@ -1,0 +1,159 @@
+model="albert"
+modelname="${model}.lsnn"
+corpus="corpus.txt"
+
+lsnn train \
+	--source "${corpus}" \
+	--save "${modelname}" \
+	--hidden 1024,1024 \
+	--batch 16 \
+	--window 64 \
+	--steps 3000 \
+	--adam on \
+	--learn-bias on \
+	--eta 0.01 \
+	--eta-out 0.008 \
+	--kp off
+
+
+lsnn gpu: adapter NVIDIA GeForce RTX 5060 Ti (Vulkan)
+lsnn train
+adapter: NVIDIA GeForce RTX 5060 Ti (Vulkan)
+lsnn topology: in 256 → 1024 ⟷ 1024 → out 256 (synapses 4.7M, blocks 6)
+hyper: eta 0.01 eta_out 0.008 lambda 0.001 tau_a 2000 beta 0.07 alif 0.25 refrac 2 r_target 10 window 64 batch 16 seed 42
+source: test.txt (1357 bytes) save: albert.lsnn
+state: cold
+noise: Gaussian current std 0 (train+burn-in windows; 0 = off)
+bias: I_bias always applied (learning on; learn gate --learn-bias)
+steps-per-byte: 1 (each input byte held 1 simulation steps; scored at the group boundary)
+optimizer: adam(β1 0.9, β2 0.999, eps 0.00000001) (adam warm-restarts m=v=0 on load/save/load)
+win 1 loss 5.222 acc 0.076 drift L1 0.0011
+win 25 loss 5.876 acc 0.099 drift L1 0.0008
+win 50 loss 5.659 acc 0.071 drift L1 0.0001
+win 75 loss 5.196 acc 0.087 drift L1 0.0001
+win 100 loss 5.737 acc 0.063 drift L1 0.0001
+win 125 loss 5.550 acc 0.101 drift L1 0.0001
+win 150 loss 5.454 acc 0.066 drift L1 0.0001
+win 175 loss 5.468 acc 0.066 drift L1 0.0001
+win 200 loss 5.661 acc 0.089 drift L1 0.0001
+win 225 loss 5.838 acc 0.086 drift L1 0.0000
+win 250 loss 5.945 acc 0.082 drift L1 0.0001
+win 275 loss 5.849 acc 0.059 drift L1 0.0001
+win 300 loss 5.374 acc 0.064 drift L1 0.0000
+win 325 loss 5.456 acc 0.105 drift L1 0.0000
+win 350 loss 5.591 acc 0.083 drift L1 0.0000
+win 375 loss 5.215 acc 0.067 drift L1 0.0000
+win 400 loss 5.957 acc 0.100 drift L1 0.0001
+win 425 loss 5.644 acc 0.085 drift L1 0.0000
+win 450 loss 5.771 acc 0.095 drift L1 0.0000
+win 475 loss 5.152 acc 0.097 drift L1 0.0000
+win 500 loss 5.762 acc 0.072 drift L1 0.0000
+win 525 loss 5.884 acc 0.064 drift L1 0.0000
+win 550 loss 5.635 acc 0.087 drift L1 0.0000
+win 575 loss 5.624 acc 0.079 drift L1 0.0001
+win 600 loss 5.699 acc 0.094 drift L1 0.0000
+win 625 loss 5.386 acc 0.079 drift L1 0.0000
+win 650 loss 5.151 acc 0.093 drift L1 0.0000
+win 675 loss 5.451 acc 0.060 drift L1 0.0000
+win 700 loss 5.093 acc 0.099 drift L1 0.0000
+win 725 loss 5.664 acc 0.082 drift L1 0.0000
+win 750 loss 6.092 acc 0.080 drift L1 0.0000
+win 775 loss 6.239 acc 0.091 drift L1 0.0000
+win 800 loss 5.915 acc 0.082 drift L1 0.0000
+win 825 loss 5.957 acc 0.070 drift L1 0.0000
+win 850 loss 5.845 acc 0.079 drift L1 0.0000
+win 875 loss 5.456 acc 0.104 drift L1 0.0000
+win 900 loss 5.884 acc 0.098 drift L1 0.0000
+win 925 loss 5.420 acc 0.057 drift L1 0.0000
+win 950 loss 5.567 acc 0.068 drift L1 0.0000
+win 975 loss 5.520 acc 0.059 drift L1 0.0000
+win 1000 loss 5.447 acc 0.099 drift L1 0.0000
+win 1025 loss 5.872 acc 0.086 drift L1 0.0000
+win 1050 loss 5.445 acc 0.085 drift L1 0.0000
+win 1075 loss 5.591 acc 0.079 drift L1 0.0000
+win 1100 loss 6.085 acc 0.100 drift L1 0.0000
+win 1125 loss 5.965 acc 0.092 drift L1 0.0000
+win 1150 loss 5.159 acc 0.109 drift L1 0.0000
+win 1175 loss 5.798 acc 0.080 drift L1 0.0000
+win 1200 loss 5.272 acc 0.099 drift L1 0.0000
+win 1225 loss 5.916 acc 0.090 drift L1 0.0000
+win 1250 loss 5.644 acc 0.097 drift L1 0.0000
+win 1275 loss 5.426 acc 0.060 drift L1 0.0000
+win 1300 loss 5.500 acc 0.094 drift L1 0.0000
+win 1325 loss 5.411 acc 0.076 drift L1 0.0000
+win 1350 loss 5.826 acc 0.099 drift L1 0.0000
+win 1375 loss 5.715 acc 0.090 drift L1 0.0000
+win 1400 loss 5.757 acc 0.098 drift L1 0.0000
+win 1425 loss 5.431 acc 0.063 drift L1 0.0000
+win 1450 loss 5.913 acc 0.076 drift L1 0.0000
+win 1475 loss 5.452 acc 0.081 drift L1 0.0000
+win 1500 loss 5.903 acc 0.092 drift L1 0.0000
+win 1525 loss 5.269 acc 0.088 drift L1 0.0000
+win 1550 loss 5.841 acc 0.084 drift L1 0.0000
+win 1575 loss 6.094 acc 0.077 drift L1 0.0000
+win 1600 loss 5.425 acc 0.096 drift L1 0.0000
+win 1625 loss 6.099 acc 0.084 drift L1 0.0000
+win 1650 loss 5.864 acc 0.100 drift L1 0.0000
+win 1675 loss 5.563 acc 0.088 drift L1 0.0000
+win 1700 loss 5.891 acc 0.098 drift L1 0.0000
+win 1725 loss 5.935 acc 0.070 drift L1 0.0000
+win 1750 loss 5.884 acc 0.095 drift L1 0.0000
+win 1775 loss 5.657 acc 0.082 drift L1 0.0000
+win 1800 loss 5.282 acc 0.098 drift L1 0.0000
+win 1825 loss 5.953 acc 0.073 drift L1 0.0000
+win 1850 loss 4.807 acc 0.072 drift L1 0.0000
+win 1875 loss 5.656 acc 0.070 drift L1 0.0000
+win 1900 loss 5.306 acc 0.061 drift L1 0.0000
+win 1925 loss 5.261 acc 0.088 drift L1 0.0000
+win 1950 loss 5.643 acc 0.070 drift L1 0.0000
+win 1975 loss 5.882 acc 0.074 drift L1 0.0000
+win 2000 loss 4.989 acc 0.084 drift L1 0.0000
+win 2025 loss 6.094 acc 0.082 drift L1 0.0000
+win 2050 loss 6.000 acc 0.095 drift L1 0.0000
+win 2075 loss 5.270 acc 0.097 drift L1 0.0000
+win 2100 loss 5.812 acc 0.080 drift L1 0.0000
+win 2125 loss 5.945 acc 0.104 drift L1 0.0000
+win 2150 loss 5.998 acc 0.058 drift L1 0.0000
+win 2175 loss 5.319 acc 0.099 drift L1 0.0000
+win 2200 loss 5.278 acc 0.089 drift L1 0.0000
+win 2225 loss 5.867 acc 0.078 drift L1 0.0000
+win 2250 loss 5.187 acc 0.083 drift L1 0.0000
+win 2275 loss 5.882 acc 0.083 drift L1 0.0000
+win 2300 loss 5.039 acc 0.096 drift L1 0.0000
+win 2325 loss 5.756 acc 0.084 drift L1 0.0000
+win 2350 loss 5.198 acc 0.104 drift L1 0.0000
+win 2375 loss 5.694 acc 0.077 drift L1 0.0000
+win 2400 loss 5.458 acc 0.091 drift L1 0.0000
+win 2425 loss 5.825 acc 0.077 drift L1 0.0000
+win 2450 loss 5.512 acc 0.101 drift L1 0.0000
+win 2475 loss 5.805 acc 0.072 drift L1 0.0000
+win 2500 loss 5.825 acc 0.091 drift L1 0.0000
+win 2525 loss 5.708 acc 0.100 drift L1 0.0000
+win 2550 loss 5.654 acc 0.079 drift L1 0.0000
+win 2575 loss 5.589 acc 0.087 drift L1 0.0000
+win 2600 loss 5.430 acc 0.101 drift L1 0.0000
+win 2625 loss 5.594 acc 0.094 drift L1 0.0000
+win 2650 loss 5.678 acc 0.099 drift L1 0.0000
+win 2675 loss 6.136 acc 0.075 drift L1 0.0000
+win 2700 loss 5.746 acc 0.069 drift L1 0.0000
+win 2725 loss 5.765 acc 0.099 drift L1 0.0000
+win 2750 loss 5.794 acc 0.080 drift L1 0.0000
+win 2775 loss 6.345 acc 0.079 drift L1 0.0000
+win 2800 loss 5.560 acc 0.094 drift L1 0.0000
+win 2825 loss 5.660 acc 0.086 drift L1 0.0000
+win 2850 loss 5.894 acc 0.093 drift L1 0.0000
+win 2875 loss 6.199 acc 0.070 drift L1 0.0000
+win 2900 loss 5.541 acc 0.067 drift L1 0.0000
+win 2925 loss 5.627 acc 0.062 drift L1 0.0000
+win 2950 loss 6.238 acc 0.076 drift L1 0.0000
+win 2975 loss 5.254 acc 0.087 drift L1 0.0000
+win 3000 loss 5.467 acc 0.091 drift L1 0.0000
+train done: windows 3000 bytes 3072000 final loss 5.678 final acc 0.084
+repeat-baseline acc 0.158 (always predicting the corpus majority byte)
+init drift (vs pinned init, ideas.md readout-dominance check):
+init drift W: l1 10815.4834 rel_l1 0.0387
+init drift WOUT: l1 2623.2520 rel_l1 0.2836
+init drift BIAS: l1 2.5566 rel_l1 n/a
+init drift HBIAS: l1 33.5850 rel_l1 n/a
+verdict: weak-to-moderate recurrent drift (W rel_l1 0.0387, inside ideas.md's 1-5% reservoir band)
+model saved: albert.lsnn (steps_trained 192000)

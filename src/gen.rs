@@ -14,6 +14,7 @@
 use crate::gpu::{Engine, StepKind};
 use crate::rng::SplitMix64;
 use crate::savefile::Meta;
+use crate::savefile::WoutInit;
 use crate::topology::Topology;
 use crate::train::{load_or_build_model, print_banner, state_line};
 use std::path::PathBuf;
@@ -78,6 +79,9 @@ pub fn run_generate(cfg: &GenCfg) -> Result<(), String> {
         1,
         cfg.window,
         cfg.state,
+        // --init-wout is train-only: generate rides the (bit-identical)
+        // default.
+        WoutInit::Gauss,
     )?;
     let topo: Topology = model.topology.clone();
     let meta: Meta = model.meta.clone();

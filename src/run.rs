@@ -32,6 +32,7 @@
 
 use crate::gpu::{Engine, OptimCfg, StepKind};
 use crate::savefile::Model;
+use crate::savefile::WoutInit;
 use crate::topology::Topology;
 use crate::train::{load_or_build_model, param_drift_l1, print_banner, state_line};
 use std::io::{BufRead, Write};
@@ -287,6 +288,8 @@ pub fn run_repl(cfg: &RunCfg) -> Result<(), String> {
         1,
         cfg.window,
         cfg.state,
+        // --init-wout is train-only: run rides the (bit-identical) default.
+        WoutInit::Gauss,
     )?;
     let topo: Topology = model.topology.clone();
     let meta = model.meta.clone();

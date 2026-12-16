@@ -1339,3 +1339,166 @@ fn q_run_k3_empty_line_does_not_error() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// ---- --init-wout e2e (train-only fresh-readout init) ----------------------
+
+/// --init-wout e2e smoke (train-only fresh-readout init; the init MATH is
+/// unit-pinned on Model::new_random_wout_mode in savefile.rs, this test
+/// drives the REAL binary): a tiny train with `--init-wout zero` (1 window,
+/// toy corpus like the o/n/p smokes) must not panic, must print the
+/// banner's init-wout line, must pin the zero-init signature in the drift
+/// summary (init drift WOUT: rel_l1 n/a — an all-zero init family — while
+/// W carries a numeric rel_l1), must show the readout LEARNING from zero
+/// (init drift WOUT l1 > 0: the zero init moved; BIAS moves too — its
+/// gradient is the softmax delta δ, nonzero even at a zero WOUT), exit 0,
+/// `train done` line and a saved round-trippable model. The negative
+/// governance arm pins exit-2 rejections of --init-wout in run/chat/
+/// generate with the standard accepted-list message (CPU-only, pre-GPU).
+#[test]
+fn t_init_wout_zero_train_smoke_and_governance() {
+    // (i) Governance (CPU-only, exits before any engine work): run/chat/
+    // generate reject the train-only flag with the standard message.
+    for mode in ["run", "chat", "generate"] {
+        let (code, out) = run(
+            &[
+                mode,
+                "--load",
+                "nope-init-wout.lsnn",
+                "--init-wout",
+                "zero",
+            ],
+            None,
+        );
+        assert_eq!(code, 2, "{mode} --init-wout must exit 2:\n{out}");
+        assert!(
+            out.contains(&format!("--init-wout is not valid in {mode} mode")),
+            "{mode} must governance-reject --init-wout (accepted-list form):\n{out}"
+        );
+    }
+    // Unknown value: the parse error listing the choices (train mode,
+    // pre-GPU).
+    let dir = temp_dir("initwoutval");
+    let corpus = dir.join("corpus.txt");
+    std::fs::write(&corpus, "abcabcabc".repeat(8)).unwrap();
+    let (code, out) = run(
+        &[
+            "train",
+            "--source",
+            corpus.to_str().unwrap(),
+            "--hidden",
+            "8,8",
+            "--init-wout",
+            "tiny",
+        ],
+        None,
+    );
+    assert_eq!(code, 2, "unknown --init-wout value must exit 2:\n{out}");
+    assert!(
+        out.contains("--init-wout expects gauss|zero|small, got 'tiny'"),
+        "the parse error must list the three choices:\n{out}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // (ii) The zero-init training smoke on the real binary (GPU, soft skip).
+    let dir = temp_dir("initwout");
+    std::fs::write(&dir.join("corpus.txt"), "abcabcabc".repeat(8)).unwrap();
+    let model = dir.join("m.lsnn");
+    let (code, out) = run(
+        &[
+            "train",
+            "--source",
+            dir.join("corpus.txt").to_str().unwrap(),
+            "--hidden",
+            "16,16",
+            "--window",
+            "8",
+            "--steps",
+            "1",
+            "--init-wout",
+            "zero",
+            "--save",
+            model.to_str().unwrap(),
+            "--seed",
+            "7",
+        ],
+        None,
+    );
+    if skipped(code, &out) {
+        eprintln!("SKIP e2e t (init-wout zero train): no GPU adapter");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    assert_eq!(code, 0, "init-wout zero training failed:\n{out}");
+    // Banner honesty: the fresh-readout init line names the mode.
+    assert!(
+        out.contains("init-wout: zero (fresh-model readout init; gauss|zero|small)"),
+        "the train banner must carry the init-wout line:\n{out}"
+    );
+    // No panic: the run completed and parsed.
+    assert!(out.contains("train done: windows 1"), "1 window must run:\n{out}");
+    assert!(out.contains("model saved:"), "model must be saved:\n{out}");
+    assert!(model.exists(), "model file not created:\n{out}");
+    // The zero init reached the engine: the pinned-init WOUT family is
+    // all-zero, so its drift rel_l1 prints "n/a" (train.rs's zero-init
+    // guard) while the W family keeps a numeric rel.
+    let wout_line = out
+        .lines()
+        .find(|l| l.starts_with("init drift WOUT:"))
+        .expect("init drift WOUT line missing")
+        .to_string();
+    assert!(
+        wout_line.ends_with("rel_l1 n/a"),
+        "a zero-init WOUT family must print rel_l1 n/a: {wout_line}"
+    );
+    // Learning actually happened OFF the zero init: the WOUT family MOVED
+    // (l1 > 0 — the readout learned from its all-zero start; DELWOUT is the
+    // softmax δ path which is nonzero even at WOUT = 0.
+    let l1: f64 = wout_line
+        .split_whitespace()
+        .nth(4)
+        .and_then(|v| v.parse().ok())
+        .expect("init drift WOUT: l1 value missing");
+    assert!(
+        l1 > 0.0,
+        "WOUT must have moved off its zero init (learning from zero): {wout_line}"
+    );
+    // The readout BIAS learned too (its gradient is the softmax δ — nonzero
+    // even at a zero WOUT), so its absolute L1 > 0 (rel is its own n/a).
+    let bias_line = out
+        .lines()
+        .find(|l| l.starts_with("init drift BIAS:"))
+        .expect("init drift BIAS line missing")
+        .to_string();
+    let bias_l1: f64 = bias_line
+        .split_whitespace()
+        .nth(4)
+        .and_then(|v| v.parse().ok())
+        .expect("init drift BIAS: l1 value missing");
+    assert!(
+        bias_l1 > 0.0,
+        "the readout bias must move in one window even from zero WOUT: {bias_line}"
+    );
+
+    // (iii) The saved model round-trips through run mode (a loaded model
+    // keeps its learned WOUT — the fresh-init mode never touches a load).
+    let (code, out) = run(
+        &[
+            "run",
+            "--load",
+            model.to_str().unwrap(),
+            "--window",
+            "8",
+            "--save",
+            dir.join("unused-initwout.lsnn").to_str().unwrap(),
+        ],
+        Some("abc\n/quit\n"),
+    );
+    if skipped(code, &out) {
+        eprintln!("SKIP e2e t (run round-trip): no GPU adapter");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    assert_eq!(code, 0, "run --load of the init-wout model failed:\n{out}");
+    assert!(out.contains("loaded:"), "run must load the model:\n{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

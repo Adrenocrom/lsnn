@@ -1,0 +1,6 @@
+ATTRIBUTION_FAIL
+# finished: 2026-12-16T10:05:04+01:00
+final loss: 3.240
+final acc: 0.144
+WOUT rel_l1: 1.0123 (>= 0.15: kp failed to annihilate the readout)
+W rel_l1: 0.2473
