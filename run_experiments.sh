@@ -3,7 +3,8 @@
 # run_experiments.sh — automates the lsnn GPU byte-trainer experiment ladder
 # documented in task.md: t1 (plateau attribution) -> t2 (learn-bias confound
 # gate) -> t3/t3b/t3c/t3d/t3e (living-readout escape attempts) -> t4 (the
-# structural on-ramp: zero-init readout, saturation never reached) ->
+# structural on-ramp: zero-init readout, saturation never reached) -> t4b
+# (t4's pre-registered flat contingency: same command, --eta-out 0.025) ->
 # f1..f5 fallbacks (one knob changed per run). Raw output -> runs/<task>.log;
 # judgement -> runs/<task>.verdict.
 
@@ -51,7 +52,7 @@ fi
 SRC="${LSNN_SOURCE:-corpus.txt}"
 
 RUNS_DIR=runs
-TASKS="t1 t2 t3 t3b t3c t3d t3e t4 f1 f2 f3 f4 f5"   # unquoted $TASKS in `for` is intended: fixed words
+TASKS="t1 t2 t3 t3b t3c t3d t3e t4 t4b f1 f2 f3 f4 f5"   # unquoted $TASKS in `for` is intended: fixed words
 mkdir -p "$RUNS_DIR" || exit 1
 
 # t1 baseline snapshot used by the t2 gate. Initialized empty at top level so
@@ -65,7 +66,7 @@ now_iso() { date -Is; }   # sortable ISO-8601 stamp for verdict provenance lines
 write_usage() {
     cat <<'USAGE'
 Usage: bash run_experiments.sh <task>
-  <task> ∈ { t1, t2, t3, t3b, t3c, t3d, t3e, t4, f1, f2, f3, f4, f5, all, status, plan, help }
+  <task> ∈ { t1, t2, t3, t3b, t3c, t3d, t3e, t4, t4b, f1, f2, f3, f4, f5, all, status, plan, help }
 Env: LSNN_BIN (binary), LSNN_SOURCE (training file, default test.txt)
 USAGE
     return 0
@@ -144,6 +145,24 @@ build_t4() {
     task_args=(train --source "$SRC" --hidden 1024,1024 --window 64 --batch 1 --steps 3000
         --adam on --kp off --learn-bias off --eta 0.01 --eta-out 0.008 --init-wout zero
         --seed 42 --save "$RUNS_DIR/t4.lsnn")
+    return 0
+}
+
+build_t4b() {
+    # t4b: t4's PRE-REGISTERED flat contingency — the same t4 command (zero-init
+    # readout on-ramp; t4 recorded STALLED flat: 4.664/0.075, escape 0/6, stall
+    # floor ~4.5) with ONLY --eta-out raised 0.008 -> 0.025 (task.md: "t4b = same
+    # command with --eta-out 0.025 if t4 comes out flat": higher growth rate from
+    # the same zero start; same seed, same steps, same data, same output
+    # conventions). Expect: start identical to t4 — win-1 loss ~5.4-5.6 (near
+    # ln 256 = 5.545), unsaturated by construction. Question: does eta-out 0.025
+    # produce SUSTAINED escape (loss clearly below the ~4.5 stall floor, e.g.
+    # toward 3.9 and lower, with acc rising) or another flat stall? Flat again
+    # (0/6 sustained hits) => move to the remaining on-ramp candidates per
+    # task.md: L2/decay on WOUT, temperature/clamp.
+    task_args=(train --source "$SRC" --hidden 1024,1024 --window 64 --batch 1 --steps 3000
+        --adam on --kp off --learn-bias off --eta 0.01 --eta-out 0.025 --init-wout zero
+        --seed 42 --save "$RUNS_DIR/t4b.lsnn")
     return 0
 }
 
@@ -575,7 +594,7 @@ run_and_verdict() {
             delta_loss="$(awk -v x="$task_final_loss" -v y="$t1_final_loss" 'BEGIN { d = x+0 - (y+0); if (d < 0) d = -d; printf "%.3f", d }')"
             delta_acc="$(awk -v x="$task_final_acc" -v y="$t1_final_acc" 'BEGIN { d = x+0 - (y+0); if (d < 0) d = -d; printf "%.3f", d }')"
             ;;
-        t3|t3b|t3c|t3d|t3e|t4|f1|f2|f3|f4|f5)
+        t3|t3b|t3c|t3d|t3e|t4|t4b|f1|f2|f3|f4|f5)
             gate_escape
             task_verdict="$escape_verdict"
             ;;
@@ -793,6 +812,14 @@ t4 = the structural on-ramp: t3's shape with eta-out 0.008 and `--init-wout zero
 is never reached by construction). The on-ramp needs small eta-out; usage:
 `t3 + --eta-out 0.008 --init-wout zero`.
 
+t4b = t4's pre-registered flat contingency: the identical t4 command (same seed,
+steps, data and --init-wout zero) with ONLY --eta-out raised 0.008 -> 0.025.
+Expect the same unsaturated start as t4 (win-1 loss ~5.4-5.6, near ln 256 =
+5.545). Question: does eta-out 0.025 produce SUSTAINED escape (loss clearly
+below the ~4.5 stall floor t4 recorded, e.g. toward 3.9 and lower, with acc
+rising) or another flat stall (t4: 4.664/0.075, escape 0/6)? Flat again =>
+the remaining on-ramps per task.md: L2/decay on WOUT, temperature/clamp.
+
 Gate thresholds (t1): decide IN-BAND first — final loss in [2.75, 3.35] (order-0
 entropy H1 = 3.005 +/- 0.35) AND final acc in [0.10, 0.22] (unigram argmax ~
 0.158). In-band, judge the WOUT drift rel_l1 = ||final-init||_1 / ||init||_1
@@ -912,7 +939,7 @@ run_all() {
 # --------------------------------------------------------------- main dispatch
 
 case "${1:-}" in
-    t1|t2|t3|t3b|t3c|t3d|t3e|t4|f1|f2|f3|f4|f5)
+    t1|t2|t3|t3b|t3c|t3d|t3e|t4|t4b|f1|f2|f3|f4|f5)
         run_and_verdict "$1"
         # A trainer failure or crashed run is recorded in its verdict file — the
         # script itself succeeded and must not end with a traceback.

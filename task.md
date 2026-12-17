@@ -190,6 +190,49 @@ lsnn train --source corpus.txt --hidden 1024,1024 --window 64 --batch 1 --steps 
   init => move to the remaining on-ramp candidates (L2/decay on WOUT, temperature/clamp). Descent that
   stalls >= 3.0 => partial regime — tune eta inside it.
 - t4 contingency: t4b = same command with `--eta-out 0.025` if t4 comes out flat.
+- t4 RESULT command block (executed command, verbatim runs/t4.log line 1; runs/t4.verdict = STALLED,
+  finished 2026-12-16T14:55:42+01:00, run started 14:46:39+01:00 at git 4ded656; the first attempt
+  14:45:45 failed on the old binary (`error: unknown flag '--init-wout'`) and is preserved verbatim
+  as runs/t4.log.prev — a stale-binary retry artifact, not run evidence):
+
+### t4 RESULT (2026-12-16): zero-init mechanics CONFIRMED, learning REJECTED — flat branch fired, next t4b (--eta-out 0.025)
+```
+# command: lsnn train --source corpus.txt --hidden 1024,1024 --window 64 --batch 1 --steps 3000 --adam on --kp off --learn-bias off --eta 0.01 --eta-out 0.008 --init-wout zero --seed 42 --save runs/t4.lsnn
+```
+- t4 RESULT (2026-12-16): STALLED — final loss 4.664, final acc 0.075, sustained escape 0/6 both
+  (loss < 2.7 and acc > 0.20 over the last 6 evals); drift block: W l1 8826.8584 rel_l1 0.0316,
+  WOUT l1 2605.5173 rel_l1 n/a (zero init => relative metric undefined), BIAS l1 1.1586, HBIAS
+  0.0000 (log's own verdict: "weak-to-moderate recurrent drift (W rel_l1 0.0316, inside ideas.md's
+  1-5% reservoir band)"). Trajectory: win 1 loss 5.527 (0.018 nats under ln 256 = 5.545 — the
+  pre-registered unsaturated start) -> 4.601/4.515 by win 25/50 -> wanders ~3.7-6.1 (min 3.706
+  win 175, max 6.120 win 2775) flat through win 3000 with no learning trend; per-window drift L1
+  0.0000 from win 225. Final acc 0.075 sits below even the repeat-baseline 0.158 the log itself
+  prints.
+- MECHANICS CONFIRMED: every mechanical pre-registration held and the load-bearing t3-family
+  signatures are ABSENT — no 11-21 runaway band (observed range 3.706-6.120), no saturated-init
+  walk-off (W rel_l1 0.0316 vs the family's WOUT rel_l1 0.2607-3.4996 across t3c/t3e/t3/t3b; note
+  WOUT rel_l1 is n/a under zero init, so the ">= 0.26" EXPECT marker is inapplicable), W drift in
+  the ~0.03 readout-alive family (t3e 0.0318) not the ~0.24 t1/t2 plateau family (0.238-0.247).
+  Banner/instrumentation correct: `init-wout: zero (fresh-model readout init; gauss|zero|small)`,
+  `state: cold`, full drift block, single save to runs/t4.lsnn (steps_trained 192000); the command
+  carried no --autosave-k, so zero autosave lines in the log is correct by construction. ONE
+  EXPECT-signature nuance: the EXPECT listed "BIAS frozen ~l1 1" among the must-not-reappear
+  t3-family markers, and it DID reappear (1.1586, cf. t3c 0.974) — read here as regime-consistent
+  rather than pathological, since BIAS growth is the runaway family's fingerprint (t3e 7.4210,
+  t3b 44, t3d 19.78) while the frozen value matches the eta-out 0.008 arm by design
+  (--learn-bias off).
+- LEARNING REJECTED: zero-init alone does not escape. After the initial descent to ~4.5 by win 50
+  the run is a sustained flat plateau — it never approaches the 3.005 attractor (min 3.706) and
+  never trips the escape gate. The pre-registered FLAT branch fired. INTERPRETATION: the flat
+  branch as written says "saturation is reached even with zero init", but the artifact does not
+  confirm re-saturation — WOUT l1 2605.5173 over the 1024x256 readout is derived mean |w| ~0.01,
+  i.e. the readout is weak rather than re-saturated, so the outcome is consistent with BOTH
+  "saturation re-reached even from zero" and "growth from zero too slow at eta-out 0.008 in 192k
+  steps"; t4b at 0.025 (same zero init) is the cheap disambiguator: if IT goes flat too, the
+  saturation reading wins; if it descends, the growth-rate reading does.
+- NEXT (contingency fired): t4b = t4 with `--eta-out 0.025` (same `--init-wout zero`) per the t4
+  contingency line above; flat again => keep the saturation reading and move to the remaining
+  on-ramp candidates per the t4 EXPECT (L2/decay on WOUT, temperature/clamp).
 - Fallbacks if T3/T3b still stall, one per run:
   - `--kp on --kp-decay 0` (feedback alignment without decay; the a=1 arm is test-pinned)
   - `--adam-eps 1e-4`
