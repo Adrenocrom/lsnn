@@ -443,8 +443,17 @@ struct ParamsStatic {
     adam_eps: f32,
     kp: u32,
     kp_decay: f32,
+    /// `--eta-bias` (train): the readout-bias learning rate in the same
+    /// per-WINDOW mean form as eta/eta_out (`meta.eta_bias / window`,
+    /// params_of). Only `reduce_bias` reads it; the WOUT updates keep
+    /// `eta_out`. Occupies the FIRST of the two former uniform pad words —
+    /// the kappa_m precedent — so the uniform's total 96 B size (and every
+    /// bind-group size pin) is unchanged; the WGSL `struct ParamsStatic`
+    /// is extended field-for-field, and the T14 rig's mirror with it.
+    eta_bias: f32,
     // WGSL uniform-layout padding to 96 B (see the WGSL struct's comment).
-    adam_pad0: u32,
+    // The second former pad word (eta_bias took the first; never read,
+    // host-uploaded zero).
     adam_pad1: u32,
 }
 
@@ -1885,7 +1894,14 @@ impl Engine {
             adam_eps,
             kp: u32::from(kp),
             kp_decay,
-            adam_pad0: 0,
+            // --eta-bias (the pad-slot field, see the struct doc): the same
+            // per-window treatment as eta/eta_out. The model's meta.eta_bias
+            // is the RESOLVED effective rate at build/inject time (train.rs
+            // load_or_build_model stamps meta.eta_out there when the CLI
+            // flag is absent), so params_of needs no fallback: a meta
+            // stamped by an older code path is handled upstream, and a
+            // loaded eta_bias==0 with eta_out==0 stays a frozen model.
+            eta_bias: meta.eta_bias / window as f32,
             adam_pad1: 0,
         }
     }
@@ -2492,9 +2508,18 @@ impl Engine {
                 "Scored kinds require targets; none given".to_string(),
             ));
         }
-        if learn && self.meta.eta == 0.0 && self.meta.eta_out == 0.0 {
+        // --eta-bias: with learning on, ANY resolved rate > 0 keeps the run
+        // learnable — a bias-ONLY learner (--eta 0 --eta-out 0
+        // --eta-bias 0.05 on an in-memory model) must not be rejected here
+        // (the readout bias is a learned parameter with its own rate since
+        // the --eta-bias decoupling). Message names all three rates.
+        if learn
+            && self.meta.eta == 0.0
+            && self.meta.eta_out == 0.0
+            && self.meta.eta_bias == 0.0
+        {
             return Err(GpuError::Validation(
-                "learn=true requires eta/eta_out > 0 in the model meta".to_string(),
+                "learn=true requires eta/eta_out/eta_bias > 0 in the model meta".to_string(),
             ));
         }
         // Pre-submit upload of every STEPDATA slot: [batch cur][batch target]
@@ -2961,7 +2986,8 @@ impl Engine {
     // ------------------------------------------------------------- model I/O
 
     /// Rewrite W/WOUT/BIASBUF/FB from `model` (topology must match; meta is
-    /// replaced and ParamsStatic re-synced so eta/eta_out apply to subsequent
+    /// replaced and ParamsStatic re-synced so eta/eta_out/eta_bias apply to
+    /// subsequent
     /// windows).
     ///
     /// It does NOT restore the recurrent state (NEUR/Y/X1IN/EPSA): the

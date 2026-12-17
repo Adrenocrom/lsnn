@@ -339,6 +339,10 @@ pub fn run_chat(cfg: &ChatCfg) -> Result<(), String> {
         42,
         cfg.eta,
         cfg.eta_out,
+        // --eta-bias is train-only: chat rides the default resolution (the
+        // bias rate = eta_out, the pre-flag behaviour); the fresh-build
+        // branch is unreachable here anyway (chat always --loads).
+        None,
         cfg.lambda_reg,
         1,
         cfg.window,

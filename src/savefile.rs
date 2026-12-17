@@ -67,11 +67,14 @@
 //! `{"topology":{"input","hidden":[u32..],"readout","dt_ms","alif_fraction",
 //!  "refrac_steps","tau_m_ms","tau_a_ms","beta","gamma_pd","fb_scale",
 //!  "r_target","blocks":[{"kind","rows","cols"}..]},
-//!  "meta":{"steps_trained","eta","eta_out","lambda_reg","batch","window",
-//!  "created"},
+//!  "meta":{"steps_trained","eta","eta_out","eta_bias","lambda_reg","batch",
+//!  "window","created"},
 //!  "state":{"batch","cursor","corpus_len"}}`
 //! The `"state"` object is OPTIONAL: it is present iff the file carries the
 //! state sections 4..7 (all four present or all four absent).
+//! The meta `"eta_bias"` key is also OPTIONAL on READ (old headers
+//! legitimately lack it and load as 0.0 = the unset sentinel, see `Meta`);
+//! the current writer ALWAYS emits it.
 //!
 //! Float roundtrip: numbers are written with `{:e}` (shortest roundtrip
 //! digits); the writer verifies the string parses back bit-exactly as f32 and
@@ -190,6 +193,18 @@ pub struct Meta {
     pub steps_trained: u64,
     pub eta: f32,
     pub eta_out: f32,
+    /// `--eta-bias` (train): the readout-bias learning rate as RESOLVED at
+    /// model build/load time (the effective value, not the raw CLI flag —
+    /// a fresh build without the CLI flag stamps `eta_out` here, keeping
+    /// the pre-flag behaviour bit-identical). SENTINEL RULE: `0.0` means
+    /// UNSET (every file written before this field: the loader parses the
+    /// header key as OPTIONAL and old files load with 0.0; the
+    /// rate-injection in train.rs's `load_or_build_model` then fills it
+    /// from the CLI). A fresh-build `--eta-bias 0` legitimately DISABLES
+    /// readout-bias learning and is preserved on save (0.0 carries no
+    /// ambiguity in the fresh-build direction because the injection only
+    /// fills UNSET loaded metas, never rewrites an effective 0).
+    pub eta_bias: f32,
     pub lambda_reg: f32,
     pub batch: u32,
     pub window: u32,
@@ -202,6 +217,7 @@ impl Default for Meta {
             steps_trained: 0,
             eta: 0.0,
             eta_out: 0.0,
+            eta_bias: 0.0,
             lambda_reg: 0.0,
             batch: 1,
             window: 32,
@@ -871,12 +887,13 @@ impl Model {
         // fb element count is readout × hidden_total (v2 shape).
         let fb_elems = self.topology.readout as u64 * u64::from(self.topology.hidden_total());
         format!(
-            "lsnn model: {} | steps {} eta {} eta_out {} lambda_reg {} batch {} window {} \
+            "lsnn model: {} | steps {} eta {} eta_out {} eta_bias {} lambda_reg {} batch {} window {} \
              wout {} fb {} created {}",
             self.topology.summary_line(),
             self.meta.steps_trained,
             self.meta.eta,
             self.meta.eta_out,
+            self.meta.eta_bias,
             self.meta.lambda_reg,
             self.meta.batch,
             self.meta.window,
@@ -928,14 +945,17 @@ impl Model {
         s.push_str("]},");
         // The meta object is assembled on its own so the optional state
         // object can be appended as a THIRD top-level key without
-        // disturbing the v2-shaped two-key header.
+        // disturbing the v2-shaped two-key header. "eta_bias" is ALWAYS
+        // written (even 0.0 = the unset sentinel / a fresh `--eta-bias 0`):
+        // the loader reads it as OPTIONAL so old headers keep loading.
         let mut meta_part = String::with_capacity(256);
         meta_part.push_str(&format!(
-            "\"meta\":{{\"steps_trained\":{},\"eta\":{},\"eta_out\":{},\"lambda_reg\":{},\
-             \"batch\":{},\"window\":{},\"created\":\"{}\"}}",
+            "\"meta\":{{\"steps_trained\":{},\"eta\":{},\"eta_out\":{},\"eta_bias\":{},\
+             \"lambda_reg\":{},\"batch\":{},\"window\":{},\"created\":\"{}\"}}",
             m.steps_trained,
             json_f32(m.eta),
             json_f32(m.eta_out),
+            json_f32(m.eta_bias),
             json_f32(m.lambda_reg),
             m.batch,
             m.window,
@@ -1079,11 +1099,18 @@ const META_KEYS: &[&str] = &[
     "steps_trained",
     "eta",
     "eta_out",
+    // "eta_bias" (the --eta-bias feature) is the meta's OTHER optional key:
+    // the current writer always emits it, but old headers legitimately lack
+    // it and must keep loading (the loader fills Meta::default's 0.0 = the
+    // unset sentinel, see the Meta field doc).
     "lambda_reg",
     "batch",
     "window",
     "created",
 ];
+/// The meta schema keys that may be ABSENT in old (pre-eta-bias) headers and
+/// are then filled with the `Meta::default` sentinel (0.0).
+const META_KEYS_OPTIONAL: &[&str] = &["eta_bias"];
 
 /// Strict object schema: every schema key exactly once, no unknown keys.
 fn check_keys(obj: &[(String, json::Json)], schema: &[&str], what: &str) -> Result<(), String> {
@@ -1250,7 +1277,11 @@ fn parse_meta_header(j: &json::Json) -> Result<Meta, String> {
         .ok_or("header: missing 'meta'")?
         .as_obj()
         .map_err(|e| format!("header meta: {e}"))?;
-    check_keys(fields, META_KEYS, "meta")?;
+    // "eta_bias" is OPTIONAL (old pre-eta-bias headers legitimately lack it;
+    // the loader fills the Meta::default 0.0 = the unset sentinel, see the
+    // Meta field doc + META_KEYS_OPTIONAL). No other legacy key may be
+    // absent, and unknown keys stay strict-error.
+    check_keys_opt(fields, META_KEYS, META_KEYS_OPTIONAL, "meta")?;
     let g = |k: &str| -> Result<&json::Json, String> {
         j.get("meta")
             .and_then(|m| m.get(k))
@@ -1259,6 +1290,14 @@ fn parse_meta_header(j: &json::Json) -> Result<Meta, String> {
     let steps_trained = g("steps_trained")?.as_u64()?;
     let eta = g("eta")?.as_f32()?;
     let eta_out = g("eta_out")?.as_f32()?;
+    // Optional on READ (old files): absent keys load as 0.0 (the unset
+    // sentinel — train.rs's rate injection then fills it from the CLI).
+    let eta_bias = fields
+        .iter()
+        .find(|(k, _)| k == "eta_bias")
+        .map(|(_, v)| v.as_f32())
+        .transpose()?
+        .unwrap_or(0.0);
     let lambda_reg = g("lambda_reg")?.as_f32()?;
     let batch = g("batch")?.as_u32()?;
     let window = g("window")?.as_u32()?;
@@ -1273,6 +1312,7 @@ fn parse_meta_header(j: &json::Json) -> Result<Meta, String> {
         steps_trained,
         eta,
         eta_out,
+        eta_bias,
         lambda_reg,
         batch,
         window,
@@ -2064,6 +2104,7 @@ mod tests {
         meta.steps_trained = 17;
         meta.eta = 0.003;
         meta.eta_out = 0.01;
+        meta.eta_bias = 0.05;
         meta.lambda_reg = 0.002;
         meta.batch = 3;
         meta.window = 64;
@@ -2080,7 +2121,87 @@ mod tests {
         assert_eq!(model.meta, back.meta);
         let s = back.summary_line();
         assert!(s.contains("steps 17") && s.contains("10.6M"), "{s}");
+        // --eta-bias: the resolved bias rate rides meta through save/load
+        // (writer always emits it; the roundtrip is bit-exact).
+        assert!(s.contains("eta_bias 0.05"), "{s}");
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn eta_bias_roundtrip_bit_exact_and_old_files_load_unsent() {
+        // (a) A chosen resolved eta_bias survives save→load BIT-EXACTLY (the
+        // header value rides json_f32's shortest-roundtrip form).
+        let topo = small_topo();
+        let mut meta = Meta::default();
+        meta.eta = 0.008;
+        meta.eta_out = 0.008;
+        meta.eta_bias = 0.05;
+        let model = Model::new_random(topo.clone(), 7, meta);
+        let p = tmp_path("etabias_rt");
+        model.save(&p).unwrap();
+        let back = Model::load(&p).unwrap_or_else(|e| panic!("load: {e}"));
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(back.meta.eta_bias.to_bits(), 0.05f32.to_bits());
+
+        // (b) An OLD-style header WITHOUT "eta_bias" still loads, with
+        // meta.eta_bias == 0.0 (the unset sentinel: train.rs's rate
+        // injection fills it from the CLI). Build the fixture by taking a
+        // saved header and splicing the eta_bias key out (the current
+        // writer always emits it).
+        let model_old = Model::new_random(topo, 8, Meta::default());
+        let p2 = tmp_path("etabias_old");
+        model_old.save(&p2).unwrap();
+        let bytes = std::fs::read(&p2).unwrap();
+        std::fs::remove_file(&p2).unwrap();
+        let json_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let header = std::str::from_utf8(&bytes[16..16 + json_len])
+            .expect("header JSON is valid UTF-8")
+            .to_string();
+        let needle = {
+            // The writer emits `eta_bias` between eta_out and lambda_reg.
+            let start = header
+                .find("\"eta_bias\":")
+                .expect("fixture premise: the writer emits eta_bias");
+            let end = header[start..]
+                .find(",\"lambda_reg\"")
+                .expect("lambda_reg follows eta_bias");
+            (start, start + end + 1) // +1 keeps the leading comma
+        };
+        let old_header = format!(
+            "{}{}",
+            &header[..needle.0],
+            &header[needle.1..]
+        );
+        assert!(
+            !old_header.contains("eta_bias"),
+            "fixture premise: eta_bias spliced out"
+        );
+        let mut buf = Vec::new();
+        buf.extend_from_slice(MAGIC);
+        buf.extend_from_slice(&VERSION.to_le_bytes());
+        buf.extend_from_slice(&(old_header.len() as u32).to_le_bytes());
+        buf.extend_from_slice(old_header.as_bytes());
+        buf.extend_from_slice(&bytes[16 + json_len..]);
+        let p3 = tmp_path("etabias_old_spliced");
+        std::fs::write(&p3, &buf).unwrap();
+        let r = Model::load(&p3);
+        let _ = std::fs::remove_file(&p3);
+        let old = r.unwrap_or_else(|e| panic!("an old header without eta_bias must load: {e}"));
+        assert_eq!(old.meta.eta_bias, 0.0, "absent key = the unset sentinel");
+        // ...and the strict schema still rejects an UNKNOWN key (old
+        // discipline preserved for everything but the new optional key).
+        let bad_header = old_header.replace("\"eta\":", "\"eta_nope\":");
+        let mut buf2 = Vec::new();
+        buf2.extend_from_slice(MAGIC);
+        buf2.extend_from_slice(&VERSION.to_le_bytes());
+        buf2.extend_from_slice(&(bad_header.len() as u32).to_le_bytes());
+        buf2.extend_from_slice(bad_header.as_bytes());
+        buf2.extend_from_slice(&bytes[16 + json_len..]);
+        let p4 = tmp_path("etabias_unknown");
+        std::fs::write(&p4, &buf2).unwrap();
+        let r2 = Model::load(&p4);
+        let _ = std::fs::remove_file(&p4);
+        assert!(r2.is_err(), "an unknown meta key must stay a load error");
     }
 
     #[test]

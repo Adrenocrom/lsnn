@@ -65,6 +65,7 @@ accepted set is a usage error, exit 2):
   --steps N              training windows 1..=10000000 (train; default 200)
   --eta F                hidden learning rate (default 0.005; train, run)
   --eta-out F            readout learning rate (default 0.001; train, run)
+  --eta-bias <rate>        readout-bias learning rate (default: eta-out)
   --lambda-reg F         rate-regularizer strength (default 0.001; train, run)
   --tau-a F              ALIF adaptation tau in ms, > 0 (default 2000; train)
   --beta F               adaptation strength (default 0.07; train)
@@ -209,7 +210,8 @@ impl Mode {
 /// set are rejected (exit 2) instead of being silently ignored per mode cfg.
 const TRAIN_FLAGS: &[&str] = &[
     "--source", "--hidden", "--batch", "--window", "--steps", "--eta",
-    "--eta-out", "--lambda-reg", "--tau-a", "--beta", "--alif-fraction",
+    "--eta-out", "--eta-bias", "--lambda-reg", "--tau-a", "--beta",
+    "--alif-fraction",
     "--refrac", "--r-target", "--fb-scale", "--seed", "--load", "--save",
     "--autosave-k", "--allow-big", "--state", "--burn-in", "--reset-every",
     "--reset-jitter", "--noise-std", "--init-wout", "--learn-bias",
@@ -232,7 +234,7 @@ const GEN_FLAGS: &[&str] = &[
 /// Every flag this parser knows (anything else is "unknown flag").
 const KNOWN_FLAGS: &[&str] = &[
     "--allow-big", "--source", "--hidden", "--batch", "--window", "--steps",
-    "--eta", "--eta-out", "--lambda-reg", "--tau-a", "--beta",
+    "--eta", "--eta-out", "--eta-bias", "--lambda-reg", "--tau-a", "--beta",
     "--alif-fraction", "--refrac", "--r-target", "--fb-scale", "--seed",
     "--load", "--save", "--autosave-k", "--len", "--temperature", "--prompt",
     "--learn", "--state", "--burn-in", "--reset-every", "--reset-jitter",
@@ -429,6 +431,7 @@ fn dispatch(cfg: Cfg) -> Result<(), String> {
                 steps: f.steps,
                 eta: f.eta,
                 eta_out: f.eta_out,
+                eta_bias: f.eta_bias,
                 lambda_reg: f.lambda_reg,
                 seed: f.seed,
                 autosave_k: f.autosave_k,
@@ -568,6 +571,13 @@ struct Flags {
     steps: u32,
     eta: f32,
     eta_out: f32,
+    /// `--eta-bias <rate>` (train): the readout-bias learning rate,
+    /// decoupling it from the WOUT dose (`--eta-out`). `None` = NOT GIVEN —
+    /// the effective rate is `eta_out` (the exact pre-flag behaviour);
+    /// `Some(v)` overrides ONLY the bias rate. Validation mirrors
+    /// `--eta-out` (finite >= 0; 0 = a legitimate off switch for the
+    /// readout-bias learning).
+    eta_bias: Option<f32>,
     lambda_reg: f32,
     tau_a: f32,
     beta: f32,
@@ -661,6 +671,9 @@ impl Default for Flags {
             steps: 200,
             eta: 0.005,
             eta_out: 0.001,
+            // --eta-bias: None = NOT GIVEN — the effective rate falls back
+            // to eta_out (the bit-identical pre-flag default).
+            eta_bias: None,
             lambda_reg: 0.001,
             tau_a: 2000.0,
             beta: 0.07,
@@ -780,6 +793,10 @@ fn parse_flags(argv: &[String], mode: Mode) -> Result<Flags, FlagError> {
             "--steps" => f.steps = num_u32(key, &take_val(&mut i, key)?)?,
             "--eta" => f.eta = num_f32(key, &take_val(&mut i, key)?)?,
             "--eta-out" => f.eta_out = num_f32(key, &take_val(&mut i, key)?)?,
+            // --eta-bias <rate>: the readout-bias learning rate (train-only,
+            // --eta-out shape). None = not given (the effective rate is
+            // eta_out); Some(v) rides the same validation pass as --eta-out.
+            "--eta-bias" => f.eta_bias = Some(num_f32(key, &take_val(&mut i, key)?)?),
             "--lambda-reg" => f.lambda_reg = num_f32(key, &take_val(&mut i, key)?)?,
             "--tau-a" => f.tau_a = num_f32(key, &take_val(&mut i, key)?)?,
             "--beta" => f.beta = num_f32(key, &take_val(&mut i, key)?)?,
@@ -952,6 +969,13 @@ fn validate_flags(f: &mut Flags) -> Result<(), String> {
     }
     if !(f.eta_out.is_finite() && f.eta_out >= 0.0) {
         return Err(format!("--eta-out must be finite >= 0, got {}", f.eta_out));
+    }
+    // --eta-bias mirrors --eta-out exactly (finite >= 0; 0 = a legitimate
+    // off switch for the readout-bias learning; NaN/±inf are usage errors).
+    if let Some(eb) = f.eta_bias {
+        if !(eb.is_finite() && eb >= 0.0) {
+            return Err(format!("--eta-bias must be finite >= 0, got {}", eb));
+        }
     }
     if !(f.lambda_reg.is_finite() && f.lambda_reg >= 0.0) {
         return Err(format!("--lambda-reg must be finite >= 0, got {}", f.lambda_reg));

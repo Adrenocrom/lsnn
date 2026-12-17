@@ -70,7 +70,7 @@ below. Accepted flag sets (exact, per the governance lists in `src/main.rs`):
 
 | mode | accepted flags |
 |---|---|
-| `train` | `--source` `--hidden` `--batch` `--window` `--steps` `--eta` `--eta-out` `--lambda-reg` `--tau-a` `--beta` `--alif-fraction` `--refrac` `--r-target` `--fb-scale` `--seed` `--load` `--save` `--autosave-k` `--allow-big` `--state` `--burn-in` `--reset-every` `--reset-jitter` `--noise-std` `--learn-bias` `--steps-per-byte` `--adam` `--adam-beta1` `--adam-beta2` `--adam-eps` `--kp` `--kp-decay` |
+| `train` | `--source` `--hidden` `--batch` `--window` `--steps` `--eta` `--eta-out` `--eta-bias` `--lambda-reg` `--tau-a` `--beta` `--alif-fraction` `--refrac` `--r-target` `--fb-scale` `--seed` `--load` `--save` `--autosave-k` `--allow-big` `--state` `--burn-in` `--reset-every` `--reset-jitter` `--noise-std` `--init-wout` `--learn-bias` `--steps-per-byte` `--adam` `--adam-beta1` `--adam-beta2` `--adam-eps` `--kp` `--kp-decay` |
 | `run` | `--load` `--save` `--learn` `--autosave-k` `--window` `--state` `--steps-per-byte` `--adam` `--adam-beta1` `--adam-beta2` `--adam-eps` `--kp` `--kp-decay` |
 | `chat` | `--load` `--save` `--learn` `--autosave-k` `--window` `--state` `--steps-per-byte` `--adam` `--adam-beta1` `--adam-beta2` `--adam-eps` `--kp` `--kp-decay` (same set as `run`) |
 | `generate` | `--load` `--prompt` `--source` `--len` `--temperature` `--seed` `--state` `--steps-per-byte` |
@@ -97,7 +97,7 @@ presentation).
 drift L1 print on the first and every 25th window. At the end of the run the
 summary additionally prints an ALWAYS-ON **init-relative drift block** (`init
 drift (vs pinned init, ideas.md readout-dominance check)` with the per-family
-`init drift W|WOUT|BIAS|HBIAS: l1 X rel_l1 Y|n/a` lines and a final
+`init drift W|WOUT|OUTBIAS|IBIAS: l1 X rel_l1 Y|n/a` lines and a final
 `verdict:` line) — see the B4 bullet under Mechanism below: it answers how
 far the recurrent weights moved from the model AS LOADED, distinct from the
 per-window RECENT drift line that re-baselines after every state reset.
@@ -111,6 +111,7 @@ per-window RECENT drift line that re-baselines after every state reset.
 | `--steps N` | 200 | u32, training windows | 1..=10,000,000 |
 | `--eta F` | 0.005 | f32, window-mean rate | finite ≥ 0 |
 | `--eta-out F` | 0.001 | f32, window-mean rate | finite ≥ 0 |
+| `--eta-bias F` | eta-out | f32, window-mean rate | finite ≥ 0 (0 = bias learning off; train only) |
 | `--lambda-reg F` | 0.001 | f32 | finite ≥ 0 |
 | `--tau-a F` | 2000 | f32, ms | finite > 0 |
 | `--beta F` | 0.07 | f32 | finite ≥ 0 |
@@ -242,6 +243,27 @@ Mechanism:
   persisted in the savefile (schedule-flag class, like `--noise-std`) —
   the train banner states it per run (`init-wout: <mode> (fresh-model
   readout init; gauss|zero|small)`).
+- `Readout-bias dose decoupling` — `--eta-bias <rate>` (train-only, default
+  = eta-out): **the readout bias learns at its OWN rate, decoupled from the
+  WOUT dose.** The readout bias (`BIASBUF[0..n_out]`, updated by
+  `reduce_bias` — ALWAYS learned, outside the `--learn-bias` gate which
+  covers only the hidden I_bias) previously shared `--eta-out` with WOUT:
+  at the weak-but-alive dose 0.008 (the t4 regime) the bias moved l1 ~1
+  over 3000 windows — far too slow to fit the byte-frequency prior — while
+  every larger dose (≥ 0.025) runs WOUT into the 11–21 runaway band
+  (t3e/t4b). A separate rate breaks that seesaw: `--eta-bias 0.05` drives
+  the bias-only path (the same pathway t1/t2's kp annihilation used, BIAS
+  l1 ~175) while WOUT keeps its 0.008 dose. Fresh-build models resolve the
+  effective rate immediately and stamp it into the savefile meta
+  (`eta_bias`, default = eta_out — bit-identical pre-flag behaviour);
+  on `--load` a stored `eta_bias > 0` is authoritative, `0.0` (old files)
+  is filled from the CLI (flag, else eta-out), and a fresh `--eta-bias 0`
+  disables readout-bias learning and is preserved on save. The train
+  banner's `hyper:` line states the effective `eta_bias` after `eta_out`.
+  (Drift-label hygiene shipped with this flag: the end-of-run block prints
+  the readout bias as `OUTBIAS` and the hidden I_bias as `IBIAS` — the old
+  `BIAS`/`HBIAS` spellings were routinely misread as the other families;
+  historical run logs keep the old spellings.)
 - `--learn-bias on|off` (P7 B3, train-only): **learnable hidden bias
   current I_bias** (ideas.md §3/§4 `Prevent Baseline Drift with Learnable
   Neuron Biases`). On continuous streams the slow adaptive-threshold state
@@ -331,11 +353,13 @@ Mechanism:
   W_rec_init‖ / ‖W_rec_init‖`; "if W_rec barely moved (< 1–5% change)
   while W^out changed a lot, W^out solved the task as a reservoir"). Each
   learned parameter family — packed recurrent+input W, readout WOUT,
-  readout BIAS, hidden HBIAS — is compared against the model AS
+  readout bias (OUTBIAS, ALWAYS learned, its rate is `--eta-bias`'s
+  domain), hidden bias I_bias (IBIAS, gated by `--learn-bias`) — is
+  compared against the model AS
   LOADED/BUILT at train startup (the "pinned init"; deterministic per
   `--seed` for a fresh build) with
   `rel_l1 = L1(current − init) / L1(init)` plus the absolute L1; a family
-  whose init is all zeros (fresh readout BIAS, a never-learned HBIAS)
+  whose init is all zeros (fresh OUTBIAS, a never-learned IBIAS)
   prints `rel_l1 n/a` (the relative measure is undefined there). The W
   family drives the verdict line: `rel_l1 < 0.01` ⇒
   `reservoir regime (score likely carried by readout)` (the strict end of
@@ -545,6 +569,8 @@ batch rows packed inside); readback stagings are sized once per engine.
 ### Persistence & load semantics
 
 - Persisted in the header **meta**: `steps_trained`, `eta`, `eta_out`,
+  `eta_bias` (the resolved readout-bias rate; OPTIONAL on read — old
+  headers without the key load with `eta_bias = 0.0`, the unset sentinel),
   `lambda_reg`, `batch`, `window`, `created`. Persisted in the header
   **topology**: `input` (fixed 256), `hidden[]`, `readout` (fixed 256),
   `dt_ms`, `alif_fraction`, `refrac_steps`, `tau_m_ms`, `tau_a_ms`, `beta`,
@@ -581,8 +607,16 @@ batch rows packed inside); readback stagings are sized once per engine.
 - CLI learning rates reach a loaded model only when its meta is
   schedule-agnostic: if `meta.eta == 0.0 && meta.eta_out == 0.0`, the CLI
   `--eta`/`--eta-out`/`--lambda-reg` are stamped in (learn windows otherwise
-  fail the engine guard "learn=true requires eta/eta_out > 0 in the model
-  meta"). A model saved with non-zero rates keeps them on reload.
+  fail the engine guard "learn=true requires eta/eta_out/eta_bias > 0 in the
+  model meta"). A model saved with non-zero rates keeps them on reload.
+- `--eta-bias` (train-only) follows the SENTINEL rule on load:
+  `meta.eta_bias == 0.0` means UNSET (every savefile written before the
+  flag) and is filled from the CLI (`--eta-bias` when given, else the CLI
+  `--eta-out`); a stored `meta.eta_bias > 0` is AUTHORITATIVE for the bias
+  rate. A fresh-build `--eta-bias 0` legitimately disables readout-bias
+  learning and is preserved on save (0.0 is only re-injected into
+  models whose stored rates were both zero — the frozen-model class the
+  eta/eta_out rule already treats the same way).
 
 ### Full network state (warm reload)
 
@@ -629,6 +663,7 @@ the same network, resumed.
 header length, then the header JSON — topology (`input/hidden[]/readout`,
 `dt_ms`, ALIF/tau/beta/gamma hyperparams, `r_target` and per-block
 `{kind,rows,cols}` list), meta (`steps_trained`, `eta`, `eta_out`,
+`eta_bias` — optional on read, old headers without it load as 0.0 = unset,
 `lambda_reg`, `batch`, `window`, `created`) and, when the model carries a
 state, an optional `state` object (`batch`, `cursor`, `corpus_len`) —
 followed by sections, each `[u32 id][u32 count][…]`: `0` = packed weights in

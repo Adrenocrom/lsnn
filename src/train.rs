@@ -117,6 +117,12 @@ pub struct TrainCfg {
     pub steps: u32,
     pub eta: f32,
     pub eta_out: f32,
+    /// `--eta-bias` (train): the readout-bias learning rate. `None` =
+    /// NOT GIVEN — the effective rate falls back to `eta_out` (the
+    /// bit-identical pre-flag behaviour); `Some(v)` overrides the bias rate
+    /// only (WOUT keeps `eta_out`). The resolved effective value is stamped
+    /// into the model meta (`Meta::eta_bias`) so save/load resumes it.
+    pub eta_bias: Option<f32>,
     pub lambda_reg: f32,
     pub seed: u64,
     /// Autosave interval in windows (0 = off).
@@ -227,6 +233,7 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
         cfg.seed,
         cfg.eta,
         cfg.eta_out,
+        cfg.eta_bias,
         cfg.lambda_reg,
         cfg.batch,
         cfg.window,
@@ -885,11 +892,17 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
     if windows > 0 {
         let final_model = engine.read_model().map_err(|e| e.to_string())?;
         println!("init drift (vs pinned init, ideas.md readout-dominance check):");
+        // Label hygiene (2026-12-17 re-attribution): the families are
+        // READOUT bias ("OUTBIAS", always learned, its rate is --eta-bias's
+        // domain) and the I_bias HIDDEN-bias tensor ("IBIAS", gated by
+        // --learn-bias). The old labels ("BIAS"/"HBIAS") were routinely
+        // misread as the other families; historical logs keep the old
+        // spellings (runs/ is never rewritten).
         for (label, init, cur) in [
             ("W", &init_snapshot.w, &final_model.weights),
             ("WOUT", &init_snapshot.wout, &final_model.wout),
-            ("BIAS", &init_snapshot.bias, &final_model.bias),
-            ("HBIAS", &init_snapshot.hbias, &final_model.hbias),
+            ("OUTBIAS", &init_snapshot.bias, &final_model.bias),
+            ("IBIAS", &init_snapshot.hbias, &final_model.hbias),
         ] {
             let st = drift_stats(init, cur);
             let rel = match st.rel_l1 {
@@ -1108,6 +1121,18 @@ pub fn reservoir_verdict(w_rel_l1: Option<f32>) -> String {
 /// NO learning rates (eta == eta_out == 0.0) gets the CLI rates so learn
 /// windows pass the engine guard (frozen/save-only models stay frozen).
 ///
+/// `--eta-bias` (train only): the readout-bias rate decoupled from the WOUT
+/// dose. FRESH-build models resolve the effective rate immediately —
+/// `cli --eta-bias` when given, else `eta_out` (so a flag-less build
+/// stamps `meta.eta_bias == eta_out` and the pre-flag behaviour is
+/// bit-identical; note a fresh-build `--eta-bias 0` legitimately DISABLES
+/// readout-bias learning and is preserved on save). LOADED models follow
+/// the sentinel rule: a stored `meta.eta_bias > 0` is AUTHORITATIVE for the
+/// bias rate; `meta.eta_bias == 0.0` means UNSET (old savefiles) and gets
+/// the CLI resolution (`--eta-bias` when given, else the CLI `eta_out`) —
+/// same direction as the eta/eta_out injection above, so old files keep
+/// training exactly as before.
+///
 /// `--init-wout` (train only) rides the FRESH-BUILD branch only: `wout_init`
 /// is `WoutInit::Gauss` (the callers' default = the exact pre-flag
 /// behaviour, bit-identical for every seed) or `Zero`/`Small` from the CLI
@@ -1128,6 +1153,7 @@ pub fn load_or_build_model(
     seed: u64,
     eta: f32,
     eta_out: f32,
+    eta_bias: Option<f32>,
     lambda_reg: f32,
     batch: u32,
     window: u32,
@@ -1142,6 +1168,16 @@ pub fn load_or_build_model(
                 m.meta.eta = eta;
                 m.meta.eta_out = eta_out;
                 m.meta.lambda_reg = lambda_reg;
+            }
+            // SENTINEL RULE (see the fn doc): meta.eta_bias == 0.0 means
+            // UNSET (old savefiles or an all-rates-zero meta) — fill it
+            // from the CLI (`--eta-bias` when given, else the CLI eta_out).
+            // A stored meta.eta_bias > 0 is authoritative (it is resolved
+            // and stamped at the model's build/train time). A fresh-build
+            // `--eta-bias 0` (disable readout-bias learning) is therefore
+            // preserved on save/load: 0.0 stays 0.0 on every later load.
+            if m.meta.eta_bias == 0.0 {
+                m.meta.eta_bias = eta_bias.unwrap_or(eta_out);
             }
             // `--state off`: drop the persisted recurrent/adaptive buffers so
             // the engine starts from a zeroed (cold) state.
@@ -1159,10 +1195,15 @@ pub fn load_or_build_model(
             } else {
                 Topology::from_hidden(layers, neuron)?
             };
+            // Fresh build: the effective eta_bias is resolved HERE — the CLI
+            // flag when given, else eta_out (the pre-flag behaviour, so a
+            // flag-less model's meta carries eta_bias == eta_out and the
+            // engine's reduce_bias arithmetic is bit-identical).
             let meta = Meta {
                 steps_trained: 0,
                 eta,
                 eta_out,
+                eta_bias: eta_bias.unwrap_or(eta_out),
                 lambda_reg,
                 batch,
                 window,
@@ -1205,11 +1246,16 @@ pub fn print_banner(
     println!("adapter: {}", engine.adapter_label());
     println!("{}", topo.summary_line());
     let n = &topo.neuron;
+    // --eta-bias: the hyper line states the EFFECTIVE readout-bias rate
+    // (meta.eta_bias — resolved at load_or_build_model: the CLI flag when
+    // given, else eta_out; the flag-less line is thus unchanged value-wise
+    // but now states the bias rate explicitly).
     println!(
-        "hyper: eta {} eta_out {} lambda {} tau_a {} beta {} alif {} refrac {} \
+        "hyper: eta {} eta_out {} eta_bias {} lambda {} tau_a {} beta {} alif {} refrac {} \
          r_target {} window {} batch {} seed {}",
         meta.eta,
         meta.eta_out,
+        meta.eta_bias,
         meta.lambda_reg,
         n.tau_a_ms,
         n.beta,

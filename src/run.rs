@@ -284,6 +284,9 @@ pub fn run_repl(cfg: &RunCfg) -> Result<(), String> {
         cfg.seed,
         cfg.eta,
         cfg.eta_out,
+        // --eta-bias is train-only: run rides the default resolution (the
+        // bias rate = eta_out, the pre-flag behaviour).
+        None,
         cfg.lambda_reg,
         1,
         cfg.window,

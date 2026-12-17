@@ -335,11 +335,17 @@ struct ParamsStatic {
     adam_eps: f32,
     kp: u32,
     kp_decay: f32,
+    // --eta-bias (train): the readout-bias learning rate, SAME window-mean
+    // treatment as eta/eta_out (P.eta_bias = meta.eta_bias / window,
+    // host-computed in gpu.rs params_of). Occupies the FIRST of the two
+    // former uniform-address-space pad words — the kappa_m precedent — so
+    // the uniform's total 96 B size is unchanged. Only reduce_bias reads
+    // it; the WOUT updates keep P.eta_out.
+    eta_bias: f32,
     // Uniform address-space padding: the WGSL uniform layout rounds struct
-    // sizes up to a multiple of 16 B, so the six optimizer fields (24 B on
-    // top of the legacy 64 B = 88 B) are padded to 96 B. The fields are
-    // never read; the host uploads zeros.
-    adam_pad0: u32,
+    // sizes up to a multiple of 16 B, so the optimizer fields + eta_bias
+    // (28 B on top of the legacy 64 B = 92 B) are padded to 96 B. This
+    // second former pad word is never read; the host uploads a zero.
     adam_pad1: u32,
 }
 
@@ -1119,11 +1125,17 @@ fn reduce_bias(@builtin(global_invocation_id) gid: vec3<u32>) {
         let vv = P.adam_beta2 * M_IBX[P.n_out + k] + (1.0 - P.adam_beta2) * sum * sum;
         M_IBX[k] = mm;
         M_IBX[P.n_out + k] = vv;
-        let step = P.eta_out * (mm / c1) / (sqrt(vv / c2) + P.adam_eps);
+        // --eta-bias: the readout bias takes its OWN rate (decoupled from
+        // the WOUT dose by --eta-bias; params_of fills it with
+        // meta.eta_out when the CLI flag is absent — the pre-flag behaviour
+        // is bit-identical because the resolved value equals eta_out there).
+        let step = P.eta_bias * (mm / c1) / (sqrt(vv / c2) + P.adam_eps);
         BIASBUF[k] = clamp(BIASBUF[k] - clamp(step, -CLAMP_DW, CLAMP_DW), -CLAMP_W, CLAMP_W);
     } else {
-        // Legacy path — expression text unchanged.
-        let db = clamp(P.eta_out * sum, -CLAMP_DW, CLAMP_DW);
+        // Legacy path — expression text unchanged (the only substitution is
+        // P.eta_out -> P.eta_bias: params_of pins them equal when
+        // --eta-bias is absent, so the pre-flag arithmetic is bit-identical).
+        let db = clamp(P.eta_bias * sum, -CLAMP_DW, CLAMP_DW);
         BIASBUF[k] = clamp(BIASBUF[k] - db, -CLAMP_W, CLAMP_W);
     }
 }

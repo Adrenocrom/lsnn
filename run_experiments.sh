@@ -5,8 +5,9 @@
 # gate) -> t3/t3b/t3c/t3d/t3e (living-readout escape attempts) -> t4 (the
 # structural on-ramp: zero-init readout, saturation never reached) -> t4b
 # (t4's pre-registered flat contingency: same command, --eta-out 0.025) ->
-# f1..f5 fallbacks (one knob changed per run). Raw output -> runs/<task>.log;
-# judgement -> runs/<task>.verdict.
+# t5 (the readout-bias decoupling: t4 with --eta-out 0.008 and the readout
+# bias free to move at --eta-bias 0.05) -> f1..f5 fallbacks (one knob changed
+# per run). Raw output -> runs/<task>.log; judgement -> runs/<task>.verdict.
 
 set -u -o pipefail
 
@@ -52,7 +53,7 @@ fi
 SRC="${LSNN_SOURCE:-corpus.txt}"
 
 RUNS_DIR=runs
-TASKS="t1 t2 t3 t3b t3c t3d t3e t4 t4b f1 f2 f3 f4 f5"   # unquoted $TASKS in `for` is intended: fixed words
+TASKS="t1 t2 t3 t3b t3c t3d t3e t4 t4b t5 f1 f2 f3 f4 f5"   # unquoted $TASKS in `for` is intended: fixed words
 mkdir -p "$RUNS_DIR" || exit 1
 
 # t1 baseline snapshot used by the t2 gate. Initialized empty at top level so
@@ -66,7 +67,7 @@ now_iso() { date -Is; }   # sortable ISO-8601 stamp for verdict provenance lines
 write_usage() {
     cat <<'USAGE'
 Usage: bash run_experiments.sh <task>
-  <task> ∈ { t1, t2, t3, t3b, t3c, t3d, t3e, t4, t4b, f1, f2, f3, f4, f5, all, status, plan, help }
+  <task> ∈ { t1, t2, t3, t3b, t3c, t3d, t3e, t4, t4b, t5, f1, f2, f3, f4, f5, all, status, plan, help }
 Env: LSNN_BIN (binary), LSNN_SOURCE (training file, default test.txt)
 USAGE
     return 0
@@ -163,6 +164,27 @@ build_t4b() {
     task_args=(train --source "$SRC" --hidden 1024,1024 --window 64 --batch 1 --steps 3000
         --adam on --kp off --learn-bias off --eta 0.01 --eta-out 0.025 --init-wout zero
         --seed 42 --save "$RUNS_DIR/t4b.lsnn")
+    return 0
+}
+
+build_t5() {
+    # t5: the readout-bias DECOUPLING — the t4 command (weak-but-alive WOUT:
+    # eta-out 0.008, zero init) with the readout bias free to move at its OWN
+    # healthy rate --eta-bias 0.05 (~6x t4's 0.008; t2's BIAS l1 ~175 under
+    # kp annihilation came from the same bias-only pathway). The bias is NOT
+    # part of the 1024x256 WOUT saturation problem, and the WOUT dose seesaw
+    # (0.008 idle-weak vs 0.025 runaway) has no learning window — so the one
+    # lever that can fit the 3.005 unigram plateau WHILE the readout stays
+    # alive is bias-only learning (the flag is train-only per main.rs; the
+    # drift block's readout-bias row prints under its renamed OUTBIAS label).
+    # Gate: the same sustained 4-of-last-6 escape rule as t4/t4b (verdict
+    # auto-classifies ESCAPED/STALLED). Contingencies in task.md: flat ~4.6-5
+    # => eta-bias insufficient (t5b at 0.15, registered only after t5's
+    # verdict); runaway 11-21 => bias dose too high — WOUT-axis on-ramps next.
+    task_args=(train --source "$SRC" --hidden 1024,1024 --window 64 --batch 1 --steps 3000
+        --adam on --kp off --learn-bias off --eta 0.01 --eta-out 0.008 --eta-bias 0.05
+        --init-wout zero
+        --seed 42 --save "$RUNS_DIR/t5.lsnn")
     return 0
 }
 
@@ -293,7 +315,9 @@ run_task() {
 #   drift attribution (end of every completed run):
 #     init drift WOUT: l1 2542.1721 rel_l1 0.2748
 #     $1=init $2=drift $3=WOUT: $4=l1 $5=<l1> $6=rel_l1 $7=<rel_l1>
-#     W:/WOUT: carry a numeric $7 (rel_l1 value); BIAS/HBIAS carry "n/a" there.
+#     W:/WOUT: carry a numeric $7 (rel_l1 value); OUTBIAS/IBIAS carry "n/a"
+#     there (the train.rs drift labels; historical logs print the old
+#     "BIAS"/"HBIAS" spellings — those log lines were never rewritten).
 #     NOTE: rel_l1's VALUE is field 7 — $5 is the raw l1 (e.g. thousands), which
 #     would be meaningless against the rel_l1 gate thresholds (corrected
 #     2026-12-16: PASS band rel_l1 in [0.8, 1.5], refutation rel_l1 <= 0.3).
@@ -489,7 +513,7 @@ gate_t2() {
 }
 
 gate_escape() {
-    # t3/t3b/t3c/t3d/f* gates: ESCAPED iff the sustained detector fires on a COMPLETED
+    # t3/t3b/t3c/t3d/t4/t4b/t5/f* gates: ESCAPED iff the sustained detector fires on a COMPLETED
     # run; STALLED iff completed but still on the plateau; INCOMPLETE/LAUNCH_FAIL
     # otherwise. A crashed run must never be read as STALLED evidence.
     local logp="$RUNS_DIR/$task.log" verdict
@@ -594,7 +618,7 @@ run_and_verdict() {
             delta_loss="$(awk -v x="$task_final_loss" -v y="$t1_final_loss" 'BEGIN { d = x+0 - (y+0); if (d < 0) d = -d; printf "%.3f", d }')"
             delta_acc="$(awk -v x="$task_final_acc" -v y="$t1_final_acc" 'BEGIN { d = x+0 - (y+0); if (d < 0) d = -d; printf "%.3f", d }')"
             ;;
-        t3|t3b|t3c|t3d|t3e|t4|t4b|f1|f2|f3|f4|f5)
+        t3|t3b|t3c|t3d|t3e|t4|t4b|t5|f1|f2|f3|f4|f5)
             gate_escape
             task_verdict="$escape_verdict"
             ;;
@@ -800,7 +824,7 @@ Automates the ladder from task.md against the lsnn GPU byte-trainer: each task
 runs the trainer once, streams output into runs/<task>.log (with a provenance
 header) and writes a judgement to runs/<task>.verdict.
 
-Escape criterion (t3/t3b/t3c/t3d/t4/f1..f5): ESCAPED requires SUSTAINED improvement — among
+Escape criterion (t3/t3b/t3c/t3d/t4/t4b/t5/f1..f5): ESCAPED requires SUSTAINED improvement — among
 the last 6 eval lines (evals print every 25 windows, so 6 evals = 600 windows) at
 least 4 must show loss < 2.7, OR at least 4 must show acc > 0.20, each criterion
 counted independently and never mixed. 4-of-6 is required because a known-dead
@@ -819,6 +843,17 @@ Expect the same unsaturated start as t4 (win-1 loss ~5.4-5.6, near ln 256 =
 below the ~4.5 stall floor t4 recorded, e.g. toward 3.9 and lower, with acc
 rising) or another flat stall (t4: 4.664/0.075, escape 0/6)? Flat again =>
 the remaining on-ramps per task.md: L2/decay on WOUT, temperature/clamp.
+
+t5 = the readout-bias decoupling (task.md 2026-12-17 pre-registration): the t4
+command (weak-but-alive WOUT: eta-out 0.008, --init-wout zero) with the
+readout bias free to move at its OWN rate --eta-bias 0.05 (~6x t4's 0.008).
+The bias is NOT part of the 1024x256 WOUT saturation problem and the WOUT
+dose seesaw has no learning window, so the one lever that can fit the 3.005
+unigram plateau while the readout stays alive is bias-only learning. Same
+sustained 4-of-last-6 escape gate as t4/t4b; verdict auto-classifies
+ESCAPED/STALLED. Contingencies per task.md: flat ~4.6-5 => t5b (--eta-bias
+0.15, registered only after t5's verdict); runaway 11-21 => WOUT-axis
+on-ramps (temperature/clamp) stay next.
 
 Gate thresholds (t1): decide IN-BAND first — final loss in [2.75, 3.35] (order-0
 entropy H1 = 3.005 +/- 0.35) AND final acc in [0.10, 0.22] (unigram argmax ~
@@ -939,7 +974,7 @@ run_all() {
 # --------------------------------------------------------------- main dispatch
 
 case "${1:-}" in
-    t1|t2|t3|t3b|t3c|t3d|t3e|t4|t4b|f1|f2|f3|f4|f5)
+    t1|t2|t3|t3b|t3c|t3d|t3e|t4|t4b|t5|f1|f2|f3|f4|f5)
         run_and_verdict "$1"
         # A trainer failure or crashed run is recorded in its verdict file — the
         # script itself succeeded and must not end with a traceback.

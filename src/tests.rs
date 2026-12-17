@@ -92,6 +92,9 @@ fn defaults_match_contract() {
     // 3.3 defaults: KP OFF, decay 0.001.
     assert!(!f.kp, "kp off by default (FB stays write-free)");
     assert!((f.kp_decay - 0.001).abs() < 1e-9, "kp-decay default 0.001");
+    // --eta-bias default: None = NOT GIVEN — the effective rate falls back
+    // to eta_out (the bit-identical pre-flag behaviour).
+    assert!(f.eta_bias.is_none(), "eta-bias None by default (falls back to eta_out)");
 }
 
 #[test]
@@ -991,3 +994,238 @@ fn init_wout_parse_default_values_and_governance() {
         "usage must list the three init modes:\n{usage}"
     );
 }
+
+// ---- --eta-bias (train-only readout-bias learning rate) -------------------
+
+#[test]
+fn eta_bias_parse_default_values_and_governance() {
+    // Default: None = NOT GIVEN — the effective rate falls back to eta_out
+    // (the bit-identical pre-flag behaviour; load_or_build_model stamps
+    // meta.eta_bias = eta_out on a fresh build without the flag).
+    let f = parse_ok(&[]);
+    assert!(f.eta_bias.is_none());
+    // Explicit values parse (the num_f32 arm): the t5-style small rate, a
+    // bigger sweep value and the exact-zero off switch.
+    let f = parse_ok(&["--eta-bias", "0.05"]);
+    assert_eq!(f.eta_bias, Some(0.05));
+    let f = parse_ok(&["--eta-bias", "0"]);
+    assert_eq!(f.eta_bias, Some(0.0), "--eta-bias 0 is an accepted off switch");
+    let f = parse_ok(&["--eta-bias", "1e-4"]);
+    assert_eq!(f.eta_bias, Some(1e-4));
+    // --eta-bias 0 alongside an explicit --eta-out: both survive, the
+    // resolution (bias 0 overrides eta_out) is train.rs's contract.
+    let f = parse_ok(&["--eta-out", "0.008", "--eta-bias", "0"]);
+    assert_eq!(f.eta_out, 0.008);
+    assert_eq!(f.eta_bias, Some(0.0));
+
+    // Validation mirrors --eta-out EXACTLY (the house message shape).
+    assert_eq!(
+        parse_err(&["--eta-bias", "-1"]),
+        "--eta-bias must be finite >= 0, got -1"
+    );
+    assert_eq!(
+        parse_err(&["--eta-bias", "-0.5"]),
+        "--eta-bias must be finite >= 0, got -0.5"
+    );
+    assert!(parse_err(&["--eta-bias", "inf"]).contains("must be finite >= 0"));
+    // NaN/inf spellings parse in f32 and must hit the finite check (the
+    // --noise-std precedent).
+    assert_eq!(
+        parse_err(&["--eta-bias", "NaN"]),
+        "--eta-bias must be finite >= 0, got NaN"
+    );
+    assert_eq!(
+        parse_err(&["--eta-bias", "-inf"]),
+        "--eta-bias must be finite >= 0, got -inf"
+    );
+    // Missing value is the generic take_val error (the flag-swallow guard).
+    assert_eq!(
+        parse_err(&["--eta-bias", "--eta"]),
+        "flag --eta-bias needs a value (got another flag, '--eta')"
+    );
+    assert!(parse_err(&["--eta-bias", "x"]).contains("not a valid f32"));
+
+    // Governance: wherever --eta-out is accepted, --eta-bias is too —
+    // today that is TRAIN only (--eta-out is not in RUN_FLAGS; run/chat
+    // carry --eta out of the eta-* readout-rate family through meta
+    // injection only for --load, and the flag layer never listed it). Both
+    // run/chat/generate reject it with the standard accepted-list shape.
+    for (mode, name) in [
+        (Mode::Run, "run"),
+        (Mode::Chat, "chat"),
+        (Mode::Generate, "generate"),
+    ] {
+        let e = mode_err(mode, &["--eta-bias", "0.05"]);
+        assert!(
+            e.starts_with(&format!("--eta-bias is not valid in {name} mode")),
+            "--eta-bias must be a governance error in {name} mode: {e}"
+        );
+        assert!(e.contains("(accepted: "), "{e}");
+    }
+    // Train accepts it (values pinned above); flag known + in the train set
+    // only, mirroring --eta-out's membership exactly.
+    assert!(crate::KNOWN_FLAGS.contains(&"--eta-bias"));
+    for mode in [Mode::Train, Mode::Run, Mode::Chat, Mode::Generate] {
+        let has_eta_out = crate::mode_flagset(mode).contains(&"--eta-out");
+        let has_eta_bias = crate::mode_flagset(mode).contains(&"--eta-bias");
+        assert_eq!(
+            has_eta_out, has_eta_bias,
+            "{mode:?}: --eta-bias membership must mirror --eta-out's"
+        );
+    }
+    assert!(!crate::mode_flagset(Mode::Run).contains(&"--eta-bias"));
+
+    // The --help flag table documents the flag (one row, the styled
+    // line the task pins).
+    let usage = crate::USAGE;
+    assert!(
+        usage.contains("--eta-bias <rate>        readout-bias learning rate (default: eta-out)"),
+        "usage must document --eta-bias:\n{usage}"
+    );
+}
+
+// ---- --eta-bias: load_or_build_model rate resolution (train.rs, CPU-side) -
+
+#[test]
+fn eta_bias_rate_resolution_fresh_load_and_sentinel() {
+    use crate::savefile::{Meta, Model};
+    use crate::topology::NeuronParams;
+    use crate::train::load_or_build_model;
+
+    let neuron = NeuronParams::default();
+    let dir = std::env::temp_dir().join(format!("lsnn_etabias_res_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let resolve = |eta_bias: Option<f32>,
+                   load: Option<std::path::PathBuf>,
+                   eta: f32,
+                   eta_out: f32| {
+        let hidden = if load.is_some() { None } else { Some(vec![16usize, 16]) };
+        load_or_build_model(
+            load.as_deref(),
+            hidden.as_deref(),
+            false,
+            neuron.clone(),
+            42,
+            eta,
+            eta_out,
+            eta_bias,
+            0.001,
+            1,
+            8,
+            false,
+            crate::savefile::WoutInit::Gauss,
+        )
+        .map(|m| m.meta)
+        .unwrap_or_else(|e| panic!("load_or_build_model: {e}"))
+    };
+    let cleanup = |p: &std::path::Path| {
+        let _ = std::fs::remove_file(p);
+    };
+
+    // (a) FRESH BUILD, flag ABSENT: the effective eta_bias falls back to
+    // eta_out — the bit-identical pre-flag behaviour (meta stamped
+    // eta_bias == eta_out; the engine's reduce_bias arithmetic unchanged).
+    let m = resolve(None, None, 0.01, 0.008);
+    assert_eq!(m.eta_bias.to_bits(), 0.008f32.to_bits(), "fall back to eta_out");
+    assert_eq!(m.eta_out.to_bits(), 0.008f32.to_bits());
+
+    // (b) FRESH BUILD, flag GIVEN: the CLI rate lands in meta (WOUT keeps
+    // eta_out — the decoupling).
+    let m = resolve(Some(0.05), None, 0.01, 0.008);
+    assert_eq!(m.eta_bias.to_bits(), 0.05f32.to_bits(), "explicit eta-bias");
+    assert_eq!(m.eta_out.to_bits(), 0.008f32.to_bits(), "WOUT keeps eta_out");
+
+    // (c) FRESH BUILD `--eta-bias 0`: 0 legitimately disables readout-bias
+    // learning and IS PRESERVED on save (the sentinel rule's fresh arm).
+    let m = resolve(Some(0.0), None, 0.01, 0.008);
+    assert_eq!(m.eta_bias.to_bits(), 0.0f32.to_bits());
+    let p = dir.join("etabias0.lsnn");
+    let model = load_or_build_model(
+        None,
+        Some(&[16usize, 16]),
+        false,
+        neuron.clone(),
+        42,
+        0.01,
+        0.008,
+        Some(0.0),
+        0.001,
+        1,
+        8,
+        false,
+        crate::savefile::WoutInit::Gauss,
+    )
+    .unwrap();
+    model.save(&p).unwrap_or_else(|e| panic!("save: {e}"));
+    let back = Model::load(&p).unwrap_or_else(|e| panic!("load: {e}"));
+    cleanup(&p);
+    assert_eq!(
+        back.meta.eta_bias.to_bits(),
+        0.0f32.to_bits(),
+        "a fresh --eta-bias 0 must survive save/load (disable, not unset)"
+    );
+
+    // (d) LOADED model, eta_bias UNSET (0.0 = the old-savefile sentinel):
+    // the CLI resolution fills it (same direction as the eta/eta_out
+    // injection).
+    let mut meta = Meta::default();
+    meta.eta = 0.01;
+    meta.eta_out = 0.02;
+    meta.lambda_reg = 0.001;
+    let model = Model::new_random(crate::topology::Topology::from_hidden(&[16, 16], neuron.clone()).unwrap(), 9, meta);
+    let p = dir.join("old_style.lsnn");
+    model.save(&p).unwrap_or_else(|e| panic!("save: {e}"));
+    // Round-trip through save/load gives eta_bias == 0.0 only for a file
+    // the writer wrote WITHOUT the key — simulate by parsing back then
+    // zeroing (the strict old-file test itself lives in savefile.rs; here
+    // the sentinel's INJECTION behaviour is what matters).
+    let mut old = Model::load(&p).unwrap_or_else(|e| panic!("load: {e}"));
+    cleanup(&p);
+    old.meta.eta_bias = Meta::default().eta_bias; // 0.0 = "unset" sentinel
+    let p2 = dir.join("old_style_zeroed.lsnn");
+    old.save(&p2).unwrap_or_else(|e| panic!("save: {e}"));
+    let cfg_meta = resolve(None, Some(p2.clone()), 0.05, 0.03);
+    assert_eq!(
+        cfg_meta.eta_bias.to_bits(),
+        0.03f32.to_bits(),
+        "an unset loaded eta_bias gets the CLI eta_out fallback"
+    );
+    cleanup(&p2);
+    // ...and with the CLI flag given, the flag wins the injection.
+    let cfg_meta = resolve(Some(0.15), Some(p2clone_zeroed(&dir, &old)), 0.05, 0.03);
+    assert_eq!(
+        cfg_meta.eta_bias.to_bits(),
+        0.15f32.to_bits(),
+        "an unset loaded eta_bias gets the CLI --eta-bias when given"
+    );
+
+    // (e) LOADED model with a STORED eta_bias > 0: AUTHORITATIVE — both the
+    // CLI flag and eta_out are ignored for the bias rate.
+    let p2b = dir.join("stored.lsnn");
+    let mut stored = old.clone();
+    stored.meta.eta_bias = 0.05;
+    stored.save(&p2b).unwrap_or_else(|e| panic!("save: {e}"));
+    let cfg_meta = resolve(None, Some(p2b.clone()), 0.05, 0.03);
+    assert_eq!(
+        cfg_meta.eta_bias.to_bits(),
+        0.05f32.to_bits(),
+        "a stored eta_bias > 0 is authoritative (no CLI eta_out override)"
+    );
+    let cfg_meta = resolve(Some(0.15), Some(p2b.clone()), 0.05, 0.03);
+    assert_eq!(
+        cfg_meta.eta_bias.to_bits(),
+        0.05f32.to_bits(),
+        "a stored eta_bias > 0 is authoritative (no CLI flag override)"
+    );
+    cleanup(&p2b);
+}
+
+/// Helper for the resolution test: re-save `m` into the temp dir (the
+/// resolve() closure takes a fresh path each time the injection must see
+/// the unset sentinel again).
+fn p2clone_zeroed(dir: &std::path::Path, m: &crate::savefile::Model) -> std::path::PathBuf {
+    let p = dir.join("old_style_zeroed2.lsnn");
+    m.save(&p).unwrap_or_else(|e| panic!("save: {e}"));
+    p
+}
+

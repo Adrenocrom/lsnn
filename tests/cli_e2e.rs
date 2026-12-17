@@ -897,12 +897,15 @@ fn s_optimizer_help_rows_say_chat() {
 
 /// P7 B4 e2e smoke: the end-of-run init-relative drift summary. A tiny
 /// train run must print the `init drift (vs pinned init, ...)` block with
-/// the four family labels (W / WOUT / BIAS / HBIAS), each line carrying a
-/// finite `l1` and a `rel_l1` value-or-"n/a", plus the one-line verdict,
-/// and must still exit 0 with a saved model (the verdict is diagnostic,
-/// never an error). No numeric values are pinned — only presence, format
-/// and finiteness (the numbers move with the seed/driver). The GPU-drift
-/// math itself is CPU-side; the engine/shaders are untouched by B4.
+/// the four family labels (W / WOUT / OUTBIAS / IBIAS — the 2026-12-17
+/// hygiene rename of the readout bias and the I_bias tensor; the old
+/// "BIAS"/"HBIAS" spellings were misread as the other families), each line
+/// carrying a finite `l1` and a `rel_l1` value-or-"n/a", plus the one-line
+/// verdict, and must still exit 0 with a saved model (the verdict is
+/// diagnostic, never an error). No numeric values are pinned — only
+/// presence, format and finiteness (the numbers move with the seed/driver).
+/// The GPU-drift math itself is CPU-side; the engine/shaders are untouched
+/// by B4.
 #[test]
 fn p_train_drift_summary_smoke() {
     let dir = temp_dir("drift");
@@ -954,11 +957,11 @@ fn p_train_drift_summary_smoke() {
             }
         })
     };
-    for label in ["W", "WOUT", "BIAS", "HBIAS"] {
+    for label in ["W", "WOUT", "OUTBIAS", "IBIAS"] {
         match find_family(label)
             .unwrap_or_else(|| panic!("missing 'init drift {label}:' line:\n{out}"))
         {
-            None => {} // n/a: an all-zero init family (fresh BIAS/HBIAS)
+            None => {} // n/a: an all-zero init family (fresh OUTBIAS/IBIAS)
             Some(rel) => assert!(
                 rel.is_finite() && rel >= 0.0,
                 "init drift {label}: rel_l1 must be finite >= 0, got {rel}:\n{out}"
@@ -1463,16 +1466,18 @@ fn t_init_wout_zero_train_smoke_and_governance() {
     );
     // The readout BIAS learned too (its gradient is the softmax δ — nonzero
     // even at a zero WOUT), so its absolute L1 > 0 (rel is its own n/a).
+    // Label: "OUTBIAS" (the 2026-12-17 hygiene rename of the drift row —
+    // it is the READOUT bias, not the hidden I_bias tensor).
     let bias_line = out
         .lines()
-        .find(|l| l.starts_with("init drift BIAS:"))
-        .expect("init drift BIAS line missing")
+        .find(|l| l.starts_with("init drift OUTBIAS:"))
+        .expect("init drift OUTBIAS line missing")
         .to_string();
     let bias_l1: f64 = bias_line
         .split_whitespace()
         .nth(4)
         .and_then(|v| v.parse().ok())
-        .expect("init drift BIAS: l1 value missing");
+        .expect("init drift OUTBIAS: l1 value missing");
     assert!(
         bias_l1 > 0.0,
         "the readout bias must move in one window even from zero WOUT: {bias_line}"

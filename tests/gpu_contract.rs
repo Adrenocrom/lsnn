@@ -53,6 +53,10 @@ fn meta_with(eta: f32) -> Meta {
     Meta {
         eta,
         eta_out: eta * 10.0,
+        // --eta-bias: the resolved readout-bias rate. Fixtures mirror the
+        // fresh-build resolution (eta_bias == eta_out, load_or_build_model's
+        // flag-less stamp) so engine trajectories stay the pre-flag ones.
+        eta_bias: eta * 10.0,
         lambda_reg: 0.001,
         ..Meta::default()
     }
@@ -432,7 +436,8 @@ fn t14_expect_mean(rows: &dyn Fn(u32) -> f32, batch: u32) -> f32 {
 
 /// Byte-exact mirror of gpu.rs's private `ParamsStatic` (96 B incl. the
 /// uniform-layout padding, field order per shaders.wgsl `struct
-/// ParamsStatic` — the 3.2/3.3 optimizer fields appended after `kappa`):
+/// ParamsStatic` — the 3.2/3.3 optimizer fields appended after `kappa`,
+/// then the eta_bias pad-slot field):
 /// the rig uploads its own uniform, so drift between gpu.rs, shaders.wgsl
 /// and this mirror is struct-linted here and behaviour-tested by T15's
 /// production-engine runs.
@@ -462,8 +467,11 @@ struct T14ParamsStatic {
     adam_eps: f32,
     kp: u32,
     kp_decay: f32,
-    // Uniform-layout padding to 96 B (mirrors the WGSL struct exactly).
-    adam_pad0: u32,
+    // --eta-bias (mirrors gpu.rs ParamsStatic exactly: the first former pad
+    // slot, WGSL struct order; the uniform's 96 B size is unchanged).
+    eta_bias: f32,
+    // Uniform-layout padding to 96 B (mirrors the WGSL struct exactly; the
+    // second former pad word).
     adam_pad1: u32,
 }
 
@@ -670,7 +678,10 @@ impl T14Rig {
             adam_eps: 1e-8,
             kp: 0,
             kp_decay: 0.001,
-            adam_pad0: 0,
+            // --eta-bias: the rig's reduce_bias arm applies it; pinned to
+            // the SAME value as the rig's eta_out (the pre-flag
+            // params_of equality the kernel steps are calibrated against).
+            eta_bias: T14_ETA * 10.0,
             adam_pad1: 0,
         };
         // A valid STEPDATA slot ([batch cur][batch target]) so learn=true
@@ -1889,6 +1900,7 @@ fn t11_learning_sanity() {
     let mut meta = Meta::default();
     meta.eta = 0.01;
     meta.eta_out = 0.004;
+    meta.eta_bias = 0.004; // the flag-less fresh-build stamp (= eta_out)
     meta.lambda_reg = 0.001;
     meta.batch = 1;
     meta.window = 32;
@@ -1971,6 +1983,7 @@ fn t12_lj_batch_major_swap() {
         let mut model = Model::new_random(topo.clone(), 0xA12B, Meta::default());
         model.meta.eta = 0.005;
         model.meta.eta_out = 0.005;
+        model.meta.eta_bias = 0.005; // the flag-less fresh-build stamp
         model.meta.lambda_reg = 0.001;
         gpu::Engine::from_model(model, 2, 1, 0.0, 0x_F00D, false)
     };
@@ -2418,6 +2431,7 @@ fn t17_train(
     let mut meta = Meta::default();
     meta.eta = 0.01;
     meta.eta_out = 0.004;
+    meta.eta_bias = 0.004; // the flag-less fresh-build stamp (= eta_out)
     meta.lambda_reg = 0.001;
     meta.batch = 2;
     meta.window = 4;
@@ -2592,6 +2606,7 @@ fn t17_burnin_masking_and_resets() {
             let mut meta = Meta::default();
             meta.eta = 0.01;
             meta.eta_out = 0.004;
+            meta.eta_bias = 0.004; // the flag-less fresh-build stamp
             meta.lambda_reg = 0.001;
             meta.batch = 2;
             meta.window = 4;
@@ -2701,6 +2716,7 @@ fn t19_meta() -> Meta {
     let mut meta = Meta::default();
     meta.eta = 0.01;
     meta.eta_out = 0.004;
+    meta.eta_bias = 0.004; // the flag-less fresh-build stamp (= eta_out)
     meta.lambda_reg = 0.001;
     meta.batch = 2;
     meta.window = 4;
@@ -3076,6 +3092,7 @@ fn t22_epsa16_pair_boundaries() {
         let mut model = Model::new_random(topo.clone(), seed, Meta::default());
         model.meta.eta = 0.01;
         model.meta.eta_out = 0.004;
+        model.meta.eta_bias = 0.004; // the flag-less fresh-build stamp
         model.meta.lambda_reg = 0.001;
         Engine::from_model(model, 2, 4, 0.0, 0x_F00D, false)
     };
@@ -3321,6 +3338,7 @@ fn t18_train(noise_std: f32, noise_seed: u64) -> Result<(Model, Vec<Vec<f32>>, V
     let mut meta = Meta::default();
     meta.eta = 0.01;
     meta.eta_out = 0.004;
+    meta.eta_bias = 0.004; // the flag-less fresh-build stamp (= eta_out)
     meta.lambda_reg = 0.001;
     meta.batch = 2;
     meta.window = 4;
@@ -3419,6 +3437,7 @@ fn t18_state_noise_seeded_deterministic() {
         let mut meta = Meta::default();
         meta.eta = 0.01;
         meta.eta_out = 0.004;
+        meta.eta_bias = 0.004; // the flag-less fresh-build stamp (= eta_out)
         meta.lambda_reg = 0.001;
         meta.batch = 2;
         meta.window = 4;
@@ -3496,6 +3515,7 @@ fn t18_state_noise_seeded_deterministic() {
         let mut meta = Meta::default();
         meta.eta = 0.01;
         meta.eta_out = 0.004;
+        meta.eta_bias = 0.004; // the flag-less fresh-build stamp (= eta_out)
         meta.lambda_reg = 0.001;
         meta.batch = 2;
         meta.window = 4;
@@ -4105,6 +4125,7 @@ fn t21_meta() -> Meta {
     let mut meta = Meta::default();
     meta.eta = 0.01;
     meta.eta_out = 0.004;
+    meta.eta_bias = 0.004; // the flag-less fresh-build stamp (= eta_out)
     meta.lambda_reg = 0.001;
     meta.batch = 1;
     meta.window = 32;
@@ -5337,6 +5358,7 @@ fn t25_steps_per_byte_semantics() {
         let mut meta = Meta::default();
         meta.eta = 0.01;
         meta.eta_out = 0.004;
+        meta.eta_bias = 0.004; // the flag-less fresh-build stamp (= eta_out)
         meta.lambda_reg = 0.001;
         meta.batch = 2;
         meta.window = 4;
@@ -5978,6 +6000,7 @@ fn t27_meta() -> Meta {
     Meta {
         eta: 0.01,
         eta_out: 0.004,
+        eta_bias: 0.004, // the flag-less fresh-build stamp (= eta_out)
         lambda_reg: 0.001,
         batch: 1,
         window: 8,
@@ -6651,6 +6674,9 @@ fn t28_train_burnin_ksteps_patch() {
         steps,
         eta: 0.01,
         eta_out: 0.004,
+        // --eta-bias not under test: the default resolution (None ⇒ eta_out)
+        // keeps the pre-flag fresh-build stamp this pin replays.
+        eta_bias: None,
         lambda_reg: lambda,
         seed: 0xB17,
         autosave_k: 0,
@@ -6725,6 +6751,7 @@ fn t28_train_burnin_ksteps_patch() {
             Meta {
                 eta: 0.01,
                 eta_out: 0.004,
+                eta_bias: 0.004, // the flag-less fresh-build stamp
                 lambda_reg: 0.0,
                 batch: 2,
                 window: 8,
@@ -6925,6 +6952,7 @@ fn t28_train_burnin_ksteps_patch() {
                 Meta {
                     eta: 0.01,
                     eta_out: 0.004,
+                    eta_bias: 0.004, // the flag-less fresh-build stamp
                     lambda_reg: 0.0,
                     batch: 2,
                     window: 8,
@@ -7386,6 +7414,7 @@ fn t29_engine_kinds_validation_guards() {
                 Meta {
                     eta: 0.01,
                     eta_out: 0.004,
+                    eta_bias: 0.004, // the flag-less fresh-build stamp
                     lambda_reg: 0.0,
                     batch: 1,
                     window: 8,
@@ -7593,6 +7622,7 @@ fn t30_meta() -> Meta {
     let mut meta = Meta::default();
     meta.eta = T30_META_ETA;
     meta.eta_out = T30_META_ETA_OUT;
+    meta.eta_bias = T30_META_ETA_OUT; // the flag-less fresh-build stamp
     meta.lambda_reg = 0.001;
     meta.batch = T30_BATCH;
     meta.window = T30_WINDOW;
@@ -7777,6 +7807,7 @@ fn t31_adam_first_step_formula_rig() {
     params.adam_eps = 1e-8;
     params.eta = T14_ETA;
     params.eta_out = eta_out;
+    params.eta_bias = eta_out; // the pre-flag reduce_bias scale (== eta_out)
     rig.upload_params(&params);
     let (c1, c2) = (1.0f32 - 0.9f32, 1.0f32 - 0.999f32);
     rig.queue.write_buffer(
@@ -8061,6 +8092,7 @@ fn t34_kp_mirror_formula_and_alignment() {
     params.kp = 1;
     params.kp_decay = 0.0125f32; // a = 0.9875 — exact in f32
     params.eta_out = eta_out;
+    params.eta_bias = eta_out; // the pre-flag reduce_bias scale (== eta_out)
     rig.upload_params(&params);
     let g = 0.0078125f32; // 2^-7
     let w0: Vec<f32> = t23_w_seed(osyn);
@@ -8544,6 +8576,7 @@ fn kp_off_engine(lambda: f32) -> Result<Engine, GpuError> {
     let meta = Meta {
         eta: 0.01,
         eta_out: 0.05,
+        eta_bias: 0.05, // the flag-less fresh-build stamp (= eta_out)
         lambda_reg: lambda,
         batch: 1,
         window: 16,
@@ -8597,6 +8630,7 @@ fn t37_kp_off_wout_update_not_dropped() {
     params.adam_eps = 1e-8;
     params.eta = T14_ETA;
     params.eta_out = eta_out;
+    params.eta_bias = eta_out; // the pre-flag reduce_bias scale (== eta_out)
     params.kp = 0; // --kp OFF: the branch T37 pins
     params.kp_decay = 0.001;
     rig.upload_params(&params);
