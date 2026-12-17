@@ -6,7 +6,10 @@
 # structural on-ramp: zero-init readout, saturation never reached) -> t4b
 # (t4's pre-registered flat contingency: same command, --eta-out 0.025) ->
 # t5 (the readout-bias decoupling: t4 with --eta-out 0.008 and the readout
-# bias free to move at --eta-bias 0.05) -> f1..f5 fallbacks (one knob changed
+# bias free to move at --eta-bias 0.05) -> t5b (t5's pre-registered flat
+# contingency: same command, --eta-bias 0.15) -> t6 (the epsilon floor: t4 with
+# --adam-eps 1e-4 vs the engine default 1e-8, floors Adam's scale-free
+# null-space walk — the last zero-code lever) -> f1..f5 fallbacks (one knob changed
 # per run). Raw output -> runs/<task>.log; judgement -> runs/<task>.verdict.
 
 set -u -o pipefail
@@ -53,7 +56,7 @@ fi
 SRC="${LSNN_SOURCE:-corpus.txt}"
 
 RUNS_DIR=runs
-TASKS="t1 t2 t3 t3b t3c t3d t3e t4 t4b t5 f1 f2 f3 f4 f5"   # unquoted $TASKS in `for` is intended: fixed words
+TASKS="t1 t2 t3 t3b t3c t3d t3e t4 t4b t5 t5b t6 f1 f2 f3 f4 f5"   # unquoted $TASKS in `for` is intended: fixed words
 mkdir -p "$RUNS_DIR" || exit 1
 
 # t1 baseline snapshot used by the t2 gate. Initialized empty at top level so
@@ -67,7 +70,7 @@ now_iso() { date -Is; }   # sortable ISO-8601 stamp for verdict provenance lines
 write_usage() {
     cat <<'USAGE'
 Usage: bash run_experiments.sh <task>
-  <task> ∈ { t1, t2, t3, t3b, t3c, t3d, t3e, t4, t4b, t5, f1, f2, f3, f4, f5, all, status, plan, help }
+  <task> ∈ { t1, t2, t3, t3b, t3c, t3d, t3e, t4, t4b, t5, t5b, t6, f1, f2, f3, f4, f5, all, status, plan, help }
 Env: LSNN_BIN (binary), LSNN_SOURCE (training file, default test.txt)
 USAGE
     return 0
@@ -185,6 +188,54 @@ build_t5() {
         --adam on --kp off --learn-bias off --eta 0.01 --eta-out 0.008 --eta-bias 0.05
         --init-wout zero
         --seed 42 --save "$RUNS_DIR/t5.lsnn")
+    return 0
+}
+
+build_t5b() {
+    # t5b: t5's PRE-REGISTERED flat contingency — the same t5 command (readout-bias
+    # decoupling; t5 recorded STALLED flat: 4.498/0.075, escape 0/6, stall floor
+    # ~4.5) with ONLY --eta-bias raised 0.05 -> 0.15 (task.md 2026-12-17: "t5b =
+    # same command with --eta-bias 0.15": readout-bias dose 0.15, 3x t5's 0.05,
+    # at the weak-but-alive WOUT rate eta-out 0.008; same seed, same steps, same
+    # data, same output conventions). The bias is NOT part of the 1024x256 WOUT
+    # saturation problem and the WOUT dose seesaw has no learning window — so the
+    # one lever that can fit the 3.005 unigram plateau WHILE the readout stays
+    # alive remains bias-only learning (the flag is train-only per main.rs; the
+    # drift block's readout-bias row prints under its renamed OUTBIAS label).
+    # Gate: the same sustained 4-of-last-6 escape rule as t4/t4b/t5 (verdict
+    # auto-classifies ESCAPED/STALLED). Contingencies per task.md: flat ~4.6-5
+    # => the eta-bias axis is closed at the tested doses (0.05, 0.15) — fall
+    # back to the kp-decay-0 / adam-eps 1e-4 / adam-beta2 0.99 / steps-per-byte
+    # 3 / noise-std 0.01 fallbacks; runaway 11-21 => bias dose too high —
+    # search between 0.05 and 0.15.
+    task_args=(train --source "$SRC" --hidden 1024,1024 --window 64 --batch 1 --steps 3000
+        --adam on --kp off --learn-bias off --eta 0.01 --eta-out 0.008 --eta-bias 0.15
+        --init-wout zero
+        --seed 42 --save "$RUNS_DIR/t5b.lsnn")
+    return 0
+}
+
+build_t6() {
+    # t6: t4's paired CONTROL — the identical t4 command (zero-init readout
+    # on-ramp; 12 runs t1..t5b all STALLED) with ONLY --adam-eps raised
+    # (engine default epsilon 1e-8, src/main.rs:721; t6 uses 1e-4 — the
+    # task.md fallback dose, the last zero-code lever). Mechanism: the kp-off
+    # family shows Adam's scale-free per-coordinate updates walking the WOUT
+    # null-space on tiny gradients (t4b replicates t3e's saturation mass from
+    # a different init); flooring the denominator shrinks tiny-coordinate
+    # steps — suppressing the walk while real-gradient learning stays
+    # intact. Same seed, same steps, same data, same output conventions.
+    # Gate: the same sustained 4-of-last-6 escape rule as t4/t4b/t5/t5b
+    # (verdict auto-classifies ESCAPED/STALLED). Contingencies per task.md:
+    # flat + WOUT |w| << t4 => walk-suppression confirmed, eps axis closed;
+    # flat + |w| ~= t4 => eps inert at this scale, axis closed; sustained
+    # escape => FIRST zero-code escape — eps dose-response next (t6b 1e-5,
+    # t6c 1e-3) with --eta-bias recombined on top; loss 11-21 => anomaly —
+    # full log analysis before any next move.
+    task_args=(train --source "$SRC" --hidden 1024,1024 --window 64 --batch 1 --steps 3000
+        --adam on --kp off --learn-bias off --eta 0.01 --eta-out 0.008 --init-wout zero
+        --adam-eps 1e-4
+        --seed 42 --save "$RUNS_DIR/t6.lsnn")
     return 0
 }
 
@@ -513,7 +564,7 @@ gate_t2() {
 }
 
 gate_escape() {
-    # t3/t3b/t3c/t3d/t4/t4b/t5/f* gates: ESCAPED iff the sustained detector fires on a COMPLETED
+    # t3/t3b/t3c/t3d/t4/t4b/t5/t5b/t6/f* gates: ESCAPED iff the sustained detector fires on a COMPLETED
     # run; STALLED iff completed but still on the plateau; INCOMPLETE/LAUNCH_FAIL
     # otherwise. A crashed run must never be read as STALLED evidence.
     local logp="$RUNS_DIR/$task.log" verdict
@@ -618,7 +669,7 @@ run_and_verdict() {
             delta_loss="$(awk -v x="$task_final_loss" -v y="$t1_final_loss" 'BEGIN { d = x+0 - (y+0); if (d < 0) d = -d; printf "%.3f", d }')"
             delta_acc="$(awk -v x="$task_final_acc" -v y="$t1_final_acc" 'BEGIN { d = x+0 - (y+0); if (d < 0) d = -d; printf "%.3f", d }')"
             ;;
-        t3|t3b|t3c|t3d|t3e|t4|t4b|t5|f1|f2|f3|f4|f5)
+        t3|t3b|t3c|t3d|t3e|t4|t4b|t5|t5b|t6|f1|f2|f3|f4|f5)
             gate_escape
             task_verdict="$escape_verdict"
             ;;
@@ -824,7 +875,7 @@ Automates the ladder from task.md against the lsnn GPU byte-trainer: each task
 runs the trainer once, streams output into runs/<task>.log (with a provenance
 header) and writes a judgement to runs/<task>.verdict.
 
-Escape criterion (t3/t3b/t3c/t3d/t4/t4b/t5/f1..f5): ESCAPED requires SUSTAINED improvement — among
+Escape criterion (t3/t3b/t3c/t3d/t4/t4b/t5/t5b/t6/f1..f5): ESCAPED requires SUSTAINED improvement — among
 the last 6 eval lines (evals print every 25 windows, so 6 evals = 600 windows) at
 least 4 must show loss < 2.7, OR at least 4 must show acc > 0.20, each criterion
 counted independently and never mixed. 4-of-6 is required because a known-dead
@@ -850,10 +901,33 @@ readout bias free to move at its OWN rate --eta-bias 0.05 (~6x t4's 0.008).
 The bias is NOT part of the 1024x256 WOUT saturation problem and the WOUT
 dose seesaw has no learning window, so the one lever that can fit the 3.005
 unigram plateau while the readout stays alive is bias-only learning. Same
-sustained 4-of-last-6 escape gate as t4/t4b; verdict auto-classifies
-ESCAPED/STALLED. Contingencies per task.md: flat ~4.6-5 => t5b (--eta-bias
-0.15, registered only after t5's verdict); runaway 11-21 => WOUT-axis
-on-ramps (temperature/clamp) stay next.
+sustained 4-of-last-6 escape gate as t4/t4b/t5; verdict auto-classifies
+ESCAPED/STALLED. Contingencies per task.md: flat ~4.6-5 => eta-bias dose
+raised once more; runaway 11-21 => WOUT-axis on-ramps (temperature/clamp)
+stay next.
+
+t5b = t5's pre-registered flat contingency: the identical t5 command (same
+seed, steps, data, --init-wout zero, --eta-out 0.008) with ONLY --eta-bias
+raised 0.05 -> 0.15 (3x t5's dose, 2026-12-17 RESULT: t5 STALLED flat,
+4.498/0.075, escape 0/6). Expect the same unsaturated start as t5. Question:
+does readout-bias dose 0.15 produce SUSTAINED escape (loss clearly below the
+~4.5 stall floor, e.g. toward 3.9 and lower, with acc rising) or another
+flat stall? Flat again => eta-bias axis closed at the tested doses; the
+task.md fallbacks come next (kp-decay 0 / adam-eps 1e-4 / adam-beta2 0.99 /
+steps-per-byte 3 / noise-std 0.01). Runaway 11-21 => dose too high — search
+between 0.05 and 0.15.
+
+t6 = t4's paired control: the identical t4 command (same seed, steps, data and
+--init-wout zero) with ONLY --adam-eps raised 1e-8 -> 1e-4 (engine default
+1e-8, src/main.rs:721) — the last zero-code lever after 12 STALLED runs.
+Rationale: Adam's scale-free updates walk the weight null-space on tiny
+gradients (t4b replicates t3e's saturation mass from a different init); the
+1e-4 denominator floor suppresses that walk while leaving real-gradient
+learning intact. Contingencies: flat + WOUT frozen (|w| << t4's ~0.0096) =>
+walk-suppression confirmed, eps axis closed; flat + |w| ~= t4 => eps inert
+at this scale, axis closed; sustained escape (the FIRST zero-code escape) =>
+plan the eps dose-response (t6b 1e-5, t6c 1e-3) and recombine --eta-bias on
+top; loss enters the 11-21 runaway band => anomaly, full log analysis first.
 
 Gate thresholds (t1): decide IN-BAND first — final loss in [2.75, 3.35] (order-0
 entropy H1 = 3.005 +/- 0.35) AND final acc in [0.10, 0.22] (unigram argmax ~
@@ -974,7 +1048,7 @@ run_all() {
 # --------------------------------------------------------------- main dispatch
 
 case "${1:-}" in
-    t1|t2|t3|t3b|t3c|t3d|t3e|t4|t4b|t5|f1|f2|f3|f4|f5)
+    t1|t2|t3|t3b|t3c|t3d|t3e|t4|t4b|t5|t5b|t6|f1|f2|f3|f4|f5)
         run_and_verdict "$1"
         # A trainer failure or crashed run is recorded in its verdict file — the
         # script itself succeeded and must not end with a traceback.
