@@ -39,7 +39,29 @@
 # OUT-OF-BAND-HIGH (3.67x its point), killing the linear mass-balance law
 # and pointing to threshold-locking near ~560 l1 — t10 tests the third k
 # decade; letters (A)/(B)/(C)/(D) in task.md t10 PRE-REGISTRATION; the
-# letters, not the verdict word, govern) -> f1..f5 fallbacks (one knob changed
+# letters, not the verdict word, govern) -> t11w (the WARM-START
+# discriminator, registered 2026-12-18 per task.md t11w PRE-REGISTRATION, the
+# campaign ONE pre-design discriminator BEFORE any design work: the harness
+# FIRST --load task — runs/t8.lsnn (the t8 end-state: the fitted unigram bias
+# table OUTBIAS l1 283.05, WOUT l1 exactly 0.0, t8 final 3.032/0.158) LOADED —
+# --hidden CANNOT ride along (--hidden XOR --load is enforced by the loader,
+# train.rs:1288; the topology comes from the file) — with WOUT learning
+# re-admitted at the t9 dose --eta-out 0.002 through --reset-rates, the
+# CLI-priority rate override (stored meta rates win on --load without the
+# flag — the t8-trap class: t8 stored eta 0.01 / eta_out 0.0 — and with the
+# flag the explicitly passed rates REPLACE the stored values, unpassed
+# eta_bias keeping its stored 0.05; the banner hyper line states the POST-merge
+# effective values, so the banner reading eta_out 0.002 is the merge-success
+# proof and a banner eta_out 0.000 is letter-(D) wiring/flag failure; the Adam
+# moments are NOT persisted — m=v=0 at every load — so the first windows carry
+# the Adam-boost transient and win-1 may sit below t8 final 3.032; the state
+# resumes WARM (the saved corpus cursor resumes the ring at offset 192000) and
+# warm-load metric semantics shift (the OUTBIAS drift row reads the GROWTH
+# PAST the loaded table; steps_trained adds to 384000); letters
+# (A)/(B)/(C)/(D) plus the honest null (A2) in task.md t11w PRE-REGISTRATION;
+# REBUILD MANDATORY before the run (--reset-rates is a NEW engine flag: the
+# t7 stale-binary lesson) — the letters, not the verdict word, govern) ->
+# f1..f5 fallbacks (one knob changed
 # per run). Raw output -> runs/<task>.log; judgement -> runs/<task>.verdict.
 
 set -u -o pipefail
@@ -86,7 +108,7 @@ fi
 SRC="${LSNN_SOURCE:-corpus.txt}"
 
 RUNS_DIR=runs
-TASKS="t1 t2 t3 t3b t3c t3d t3e t4 t4b t5 t5b t6 t7 t8 t9 t9alt t9altc t10 f1 f2 f3 f4 f5"   # unquoted $TASKS in `for` is intended: fixed words
+TASKS="t1 t2 t3 t3b t3c t3d t3e t4 t4b t5 t5b t6 t7 t8 t9 t9alt t9altc t10 t11w f1 f2 f3 f4 f5"   # unquoted $TASKS in `for` is intended: fixed words
 mkdir -p "$RUNS_DIR" || exit 1
 
 # t1 baseline snapshot used by the t2 gate. Initialized empty at top level so
@@ -100,7 +122,7 @@ now_iso() { date -Is; }   # sortable ISO-8601 stamp for verdict provenance lines
 write_usage() {
     cat <<'USAGE'
 Usage: bash run_experiments.sh <task>
-  <task> ∈ { t1, t2, t3, t3b, t3c, t3d, t3e, t4, t4b, t5, t5b, t6, t7, t8, t9, t9alt, t9altc, t10, f1, f2, f3, f4, f5, all, status, plan, help }
+  <task> ∈ { t1, t2, t3, t3b, t3c, t3d, t3e, t4, t4b, t5, t5b, t6, t7, t8, t9, t9alt, t9altc, t10, t11w, f1, f2, f3, f4, f5, all, status, plan, help }
 Env: LSNN_BIN (binary), LSNN_SOURCE (training file, default test.txt)
 USAGE
     return 0
@@ -468,6 +490,63 @@ build_t10() {
     return 0
 }
 
+build_t11w() {
+    # t11w: the WARM-START discriminator (2026-12-18 register, riding the
+    # t10 RESULT NEXT) — the campaign ONE pre-design discriminator BEFORE
+    # any design work, and the harness FIRST --load task. base = the saved
+    # runs/t8.lsnn artifact (MUST already exist: it is the savefile the t8
+    # ESCAPED_EFF run wrote, runs/t8.log:145), NOT a fresh --hidden build:
+    # the file carries the fitted unigram bias table (OUTBIAS l1 283.05,
+    # runs/t8.log:142), WOUT l1 exactly 0.0 (runs/t8.log:141), t8 final
+    # 3.032/0.158 (runs/t8.log:136-137) and meta steps_trained 192000
+    # (runs/t8.log:145). The
+    # loader enforces --hidden XOR --load (train.rs:1288), so --hidden is
+    # DROPPED — the topology (1024,1024) comes from the file; --init-wout
+    # is a no-op on load (train.rs:1395: let _ = wout_init) and is
+    # dropped too (a loaded model keeps its file WOUT — exactly zero):
+    # the ONLY mechanism delta vs the cold t9 dose test is the substrate.
+    # The t8 file stores eta 0.01 / eta_out 0.0 (runs/t8.log:8) — stored
+    # meta rates WIN on --load (the t8-trap class: without the override
+    # the CLI eta-out 0.002 is silently ignored and the run would quietly
+    # continue the bias-only regime) — so the rate override --reset-rates
+    # is REQUIRED for eta-out 0.002: it replaces the stored eta_out AND
+    # eta with the CLI values, while unpassed rates keep stored values
+    # (eta_bias keeps its stored 0.05 — re-passing it is harmless but
+    # redundant). The banner hyper line states the POST-merge effective
+    # values (load_or_build_model, the train.rs merge, runs BEFORE the
+    # meta0 snapshot and print_banner), so the banner reading
+    # `eta_out 0.002` + `eta 0.01` IS the merge-success proof; a banner
+    # reading eta_out 0.000 (or 0.008) is the wiring/flag failure letter
+    # (D) in task.md — abort interpretation. The Adam moments are NOT
+    # persisted (m = v = 0 at every load) => the first post-load windows
+    # carry the Adam-boost transient (bias-corrected full-size steps
+    # while v rebuilds) and win-1 MAY sit BELOW t8 final 3.032 — the t9
+    # win-1 4.637-against-5.5 precedent calibrates that a first-window
+    # miss can sit ~0.9 below its family anchor; judge the trajectory.
+    # The state resumes WARM (passed no --state: the default is keep, the
+    # loader strips state only under --state off) and the saved corpus
+    # cursor (192000; corpus length 1357 matches) resumes the ring at
+    # offset 192000 (print `train: resuming at corpus offset 192000 (warm
+    # start)`); warm-load metric semantics: init-drift reference = the
+    # model AS LOADED (the OUTBIAS row reads the GROWTH PAST the fitted
+    # table — compare the row to t9/t10 caps, NOT to 283.05) and
+    # steps_trained accumulates (base 192000 + 192000 added = 384000),
+    # while the train-done line counts THIS session (windows 3000, bytes
+    # 192000) and the final-loss line aggregates the same session.
+    # Letters (A)/(B)/(C)/(D) + the honest null (A2) in task.md t11w
+    # PRE-REGISTRATION. Verdict gate: rides the standard gate_escape
+    # family like every t3+ descendant (4-of-last-6 with loss < 2.7 or
+    # acc > 0.20); the letters, not the verdict word, govern.
+    # REBUILD MANDATORY (--reset-rates is a new engine flag: the t7
+    # lesson): cargo build --release, then
+    # LSNN_BIN="$(pwd)/target/release/lsnn" bash run_experiments.sh t11w.
+    task_args=(train --load "$RUNS_DIR/t8.lsnn" --source "$SRC" --window 64 --batch 1 --steps 3000
+        --adam on --kp off --learn-bias off --eta 0.01 --eta-out 0.002 --eta-bias 0.05
+        --reset-rates
+        --seed 42 --save "$RUNS_DIR/t11w.lsnn")
+    return 0
+}
+
 # Fallbacks f1..f5 = t3 base with EXACTLY ONE change each (task.md rule 2: one
 # knob at a time — with two knobs moved, a difference between logs is not
 # attributable to anything).
@@ -793,7 +872,7 @@ gate_t2() {
 }
 
 gate_escape() {
-    # t3/t3b/t3c/t3d/t4/t4b/t5/t5b/t6/t7/t8/t9/t9alt/t9altc/t10/f* gates: ESCAPED iff the sustained detector fires on a COMPLETED
+    # t3/t3b/t3c/t3d/t4/t4b/t5/t5b/t6/t7/t8/t9/t9alt/t9altc/t10/t11w/f* gates: ESCAPED iff the sustained detector fires on a COMPLETED
     # run; STALLED iff completed but still on the plateau; INCOMPLETE/LAUNCH_FAIL
     # otherwise. A crashed run must never be read as STALLED evidence.
     local logp="$RUNS_DIR/$task.log" verdict
@@ -898,7 +977,7 @@ run_and_verdict() {
             delta_loss="$(awk -v x="$task_final_loss" -v y="$t1_final_loss" 'BEGIN { d = x+0 - (y+0); if (d < 0) d = -d; printf "%.3f", d }')"
             delta_acc="$(awk -v x="$task_final_acc" -v y="$t1_final_acc" 'BEGIN { d = x+0 - (y+0); if (d < 0) d = -d; printf "%.3f", d }')"
             ;;
-        t3|t3b|t3c|t3d|t3e|t4|t4b|t5|t5b|t6|t7|t8|t9|t9alt|t9altc|t10|f1|f2|f3|f4|f5)
+        t3|t3b|t3c|t3d|t3e|t4|t4b|t5|t5b|t6|t7|t8|t9|t9alt|t9altc|t10|t11w|f1|f2|f3|f4|f5)
             gate_escape
             task_verdict="$escape_verdict"
             ;;
@@ -1098,6 +1177,7 @@ show_plan() {
     printf '%-4s: t9alt RESULT (2026-12-18, git 53a2773 — runs/t9alt.log:3; register: task.md t9alt PRE-REGISTRATION, task.md:462-474): the (B)-mandated mass-pocket test = the t5 command byte-mirrored with EXACTLY ONE mechanism delta --l2-wout 0.2 (the t5-flat substrate eta-out 0.008 + eta-bias 0.05 kept; --init-wout zero; zero-init family win-1 ~5.5). MASS-BALANCE SIZING (dose-linear projections DEAD per the t9 RESULT): Adam-walk growth 0.7-2.0 l1/window (t9 2194.9/3000, t5 2855.8/3000) balanced by per-window decay k_win = clamp(eta_out x l2_wout) = 0.008 x 0.2 = 1.6e-3 -> equilibrium ~600 l1, factor-2 band 300-1200 (growth uncertainty dominates) — the untested pocket between t8 exact-zero (bias unbounded, 283.05) and the t9/t5 ~2200-2860 class (bias capped 15.10/7.35): can a bounded-but-present WOUT coexist with the t8-proven bias channel and push BELOW the 3.005 unigram attractor. CLAMP WATCH (t7 lesson): eta_out/k_win = 5.0 < CLAMP_W 8.0 — only a 1.6x margin; any coordinate pile-up at the W-magnitude clamp ceiling => decay-geometry audit BEFORE loss interpretation. Contingency letters (A)/(B)/(B'\'')/(C)/(D) in task.md t9alt PRE-REGISTRATION; the literal verdict gate prints STALLED unless the loss clears ALL last-6 evals < 2.7 (or acc > 0.20 sustained) — the letters, not the verdict word, govern. OUTCOME (2026-12-18, t9alt RESULT task.md:475-504): (C)/(D) dead — WOUT l1 566.3669 = 94% of the ~600 point, INSIDE the 300-1200 band (the mass-balance sizing VALIDATED on first use; inverted gross walk 0.91 l1/window inside the measured 0.7-2.0 class); (A) dead (final 4.576/0.075 = the t5-class park, H1 + 1.571, NOT the 3.0-3.4 attractor band — the registered flat premise NOT met, honest premise-miss); the pocket DROWNS the bias: OUTBIAS 10.1995 = 0.036x t8 = ~204 full-rate window-equivalents, inside the t5-class ~win-225 freeze law (the intermediate-to-clean prediction falsified); (B2)-OPERATIVE per the registered OUTBIAS <= 15.1 discriminator (B-side 10.1995 << 15.1) => NEXT: LOWER the sizing — t9altc provisional --l2-wout 0.05 (k_win 4e-4 -> equilibrium ~150 l1, the last unmeasured mass point between t8 exact-zero and 566.4) — deliberately UNREGISTERED as of 2026-12-18; if ~150 also drowns, the (B) design axis (WOUT warmup / delayed decay ramp / temperature or |Y| clamp) becomes the engine lever. Diagnostics: win-1 5.549 = the registered EXPECT hit; W rel_l1 0.0320 in-family; IBIAS 0.0000; 11-21 band 0 rows; drift-column 0.0000 from win 450 = W-motion only. Verdict word STALLED (0/6 + 0/6, 17th consecutive) — the letters, not the verdict word, govern.\n' t9alt
     printf '%-4s: t9altc REGISTERED (2026-12-18, the (B-prime)-mandated lower sizing point per the t9alt RESULT register-and-wire discipline — task.md t9alt PRE-REGISTRATION; its own PRE-REGISTRATION is task.md t9altc PRE-REGISTRATION (2026-12-18); written BEFORE any t9altc run exists): a byte-mirror of build_t9alt with EXACTLY TWO deltas — --l2-wout 0.2 -> 0.75 and the output names t9alt -> t9altc. CORRECTED MASS-BALANCE SIZING (the interim 0.05 sketch on the t9alt RESULT line was ARITHMETICALLY WRONG: k_win 4e-4 x the gross walk would target mass* ~1750-5000 l1, the drowning class — superseded, mirroring the t9alt-wave 0.5->0.2 reconciliation): per-window gross Adam-walk growth g ~ 0.91 l1/window (t9alt-implied 566.37 x 1.6e-3 = 0.906; direct same-dose observations at eta-out 0.008: t5 0.952, t9 0.732 — dose-dependence weak, the Adam walk is NOT dose-linear); k_win = eta_out x l2_wout = 0.008 x 0.75 = 6.0e-3/window; equilibrium mass* = g / k_win ~ 151 l1; registered factor-2 band [75, 300] — the LAST unmeasured mass region on the ladder {0 (t8, bias unbounded 283.05), ~151 (t9altc), ~566 (t9alt, bias capped 10.20), 2200-2900 (t9/t5, caps 15.10/7.35)}: can a bounded-but-near-zero WOUT (~151 l1) coexist with the t8-proven bias channel, or does mass-tolerance behave as a step function at zero? CLAMP WATCH: eta_out/k_win = 1.33 << CLAMP_W 8.0 — no pile-up margin concern (the t7 hazard ratio ~10 produced ceiling pile-up). DECISIVE READOUT: the OUTBIAS l1 trajectory vs the family caps (t9 15.10 / t9alt 10.20 / t8 unbounded 283.05) and whether it survives past the ~204 full-rate window-equivalent freeze zone (the t5/t5b-class freeze at ~win 225). Contingency letters (A)/(B)/(B-prime)/(C)/(D) in task.md t9altc PRE-REGISTRATION; the literal verdict gate prints STALLED unless the loss clears ALL last-6 evals < 2.7 (or acc > 0.20 sustained) — the letters, not the verdict word, govern. Note: t9b is owed nothing (per the standing t9 register). Full reading in the task.md t9altc PRE-REGISTRATION block.\n' t9altc
     printf '%-4s: t10 REGISTERED PROBE (2026-12-18, task.md t10 PRE-REGISTRATION; written BEFORE any t10 run exists): the k-response DISCRIMINATOR — a byte-mirror of build_t9altc with EXACTLY ONE delta --l2-wout 0.75 -> 2.0 (the third k decade: k_win = eta_out x l2_wout = 0.008 x 2.0 = 1.6e-2/window, 2.67x t9altc and 10x t9alt; per-step k 2.5e-4 far below the 0.5 ceiling; clamp hazard eta_out/k_win = 0.5 far below CLAMP_W 8.0, so no t7-style pile-up is expected). MOTIVATION (task.md t9altc RESULT): t9altc landed WOUT l1 553.72 OUT-OF-BAND-HIGH (3.67x its ~151 point), killing the linear mass-balance law (mass* = g/k_win) and pointing to THRESHOLD-LOCKING near ~560 l1; t10 tests whether the equilibrium moves at the third k decade. Registered DISCRIMINATOR BANDS for the WOUT l1 landing: (A) in [350, 900] => threshold-locking confirmed across a 10x k range => static decay measured-dead for sub-560 pockets => the design axis (WOUT warmup/ramp, logit temperature clamp) becomes MANDATORY next; (B) below 350 => the flat region broke => bisect k between 6e-3 and 1.6e-2 (--l2-wout 0.75..2.0); (C) above 900 => record, NO loss interpretation, re-derive; (D) any 11-21-band row => anomaly => audit before interpretation. No point estimate is claimed this time: the probe IS the question. Secondary registered readout: OUTBIAS l1 cap predicted above 21.32 (the t9altc OUTBIAS 21.3165, exposure-integral logic); at or below 15.10 (the t9-class cap) at a lower final mass = the anti-trajectory datum strengthening pure mass-drowning. Contingency letters (A)/(B)/(C)/(D) in task.md t10 PRE-REGISTRATION; the literal verdict gate prints STALLED unless the loss clears ALL last-6 evals < 2.7 (or acc > 0.20 sustained) — no escape is expected from this probe, the letters not the verdict word govern.\n' t10
+    printf '%-4s: t11w REGISTERED WARM-START DISCRIMINATOR (2026-12-18, task.md t11w PRE-REGISTRATION; written BEFORE any t11w run exists; riding the t10 RESULT NEXT): the campaign ONE pre-design discriminator BEFORE any design work — the harness FIRST --load task. base = the SAVED runs/t8.lsnn artifact (exists since the t8 run, runs/t8.log:145): the fitted unigram bias table (OUTBIAS l1 283.0462, runs/t8.log:142), WOUT l1 exactly 0.0 (:141), t8 final 3.032/0.158 (:136-137), stored meta eta 0.01 / eta_out 0.0 / eta_bias 0.05 (:8), saved state + corpus cursor 192000 of 1357 (:145). The t8 file stores eta_out 0.0 — and stored meta rates WIN on --load — so WITHOUT the override the CLI eta-out 0.002 would be silently ignored and the run would quietly continue the bias-only regime; the mechanism lever is therefore --reset-rates (the CLI-priority rate override; requires --load; each passed rate REPLACES the stored value, unpassed rates keep stored values; eta_bias keeps its stored 0.05 — re-passing it is redundant). THE COMMAND: train --load runs/t8.lsnn --source corpus.txt --window 64 --batch 1 --steps 3000 --adam on --kp off --learn-bias off --eta 0.01 --eta-out 0.002 --eta-bias 0.05 --reset-rates --seed 42 --save runs/t11w.lsnn — with --hidden DROPPED (the loader enforces --hidden XOR --load, train.rs:1288; the topology rides the file) and --init-wout DROPPED (a no-op on load, train.rs:1395; the loaded WOUT IS the exact zero). BANNER (the merge-success proof): the hyper line states the POST-merge effective values (the train.rs merge runs before the banner); it MUST show `eta_out 0.002` + `eta 0.01` (+ eta_bias 0.05; l2_wout 0.0); a banner eta_out 0.000 or 0.008 = the flag failed to reach the loader = the (D) wiring/flag bug — abort interpretation, fix the harness (and REBUILD) before re-running. ADAM-BOOST TRANSIENT (pre-registered): the Adam moments are NOT persisted (m=v=0 at every load, gpu.rs:3127-3155) => the first post-load windows carry the bias-corrected full-size Adam steps while v rebuilds => win-1 may sit BELOW t8 final 3.032 immediately; the t9 win-1 4.637 against its ~5.5 family precedent calibrates the magnitude class (a first-window miss ~0.9 below its anchor); judge the trajectory, not win-1. Also expected: `state: warm (restored 1 stream(s))`; `train: resuming at corpus offset 192000 (warm start)` (the saved cursor, ring phase 192000 mod 1357 = 663); init-drift reference = the model AS LOADED (the OUTBIAS row = growth PAST 283.05, compare vs the t9 15.10 / t10 44.16 cap class, NOT to 283.05); steps_trained ends at 384000 (192000 base + 192000 added). Letters (A) TABLE SURVIVES: the final loss stays in ~2.95-3.20 AND the OUTBIAS row keeps growing past the loaded table with NO freeze (no plateau) while WOUT grows but the loss does not climb => warm-start/warmup-ramp direction validated => next: dose/window engineering on the warm model (e.g. an eta_out ramp), not a new axis; (B) TABLE ERODES: the final loss materially ABOVE t8 3.032 (e.g. > 3.5) with WOUT growth => WOUT re-learning re-drowns even the fully-fit channel => the temperature-clamp/logit-clamp axis becomes the design priority; (C) LOSS < 3.005: the final below the unigram attractor => the FIRST true sequence-learning escape in the campaign => freeze and analyze before any further run (dose-response on the warm substrate: which knobs moved it); (D) an 11-21-band row OR the banner merge-failure signature (eta_out shown 0.000) => artifact anomaly => full analysis, no loss interpretation; a banner failure = a wiring/flag problem, fix the harness before re-running; (A2) NULL: flat exactly at the t8 level with the OUTBIAS row plateaued => the dose is too weak to matter on the warm substrate => dose ladder 0.004/0.008 on the warm model. Dose context (the t9 cold-run landmarks): final 3.183/0.132, WOUT 2194.9, OUTBIAS cap 15.10; the threshold-lock class ~500-570 (t9altc/t10) = the expected drowned-mass class if WOUT grows large. Verdict gate: rides the standard gate_escape family (the literal gate prints STALLED unless the loss clears ALL last-6 evals < 2.7 (or acc > 0.20 sustained 4-of-6)) — the letters, not the verdict word, govern.\n' t11w
     return 0
 }
 
@@ -1373,6 +1453,80 @@ autosaves; runtime ~6 min. Verdict note: the literal gate prints
 STALLED unless loss < 2.7 on all last-6 evals or acc > 0.20 sustained
 — no escape is expected from this probe; the letters govern.
 
+t11w = the WARM-START discriminator (2026-12-18 register, riding the
+t10 RESULT NEXT; the campaign ONE pre-design discriminator BEFORE any
+design work; the harness FIRST --load task). base = the SAVED
+runs/t8.lsnn artifact (exists since the t8 run, runs/t8.log:145): the
+fitted unigram bias table (OUTBIAS l1 283.0462, runs/t8.log:142), WOUT
+l1 exactly 0.0 (runs/t8.log:141), t8 final 3.032/0.158
+(runs/t8.log:136-137), stored meta eta 0.01 / eta_out 0.0 / eta_bias
+0.05 (runs/t8.log:8), saved state + corpus cursor 192000 of 1357
+(runs/t8.log:145). Stored meta rates WIN on --load (the t8-trap
+class): without the override the CLI eta-out 0.002 would be silently
+ignored and the run would quietly continue the bias-only regime — the
+mechanism lever is --reset-rates (the CLI-priority rate override,
+requires --load: every explicitly passed rate REPLACES the model's
+stored meta value; rates NOT passed keep the stored values, so
+eta_bias keeps its stored 0.05 and re-passing it is redundant).
+Command:
+  lsnn train --load runs/t8.lsnn --source corpus.txt --window 64
+  --batch 1 --steps 3000 --adam on --kp off --learn-bias off --eta 0.01
+  --eta-out 0.002 --eta-bias 0.05 --reset-rates --seed 42
+  --save runs/t11w.lsnn
+--hidden is DROPPED vs the cold-run commands (the loader enforces
+--hidden XOR --load, train.rs:1288; the topology 1024,1024 rides the
+file); --init-wout is DROPPED (a no-op on load, train.rs:1395: the
+loaded WOUT IS the exact zero). Banner (the merge-success proof): the
+hyper line states the POST-merge effective values; it MUST show
+`eta_out 0.002` AND `eta 0.01` (plus eta_bias 0.05, l2_wout 0.0); a
+banner reading eta_out 0.000 (or 0.008) = the reset did not apply =
+the (D) artifact anomaly — abort interpretation, fix the harness (and
+REBUILD: --reset-rates is a NEW engine flag, the t7 stale-binary
+lesson; cargo build --release, then
+LSNN_BIN="$(pwd)/target/release/lsnn" bash run_experiments.sh t11w)
+before re-running. Adam-boost transient (pre-registered): the Adam
+moment buffers are NOT persisted — m = v = 0 at every load (t8.log:15,
+gpu.rs:3127-3155) — so the first post-load windows take the
+bias-corrected full-size Adam steps until v scales to the gradient
+magnitude: win-1 MAY drop BELOW t8 final 3.032 immediately (the t9
+win-1 4.637 against its ~5.5 family precedent calibrates a first-window
+miss ~0.9 below its anchor); judge the trajectory, not win-1. Also
+expected: `state: warm (restored 1 stream(s))` and
+`train: resuming at corpus offset 192000 (warm start)` — the saved
+corpus cursor (192000; corpus length 1357 matches) resumes the ring
+(ring phase 192000 mod 1357 = 663); warm-load metric semantics: the
+init-drift reference is the model AS LOADED, so the OUTBIAS row reads
+the GROWTH PAST the fitted table (compare it to the t9 15.10 / t10
+44.16 cap class — NOT to 283.05; WOUT rel_l1 prints n/a exactly as in
+the zero-init family because the loaded init WOUT is all-zero, and the
+WOUT row is small-but-nonzero iff the dose re-learning anything);
+steps_trained ends at 384000 (192000 base + 192000 added), the
+train-done line counts THIS session (windows 3000, bytes 192000) and
+the final-loss line aggregates the same session. Letters
+(the letters, not the verdict word, govern): (A) TABLE SURVIVES: final
+loss ~2.95-3.20 AND the OUTBIAS row keeps growing past the loaded
+table with NO freeze (no plateau) while WOUT grows but the loss does
+NOT climb => the warm-start/warmup-ramp direction is validated =>
+dose/window engineering on the warm model next (an eta_out ramp), not
+a new axis; (B) TABLE ERODES: final loss materially ABOVE t8 3.032
+(e.g. > 3.5) with WOUT growth => WOUT re-learning re-drowns even the
+fully-fit channel => the temperature-clamp/logit-clamp axis becomes
+the design priority; (C) LOSS < 3.005: the FIRST true sequence-learning
+escape in the campaign (final below the unigram attractor) => freeze
+and analyze before any further run (dose-response on the warm
+substrate: which knobs moved it); (D) any 11-21-band row OR the banner
+merge-failure signature (eta_out shown 0.000) => artifact anomaly =>
+full analysis, no loss interpretation (a banner failure = a
+wiring/flag bug, fix the harness before re-running); (A2) the honest
+null: flat exactly at the t8 level with the OUTBIAS row plateaued =>
+the dose 0.002 is too weak to matter on the warm substrate => a dose
+ladder (0.004 / 0.008) on the warm model. Dose context (the t9
+cold-run landmarks): final 3.183/0.132, WOUT l1 2194.9, OUTBIAS cap
+15.10; the threshold-lock class ~500-570 (t9altc/t10) is the expected
+drowned-mass class if WOUT grows large. Verdict gate: rides the
+standard gate_escape family (loss < 2.7 or acc > 0.20, sustained
+4-of-last-6) like every t3+ descendant; the letters govern.
+
 Gate thresholds (t1): decide IN-BAND first — final loss in [2.75, 3.35] (order-0
 entropy H1 = 3.005 +/- 0.35) AND final acc in [0.10, 0.22] (unigram argmax ~
 0.158). In-band, judge the WOUT drift rel_l1 = ||final-init||_1 / ||init||_1
@@ -1492,7 +1646,7 @@ run_all() {
 # --------------------------------------------------------------- main dispatch
 
 case "${1:-}" in
-    t1|t2|t3|t3b|t3c|t3d|t3e|t4|t4b|t5|t5b|t6|t7|t8|t9|t9alt|t9altc|t10|f1|f2|f3|f4|f5)
+    t1|t2|t3|t3b|t3c|t3d|t3e|t4|t4b|t5|t5b|t6|t7|t8|t9|t9alt|t9altc|t10|t11w|f1|f2|f3|f4|f5)
         run_and_verdict "$1"
         # A trainer failure or crashed run is recorded in its verdict file — the
         # script itself succeeded and must not end with a traceback.
