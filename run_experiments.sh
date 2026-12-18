@@ -25,7 +25,12 @@
 # decay k_win = 0.008 x 0.2 = 1.6e-3/window bounds the Adam walk to an
 # equilibrium ~600 l1 (band 300-1200), the never-tried bounded-but-present
 # pocket between t8's exact zero and the t9/t5 ~2200-2860 class; the t8/t9
-# lesson: drowning is mass-graded, not dose-graded) -> f1..f5 fallbacks (one knob changed
+# lesson: drowning is mass-graded, not dose-graded) -> t9altc (the
+# (B-prime)-mandated LOWER sizing point, the corrected mass-balance math —
+# per-window decay k_win = 0.008 x 0.75 = 6.0e-3/window balances the measured
+# ~0.91 l1/window gross Adam walk at equilibrium ~151 l1 (band [75, 300]): the
+# LAST unmeasured mass region between t8 exact-zero and the drowned ~566
+# pocket) -> f1..f5 fallbacks (one knob changed
 # per run). Raw output -> runs/<task>.log; judgement -> runs/<task>.verdict.
 
 set -u -o pipefail
@@ -72,7 +77,7 @@ fi
 SRC="${LSNN_SOURCE:-corpus.txt}"
 
 RUNS_DIR=runs
-TASKS="t1 t2 t3 t3b t3c t3d t3e t4 t4b t5 t5b t6 t7 t8 t9 t9alt f1 f2 f3 f4 f5"   # unquoted $TASKS in `for` is intended: fixed words
+TASKS="t1 t2 t3 t3b t3c t3d t3e t4 t4b t5 t5b t6 t7 t8 t9 t9alt t9altc f1 f2 f3 f4 f5"   # unquoted $TASKS in `for` is intended: fixed words
 mkdir -p "$RUNS_DIR" || exit 1
 
 # t1 baseline snapshot used by the t2 gate. Initialized empty at top level so
@@ -86,7 +91,7 @@ now_iso() { date -Is; }   # sortable ISO-8601 stamp for verdict provenance lines
 write_usage() {
     cat <<'USAGE'
 Usage: bash run_experiments.sh <task>
-  <task> ∈ { t1, t2, t3, t3b, t3c, t3d, t3e, t4, t4b, t5, t5b, t6, t7, t8, t9, t9alt, f1, f2, f3, f4, f5, all, status, plan, help }
+  <task> ∈ { t1, t2, t3, t3b, t3c, t3d, t3e, t4, t4b, t5, t5b, t6, t7, t8, t9, t9alt, t9altc, f1, f2, f3, f4, f5, all, status, plan, help }
 Env: LSNN_BIN (binary), LSNN_SOURCE (training file, default test.txt)
 USAGE
     return 0
@@ -384,13 +389,52 @@ build_t9alt() {
     # WATCH ITEM: any coordinate pile-up at the W-magnitude clamp ceiling =>
     # decay-geometry audit BEFORE interpreting loss (t7: decay bounds mass,
     # not per-coordinate damage). Contingencies in task.md t9alt
-    # PRE-REGISTRATION (letters A/B/B'/C/D). Same seed, same steps, same
+    # PRE-REGISTRATION (letters A/B/B-prime/C/D). Same seed, same steps, same
     # data, same output conventions.
+    # PRE-REGISTRATIONS in task.md: t9alt (the mass pocket, 2026-12-18); t9altc
+    # PRE-REGISTRATION (2026-12-18) — the (B-prime)-mandated lower sizing point,
+    # the LAST unmeasured mass region on the ladder {0 (t8), ~151 (t9altc), ~566
+    # (t9alt), 2200-2900 (t9/t5)}. t9altc carries the CORRECTED mass-balance
+    # math: per-window decay k_win = eta_out x l2_wout = 0.008 x 0.75 =
+    # 6.0e-3/window; per-window gross Adam-walk growth g ~= 0.91 l1/window
+    # (t9alt-implied: WOUT l1 566.37 x k_win 1.6e-3 = 0.906; direct same-dose
+    # observations at eta-out 0.008: t5 = 0.952, t9 = 0.732 — dose-dependence
+    # weak, the walk is NOT dose-linear); equilibrium mass* = g / k_win ~= 151
+    # l1, declared factor-2 band [75, 300].
     task_args=(train --source "$SRC" --hidden 1024,1024 --window 64 --batch 1 --steps 3000
         --adam on --kp off --learn-bias off --eta 0.01 --eta-out 0.008 --eta-bias 0.05
         --init-wout zero
         --l2-wout 0.2
         --seed 42 --save "$RUNS_DIR/t9alt.lsnn")
+    return 0
+}
+
+build_t9altc() {
+    # t9altc: the (B-prime)-mandated LOWER SIZING — a byte-mirror of
+    # build_t9alt with EXACTLY TWO deltas: (1) --l2-wout 0.2 -> 0.75
+    # (the CORRECTED sizing math, see below), (2) output names t9alt ->
+    # t9altc (log, savefile, verdict). Registered 2026-12-18 per the
+    # t9altc PRE-REGISTRATION cite directly above: the (B-prime)-mandated lower
+    # sizing, the LAST unmeasured mass region {0 < m < 566} after t9alt
+    # landed 566.3669 (94 pct of point, in-band) and read OUTBIAS l1
+    # 10.1995 <= the 15.1 pocket threshold — the approx-600 pocket also
+    # drowns the readout-bias channel.
+    # CORRECTED MASS-BALANCE SIZING LAW (mass terms; validated by t9alt at
+    # 94 pct of point): per-window gross Adam-walk growth g ~= 0.91
+    # l1/window (t9alt-implied: 566.37 x 1.6e-3 = 0.906; direct same-dose
+    # observations: t5 0.952, t9 0.732 — dose-dependence weak, Adam-walk is
+    # not dose-linear). Per-window decay k_win = eta_out x l2_wout = 0.008
+    # x 0.75 = 6.0e-3. Equilibrium mass* = g / k_win ~= 151 l1. Registered
+    # band [75, 300] (factor-2, declared growth-uncertainty). NOTE: the
+    # interim sketch "--l2-wout 0.05 -> equilibrium ~150 l1" (the post-t9alt
+    # notes) was ARITHMETICALLY WRONG — k_win 4e-4 would target mass*
+    # ~1750-5000 (the drowning class); superseded by the corrected math,
+    # mirroring the t9alt-wave 0.5->0.2 reconciliation.
+    task_args=(train --source "$SRC" --hidden 1024,1024 --window 64 --batch 1 --steps 3000
+        --adam on --kp off --learn-bias off --eta 0.01 --eta-out 0.008 --eta-bias 0.05
+        --init-wout zero
+        --l2-wout 0.75
+        --seed 42 --save "$RUNS_DIR/t9altc.lsnn")
     return 0
 }
 
@@ -719,7 +763,7 @@ gate_t2() {
 }
 
 gate_escape() {
-    # t3/t3b/t3c/t3d/t4/t4b/t5/t5b/t6/t7/t8/t9/t9alt/f* gates: ESCAPED iff the sustained detector fires on a COMPLETED
+    # t3/t3b/t3c/t3d/t4/t4b/t5/t5b/t6/t7/t8/t9/t9alt/t9altc/f* gates: ESCAPED iff the sustained detector fires on a COMPLETED
     # run; STALLED iff completed but still on the plateau; INCOMPLETE/LAUNCH_FAIL
     # otherwise. A crashed run must never be read as STALLED evidence.
     local logp="$RUNS_DIR/$task.log" verdict
@@ -824,7 +868,7 @@ run_and_verdict() {
             delta_loss="$(awk -v x="$task_final_loss" -v y="$t1_final_loss" 'BEGIN { d = x+0 - (y+0); if (d < 0) d = -d; printf "%.3f", d }')"
             delta_acc="$(awk -v x="$task_final_acc" -v y="$t1_final_acc" 'BEGIN { d = x+0 - (y+0); if (d < 0) d = -d; printf "%.3f", d }')"
             ;;
-        t3|t3b|t3c|t3d|t3e|t4|t4b|t5|t5b|t6|t7|t8|t9|t9alt|f1|f2|f3|f4|f5)
+        t3|t3b|t3c|t3d|t3e|t4|t4b|t5|t5b|t6|t7|t8|t9|t9alt|t9altc|f1|f2|f3|f4|f5)
             gate_escape
             task_verdict="$escape_verdict"
             ;;
@@ -1022,6 +1066,7 @@ show_plan() {
     printf '%-4s: t7 = contingency (D), ladder ON HOLD — t4b + --l2-wout 0.1 still STALLED in the 11-21 band (final 15.599) with WOUT mass bounded (l1 431.6): the eta-out-0.025 11-21 band is MASS-INSENSITIVE (tracks dose, not mass); t7b/t7c deliberately unregistered; the (D)-mandated analysis is DONE (review 2026-12-18: one-step saturation event, mass-insensitive band; the decoded t1 channel: kp annihilates WOUT, the always-on readout bias fits the unigram table); t8 RESULT (2026-12-18): ESCAPED_EFF per the pre-registered success criterion (task.md, t8 ADVERSARIAL NOTE) — WOUT l1 EXACTLY 0.0000 (the eta_out=0.0 leak test passed), OUTBIAS 283.0462 grown continuously with NO ~win-225 bias-stop (38.5x the t5 value 7.3479 at the same eta-bias 0.05), final 3.032/0.158 = 0.0268 above the 3.005 unigram attractor; the literal gate_escape word is STALLED (0/6 + 0/6, as the adversarial note anticipated); the kp-free t1 mechanism is CONFIRMED (constructive replication) — next candidates t9 (eta-out 0.002 + eta-bias 0.05) / t9alt (eta-out 0.008 + sized l2-wout) recorded in the task.md t8 RESULT; t9 REGISTERED (that wiring pass), t9alt deliberately UNWIRED then (superseded: t9alt is REGISTERED now — see the t9/t9alt plan lines below). Fallbacks f1..f5 = t3 base + one knob each (task.md rule 2).\n' t7
     printf '%-4s: t9 RESULT (2026-12-18): (B) ATTRACTOR-ONLY (task.md t9 RESULT, task.md:428) — final 3.183/0.132 = the 3.005 unigram attractor band (H1 + 0.178; t8 was H1 + 0.027), NO below-3.005 descent (row-min 2.818 @ win 425 = a single-window flicker; gate 0/6 + 0/6; verdict word STALLED exactly as the adversarial note anticipated); NO 11-21-band row anywhere. WOUT l1 2194.90 (mean |w| ~0.0084) = 4.2x the registered ~524 point and above the 300-900 factor-2 band — the projection missed LOW: Adam null-space mass, not eta-linearity, sets the readout equilibrium (the t6/t7 lesson at dose 0.002). OUTBIAS 15.10 = 0.053x t8 (283.05) at the same eta-bias 0.05 — a stopped-early profile: ~2x the t5 freeze-law cap (7.35) at an ~18x reduced average pace, NOT a t5-class hard freeze at ~win 225 and NOT t8-continuous growth. SNR QUESTION ANSWERED: mass, not dose, is the drowning variable — dose 0.002 is 4x BELOW t5 dose 0.008 yet the WOUT mass landed in the same ~2200-2860 l1 class and the bias capped in the same intermediate band (15.10 vs 7.35); only the exact-zero WOUT substrate (t8) leaves the bias channel clean; 3.005 REMAINS the WOUT-bearing ceiling. NEXT = the (B)-mandated t9alt INVERSION: the t5-flat substrate (--eta-out 0.008, --eta-bias 0.05) + SIZED --l2-wout (provisional 0.2 -> k = clamp(eta_out x l2_wout) = 0.0016 per window, targeting the t7 low-mass landmark ~430-700 l1, mean |w| ~0.002 — the untested low-mass point between t8 exact-zero and the t9/t5 ~2200-2860 class) — t9alt REGISTERED (this wiring, task.md t9alt PRE-REGISTRATION): the (B)-mandated INVERSION = the t5-flat substrate (--eta-out 0.008, --eta-bias 0.05) + SIZED --l2-wout 0.2 (k_win = 0.008 x 0.2 = 1.6e-3/window; equilibrium ~600 l1, factor-2 band 300-1200 — the mass pocket between t8 exact-zero and the t9/t5 ~2200-2860 class); see the t9alt plan line below. Provenance: the prior provisional sizing on this line (--l2-wout 0.1-0.12 targeting ~430-700 l1 via the t7 half-life geometry) was superseded at registration by the mass-balance sizing 0.2 (the measured 0.7-2.0 l1/window walk from the t9 RESULT, not the t7 dose-law half-life, sets the equilibrium under the mass-not-dose finding). The (D)-step t9b 0.004 and the (C) analysis-first are both UNFIRED ((D) needs final 2.90-2.99, (C) needs a band row; neither occurred). Full reading in the task.md t9 RESULT block.\n' t9
     printf '%-4s: t9alt RESULT (2026-12-18, git 53a2773 — runs/t9alt.log:3; register: task.md t9alt PRE-REGISTRATION, task.md:462-474): the (B)-mandated mass-pocket test = the t5 command byte-mirrored with EXACTLY ONE mechanism delta --l2-wout 0.2 (the t5-flat substrate eta-out 0.008 + eta-bias 0.05 kept; --init-wout zero; zero-init family win-1 ~5.5). MASS-BALANCE SIZING (dose-linear projections DEAD per the t9 RESULT): Adam-walk growth 0.7-2.0 l1/window (t9 2194.9/3000, t5 2855.8/3000) balanced by per-window decay k_win = clamp(eta_out x l2_wout) = 0.008 x 0.2 = 1.6e-3 -> equilibrium ~600 l1, factor-2 band 300-1200 (growth uncertainty dominates) — the untested pocket between t8 exact-zero (bias unbounded, 283.05) and the t9/t5 ~2200-2860 class (bias capped 15.10/7.35): can a bounded-but-present WOUT coexist with the t8-proven bias channel and push BELOW the 3.005 unigram attractor. CLAMP WATCH (t7 lesson): eta_out/k_win = 5.0 < CLAMP_W 8.0 — only a 1.6x margin; any coordinate pile-up at the W-magnitude clamp ceiling => decay-geometry audit BEFORE loss interpretation. Contingency letters (A)/(B)/(B'\'')/(C)/(D) in task.md t9alt PRE-REGISTRATION; the literal verdict gate prints STALLED unless the loss clears ALL last-6 evals < 2.7 (or acc > 0.20 sustained) — the letters, not the verdict word, govern. OUTCOME (2026-12-18, t9alt RESULT task.md:475-504): (C)/(D) dead — WOUT l1 566.3669 = 94% of the ~600 point, INSIDE the 300-1200 band (the mass-balance sizing VALIDATED on first use; inverted gross walk 0.91 l1/window inside the measured 0.7-2.0 class); (A) dead (final 4.576/0.075 = the t5-class park, H1 + 1.571, NOT the 3.0-3.4 attractor band — the registered flat premise NOT met, honest premise-miss); the pocket DROWNS the bias: OUTBIAS 10.1995 = 0.036x t8 = ~204 full-rate window-equivalents, inside the t5-class ~win-225 freeze law (the intermediate-to-clean prediction falsified); (B2)-OPERATIVE per the registered OUTBIAS <= 15.1 discriminator (B-side 10.1995 << 15.1) => NEXT: LOWER the sizing — t9altc provisional --l2-wout 0.05 (k_win 4e-4 -> equilibrium ~150 l1, the last unmeasured mass point between t8 exact-zero and 566.4) — deliberately UNREGISTERED as of 2026-12-18; if ~150 also drowns, the (B) design axis (WOUT warmup / delayed decay ramp / temperature or |Y| clamp) becomes the engine lever. Diagnostics: win-1 5.549 = the registered EXPECT hit; W rel_l1 0.0320 in-family; IBIAS 0.0000; 11-21 band 0 rows; drift-column 0.0000 from win 450 = W-motion only. Verdict word STALLED (0/6 + 0/6, 17th consecutive) — the letters, not the verdict word, govern.\n' t9alt
+    printf '%-4s: t9altc REGISTERED (2026-12-18, the (B-prime)-mandated lower sizing point per the t9alt RESULT register-and-wire discipline — task.md t9alt PRE-REGISTRATION; its own PRE-REGISTRATION is task.md t9altc PRE-REGISTRATION (2026-12-18); written BEFORE any t9altc run exists): a byte-mirror of build_t9alt with EXACTLY TWO deltas — --l2-wout 0.2 -> 0.75 and the output names t9alt -> t9altc. CORRECTED MASS-BALANCE SIZING (the interim 0.05 sketch on the t9alt RESULT line was ARITHMETICALLY WRONG: k_win 4e-4 x the gross walk would target mass* ~1750-5000 l1, the drowning class — superseded, mirroring the t9alt-wave 0.5->0.2 reconciliation): per-window gross Adam-walk growth g ~ 0.91 l1/window (t9alt-implied 566.37 x 1.6e-3 = 0.906; direct same-dose observations at eta-out 0.008: t5 0.952, t9 0.732 — dose-dependence weak, the Adam walk is NOT dose-linear); k_win = eta_out x l2_wout = 0.008 x 0.75 = 6.0e-3/window; equilibrium mass* = g / k_win ~ 151 l1; registered factor-2 band [75, 300] — the LAST unmeasured mass region on the ladder {0 (t8, bias unbounded 283.05), ~151 (t9altc), ~566 (t9alt, bias capped 10.20), 2200-2900 (t9/t5, caps 15.10/7.35)}: can a bounded-but-near-zero WOUT (~151 l1) coexist with the t8-proven bias channel, or does mass-tolerance behave as a step function at zero? CLAMP WATCH: eta_out/k_win = 1.33 << CLAMP_W 8.0 — no pile-up margin concern (the t7 hazard ratio ~10 produced ceiling pile-up). DECISIVE READOUT: the OUTBIAS l1 trajectory vs the family caps (t9 15.10 / t9alt 10.20 / t8 unbounded 283.05) and whether it survives past the ~204 full-rate window-equivalent freeze zone (the t5/t5b-class freeze at ~win 225). Contingency letters (A)/(B)/(B-prime)/(C)/(D) in task.md t9altc PRE-REGISTRATION; the literal verdict gate prints STALLED unless the loss clears ALL last-6 evals < 2.7 (or acc > 0.20 sustained) — the letters, not the verdict word, govern. Note: t9b is owed nothing (per the standing t9 register). Full reading in the task.md t9altc PRE-REGISTRATION block.\n' t9altc
     return 0
 }
 
@@ -1217,6 +1262,53 @@ STALLED unless the final loss < 2.7 (or the acc > 0.20 arm) is sustained
 construction; the pre-registered contingency letters (task.md t9alt
 PRE-REGISTRATION), NOT the verdict word, govern interpretation.
 
+t9altc = the (B-prime)-mandated lower sizing point (2026-12-18 register,
+riding the t9alt RESULT contingency (B-prime)): a byte-mirror of
+build_t9alt with EXACTLY TWO deltas — --l2-wout 0.2 -> 0.75 and the
+output names t9alt -> t9altc. Command:
+  lsnn train --source corpus.txt --hidden 1024,1024 --window 64 --batch 1
+  --steps 3000 --adam on --kp off --learn-bias off --eta 0.01 --eta-out 0.008
+  --eta-bias 0.05 --init-wout zero --l2-wout 0.75 --seed 42 --save runs/t9altc.lsnn
+CORRECTED mass-balance sizing (the interim 0.05 sketch on the t9alt
+RESULT line was ARITHMETICALLY WRONG — k_win 4e-4 x the gross walk would
+target mass* ~1750-5000 l1, the drowning class; superseded, mirroring
+the t9alt-wave 0.5->0.2 reconciliation): per-window gross Adam-walk
+growth g ~ 0.91 l1/window (t9alt-implied: 566.37 x 1.6e-3 = 0.906;
+direct same-dose observations at eta-out 0.008: t5 0.952, t9 0.732 —
+dose-dependence weak, the Adam walk is NOT dose-linear); k_win =
+eta_out x l2_wout = 0.008 x 0.75 = 6.0e-3/window; equilibrium mass* =
+g / k_win ~ 151 l1; registered factor-2 band [75, 300]. The mass
+ladder now reads {0 (t8, bias unbounded 283.05), ~151 (t9altc), ~566
+(t9alt, bias capped 10.20), 2200-2900 (t9/t5, caps 15.10/7.35)} — the
+question: does a bounded-but-near-zero WOUT coexist with the t8-proven
+bias channel, or does mass-tolerance behave as a STEP FUNCTION at zero?
+EXPECT: win-1 ~ 5.5 (the t5-family precedent at dose 0.008; the t9 win-1
+4.637 was a 0.002-dose artifact); the early bias pop retained; the
+known shared-seed eval rows are verdict-inert (family min ~win 175, max
+~win 2775); eval-snapshot gap (verdict-final minus the win-3000 row) up
+to ~0.3 known — verdict-final is authoritative. DECISIVE READOUT: the
+OUTBIAS l1 trajectory vs the family caps (t9 15.10 / t9alt 10.20 / t8
+unbounded 283.05) and whether it survives past the ~204 full-rate
+window-equivalent freeze zone (the t5/t5b-class freeze at ~win 225).
+Letters: (A) ESCAPED_LEARNING final < 2.9 or acc >= 0.20 => real
+descent below the 3.005 unigram attractor at mass ~151 => engineering
+wave (sizing ladder + eta-bias re-tune); (B) TOLERANT flat with an
+OUTBIAS plateau > 20 (graded: > 50 = t8-class partial tolerance) =>
+the channel tolerates small mass => WOUT warmup/ramp engineering
+design note first; (B-prime) DROWNED-AT-151: flat with OUTBIAS l1
+<= 15.1 => mass-tolerance is a step function at zero => only engine
+levers remain (WOUT warmup/ramp, logit temperature clamp) with the
+data lever (a bigger corpus) as companion; design note first; (C)
+WOUT l1 > ~600 => sizing lost high => re-derive from landed growth
+and re-register, NO loss interpretation; (D) WOUT l1 < ~40 => balance
+wrong direction => re-derive, re-register. Standing corrections: the
+drift column is W-dominated (bias state reads ONLY from OUTBIAS l1);
+the literal verdict gate may print STALLED (needs loss < 2.7 or acc >
+0.20 sustained 4-of-6) while the letters govern (the t8 ESCAPED_EFF
+precedent). Hygiene: banner eta_out 0.008 / eta_bias 0.05 / l2_wout
+0.75 / init-wout zero; git hash recorded; NO .log.prev expected on a
+first attempt; IBIAS 0.0000 (learn-bias off); no NaN/warnings.
+
 Gate thresholds (t1): decide IN-BAND first — final loss in [2.75, 3.35] (order-0
 entropy H1 = 3.005 +/- 0.35) AND final acc in [0.10, 0.22] (unigram argmax ~
 0.158). In-band, judge the WOUT drift rel_l1 = ||final-init||_1 / ||init||_1
@@ -1336,7 +1428,7 @@ run_all() {
 # --------------------------------------------------------------- main dispatch
 
 case "${1:-}" in
-    t1|t2|t3|t3b|t3c|t3d|t3e|t4|t4b|t5|t5b|t6|t7|t8|t9|t9alt|f1|f2|f3|f4|f5)
+    t1|t2|t3|t3b|t3c|t3d|t3e|t4|t4b|t5|t5b|t6|t7|t8|t9|t9alt|t9altc|f1|f2|f3|f4|f5)
         run_and_verdict "$1"
         # A trainer failure or crashed run is recorded in its verdict file — the
         # script itself succeeded and must not end with a traceback.
