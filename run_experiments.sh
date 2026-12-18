@@ -16,7 +16,11 @@
 # eta-out 0.0 freezes WOUT at exactly zero by rate — no decay flag added
 # — and eta-bias 0.05 grows the readout bias on the unsaturated bias-only
 # logits; EXPECT the t1 loss signature 3.0-3.2; stalled-flat => the first
-# genuine kp-off runtime-bug candidate) -> f1..f5 fallbacks (one knob changed
+# genuine kp-off runtime-bug candidate) -> t9 (the dose question: t8's
+# bias-only substrate re-admitting a minimal WOUT dose, --eta-out 0.0 -> 0.002
+# — t8 ESCAPED_EFF proved the bias channel sound, t9 tests whether a
+# weak-alive-but-bounded WOUT lets learning descend BELOW the 3.005 unigram
+# attractor) -> f1..f5 fallbacks (one knob changed
 # per run). Raw output -> runs/<task>.log; judgement -> runs/<task>.verdict.
 
 set -u -o pipefail
@@ -63,7 +67,7 @@ fi
 SRC="${LSNN_SOURCE:-corpus.txt}"
 
 RUNS_DIR=runs
-TASKS="t1 t2 t3 t3b t3c t3d t3e t4 t4b t5 t5b t6 t7 t8 f1 f2 f3 f4 f5"   # unquoted $TASKS in `for` is intended: fixed words
+TASKS="t1 t2 t3 t3b t3c t3d t3e t4 t4b t5 t5b t6 t7 t8 t9 f1 f2 f3 f4 f5"   # unquoted $TASKS in `for` is intended: fixed words
 mkdir -p "$RUNS_DIR" || exit 1
 
 # t1 baseline snapshot used by the t2 gate. Initialized empty at top level so
@@ -77,7 +81,7 @@ now_iso() { date -Is; }   # sortable ISO-8601 stamp for verdict provenance lines
 write_usage() {
     cat <<'USAGE'
 Usage: bash run_experiments.sh <task>
-  <task> ∈ { t1, t2, t3, t3b, t3c, t3d, t3e, t4, t4b, t5, t5b, t6, t7, t8, f1, f2, f3, f4, f5, all, status, plan, help }
+  <task> ∈ { t1, t2, t3, t3b, t3c, t3d, t3e, t4, t4b, t5, t5b, t6, t7, t8, t9, f1, f2, f3, f4, f5, all, status, plan, help }
 Env: LSNN_BIN (binary), LSNN_SOURCE (training file, default test.txt)
 USAGE
     return 0
@@ -313,6 +317,40 @@ build_t8() {
         --adam on --kp off --learn-bias off --eta 0.01 --eta-out 0.0 --eta-bias 0.05
         --init-wout zero
         --seed 42 --save "$RUNS_DIR/t8.lsnn")
+    return 0
+}
+
+build_t9() {
+    # t9: dose 0.002 = weak-alive WOUT on the t8 bias-only substrate — tests
+    # whether an unsaturated-but-present WOUT lets learning descend below the
+    # 3.005 unigram attractor; t8 proved the bias channel sound, t9 re-admits
+    # a minimal WOUT dose. The campaign lesson chain: t5/t5b showed a healthy
+    # readout bias CANNOT pull the loss below the 3.587-3.907 flat floor while
+    # WOUT holds ~one effective step of null-space mass (the one-step-event
+    # finding; t5 OUTBIAS froze-by-mass at 7.3479); t8 ESCAPED_EFF showed the
+    # SAME bias channel at the SAME eta-bias 0.05 reaching the 3.005-3.2
+    # unigram attractor with OUTBIAS 283.05 grown continuously when WOUT is
+    # exactly zero BY RATE. t9 is t8's command with EXACTLY ONE delta:
+    # --eta-out 0.0 -> 0.002 (a validated rate: finite >= 0 accepted,
+    # src/main.rs:1000-1002; dose 0.002 = 2.5x t4/t5's 0.0008-per-window Adam
+    # step — the flat-family dose that never saturated AND never learned, now
+    # laid under the anchored bias-only substrate instead of the naked one).
+    # THE QUESTION (task.md t9 PRE-REGISTRATION): is WOUT at 0.002-dose
+    # unsaturated-but-USEFUL (learning descends BELOW the 3.005 unigram
+    # attractor: WOUT supplies real sequence gradient while the bias anchor
+    # holds the frequency table) or does ANY WOUT activity re-drown the bias
+    # gradient SNR (t5/t4 freeze)? Verdict gate: rides the standard
+    # gate_escape family (4-of-last-6 with loss < 2.7 or acc > 0.20) like
+    # every t3+ descendant — ADVISORY NOTE: a final ~2.8-2.9 may still print
+    # STALLED under the literal 4-of-6 thresholds; the pre-registered
+    # ESCAPED_LEARNING criterion (final loss < 2.9, task.md) is WRITTEN ON
+    # TOP of the verdict word in task.md, verdict file recorded as-is.
+    # Same seed, same steps, same data, same output conventions. Full
+    # contingencies per task.md t9 PRE-REGISTRATION.
+    task_args=(train --source "$SRC" --hidden 1024,1024 --window 64 --batch 1 --steps 3000
+        --adam on --kp off --learn-bias off --eta 0.01 --eta-out 0.002 --eta-bias 0.05
+        --init-wout zero
+        --seed 42 --save "$RUNS_DIR/t9.lsnn")
     return 0
 }
 
@@ -641,7 +679,7 @@ gate_t2() {
 }
 
 gate_escape() {
-    # t3/t3b/t3c/t3d/t4/t4b/t5/t5b/t6/t7/t8/f* gates: ESCAPED iff the sustained detector fires on a COMPLETED
+    # t3/t3b/t3c/t3d/t4/t4b/t5/t5b/t6/t7/t8/t9/f* gates: ESCAPED iff the sustained detector fires on a COMPLETED
     # run; STALLED iff completed but still on the plateau; INCOMPLETE/LAUNCH_FAIL
     # otherwise. A crashed run must never be read as STALLED evidence.
     local logp="$RUNS_DIR/$task.log" verdict
@@ -746,7 +784,7 @@ run_and_verdict() {
             delta_loss="$(awk -v x="$task_final_loss" -v y="$t1_final_loss" 'BEGIN { d = x+0 - (y+0); if (d < 0) d = -d; printf "%.3f", d }')"
             delta_acc="$(awk -v x="$task_final_acc" -v y="$t1_final_acc" 'BEGIN { d = x+0 - (y+0); if (d < 0) d = -d; printf "%.3f", d }')"
             ;;
-        t3|t3b|t3c|t3d|t3e|t4|t4b|t5|t5b|t6|t7|t8|f1|f2|f3|f4|f5)
+        t3|t3b|t3c|t3d|t3e|t4|t4b|t5|t5b|t6|t7|t8|t9|f1|f2|f3|f4|f5)
             gate_escape
             task_verdict="$escape_verdict"
             ;;
@@ -941,7 +979,8 @@ show_plan() {
     done
     build_all
     printf '%-4s: bash run_experiments.sh all   # t1 -> t2 -> t3 -> (t3b if not escaped) -> (t3c+t3d if t3b STALLED) -> (t3e if t3d STALLED) -> t4 -> fallback hint\n' all
-    printf '%-4s: t7 = contingency (D), ladder ON HOLD — t4b + --l2-wout 0.1 still STALLED in the 11-21 band (final 15.599) with WOUT mass bounded (l1 431.6): the eta-out-0.025 11-21 band is MASS-INSENSITIVE (tracks dose, not mass); t7b/t7c deliberately unregistered; the (D)-mandated analysis is DONE (review 2026-12-18: one-step saturation event, mass-insensitive band; the decoded t1 channel: kp annihilates WOUT, the always-on readout bias fits the unigram table); t8 RESULT (2026-12-18): ESCAPED_EFF per the pre-registered success criterion (task.md, t8 ADVERSARIAL NOTE) — WOUT l1 EXACTLY 0.0000 (the eta_out=0.0 leak test passed), OUTBIAS 283.0462 grown continuously with NO ~win-225 bias-stop (38.5x the t5 value 7.3479 at the same eta-bias 0.05), final 3.032/0.158 = 0.0268 above the 3.005 unigram attractor; the literal gate_escape word is STALLED (0/6 + 0/6, as the adversarial note anticipated); the kp-free t1 mechanism is CONFIRMED (constructive replication) — next candidates t9 (eta-out 0.002 + eta-bias 0.05) / t9alt (eta-out 0.008 + sized l2-wout) recorded in the task.md t8 RESULT, NOT wired into run_experiments.sh\n' t8
+    printf '%-4s: t7 = contingency (D), ladder ON HOLD — t4b + --l2-wout 0.1 still STALLED in the 11-21 band (final 15.599) with WOUT mass bounded (l1 431.6): the eta-out-0.025 11-21 band is MASS-INSENSITIVE (tracks dose, not mass); t7b/t7c deliberately unregistered; the (D)-mandated analysis is DONE (review 2026-12-18: one-step saturation event, mass-insensitive band; the decoded t1 channel: kp annihilates WOUT, the always-on readout bias fits the unigram table); t8 RESULT (2026-12-18): ESCAPED_EFF per the pre-registered success criterion (task.md, t8 ADVERSARIAL NOTE) — WOUT l1 EXACTLY 0.0000 (the eta_out=0.0 leak test passed), OUTBIAS 283.0462 grown continuously with NO ~win-225 bias-stop (38.5x the t5 value 7.3479 at the same eta-bias 0.05), final 3.032/0.158 = 0.0268 above the 3.005 unigram attractor; the literal gate_escape word is STALLED (0/6 + 0/6, as the adversarial note anticipated); the kp-free t1 mechanism is CONFIRMED (constructive replication) — next candidates t9 (eta-out 0.002 + eta-bias 0.05) / t9alt (eta-out 0.008 + sized l2-wout) recorded in the task.md t8 RESULT; t9 REGISTERED (this wiring), t9alt deliberately UNWIRED; see the t9 plan line below. Fallbacks f1..f5 = t3 base + one knob each (task.md rule 2).\n' t8
+    printf '%-4s: t9 = the dose question (2026-12-18 register, riding the t8 RESULT contingency (A)) — t8 (eta-out 0.0, WOUT frozen EXACTLY zero by rate, eta-bias 0.05) ESCAPED_EFF: final 3.032/0.158 at the 3.005 unigram attractor, OUTBIAS 283.0462 grown continuously with NO ~win-225 bias-stop (38.5x t5 at the same eta-bias), WOUT l1 EXACTLY 0.0 = the bias-only channel is SOUND and the stall cause is the WOUT one-step null-space mass drowning the bias-gradient SNR. t9 = t8 with EXACTLY ONE delta: --eta-out 0.0 -> 0.002 — re-admit a MINIMAL WOUT dose on the proven substrate; projected equilibrium mass ≈ eta_out x 262144 ≈ 524 l1 (mean |w| ≈ 0.002, unsaturated-but-present; factor-2 band declared 300-900). QUESTION: does an unsaturated-but-present WOUT let learning descend BELOW the 3.005 unigram attractor (first true sequence-learning escape, H2_mle 2.174 = the corpus lower bracket), or does any WOUT activity re-drown the bias gradient (the t5/t4 freeze)? The t7 lesson stands: decay bounds mass, not events; the t8 lesson: the bias channel is sound iff the logits stay unsaturated. Verdict rides gate_escape (4-of-last-6, loss < 2.7 or acc > 0.20); the pre-registered success criterion (final loss < 2.9, or the gate fires) is WRITTEN ON TOP of the verdict word in task.md — a final ~2.8-2.9 may legitimately print STALLED under the literal thresholds; full contingencies per the task.md t9 PRE-REGISTRATION (t9b dose-response 0.004 on borderline, t9alt inversion next on flat).\n' t9
     return 0
 }
 
@@ -1059,6 +1098,45 @@ contradiction with the one-step-event picture (which needs WOUT mass)
 => true anomaly => full audit; (D) OUTBIAS >= 50 but the loss plateaus
 above 3.4 => the bias saturates before fitting the table => eta-bias
 ladder (t8b at 0.15) or a logit temperature clamp on-ramp.
+
+t9 = the dose question (2026-12-18 register, riding the t8 RESULT
+contingency (A)): re-admit a minimal WOUT dose on the t8 bias-only
+substrate. t8 (eta-out 0.0: WOUT frozen EXACTLY zero by rate, eta-bias
+0.05) ESCAPED_EFF — final 3.032/0.158 at the 3.005 unigram attractor,
+OUTBIAS 283.05 grown continuously with NO ~win-225 bias-stop (38.5x t5
+at the same eta-bias), WOUT l1 exactly 0.0 (the leak test passed): the
+bias-only channel is sound and the kp-off stall cause is WOUT's
+one-step null-space mass drowning the bias-gradient SNR. t9 = t8's
+command with EXACTLY ONE delta: --eta-out 0.0 -> 0.002. Command:
+  lsnn train --source corpus.txt --hidden 1024,1024 --window 64 --batch 1
+  --steps 3000 --adam on --kp off --learn-bias off --eta 0.01 --eta-out 0.002
+  --eta-bias 0.05 --init-wout zero --seed 42 --save runs/t9.lsnn
+Projected WOUT equilibrium mass ~= eta_out x 262144 ~= 524 l1 (mean |w|
+~0.002: unsaturated-but-present, factor-2 band 300-900 declared). The
+question: does an unsaturated-but-present WOUT let learning descend
+BELOW the 3.005 unigram attractor (first true sequence-learning escape;
+H2_mle 2.174 = the corpus lower bracket), or does any WOUT activity
+re-drown the bias gradient (the t5/t4 freeze)? The t7 lesson stands:
+decay bounds mass, not events; the t8 lesson: the bias channel is sound
+iff the logits stay unsaturated. Adversarial note: t9 rides the
+standard escape gate (4-of-last-6, loss < 2.7 or acc > 0.20) — a final
+~2.8-2.9 may legitimately print STALLED under those literal thresholds;
+the pre-registered success criterion is final loss < 2.9
+(ESCAPED_LEARNING) or the gate fires, recorded in the task.md t9
+PRE-REG (with the verdict word kept as-is; the criterion is written
+on top of the verdict word there). Contingencies: (A) final
+loss < 2.9 or gate fires => first true sequence-learning escape —
+dose-response next (t9b 0.004 / t9c 0.001, single deltas) and the H2
+attack; (B) flat 3.0-3.4 => attractor only: dose 0.002 contributes
+nothing measurable — next is the t9alt inversion (eta-out 0.008 + a
+sized --l2-wout); (C) any 11-21-band row => a saturation event at even
+0.002 => the one-step-event model STRENGTHENED — full log analysis
+before anything else; (D) borderline final 2.90-2.99 => record BOTH the
+gate verdict and the mass/OUTBIAS signature — a t9b dose-response (0.004)
+decides. Standing bookkeeping correction: the drift column is
+W-dominated (W 90.06% + WOUT 20.0% + bias 0.02% of the learnable
+floats, src/train.rs:1011-1027) and reads 0.0000 spuriously — do NOT
+read a "bias freeze" from it; use OUTBIAS l1 absolute values.
 
 Gate thresholds (t1): decide IN-BAND first — final loss in [2.75, 3.35] (order-0
 entropy H1 = 3.005 +/- 0.35) AND final acc in [0.10, 0.22] (unigram argmax ~
@@ -1179,7 +1257,7 @@ run_all() {
 # --------------------------------------------------------------- main dispatch
 
 case "${1:-}" in
-    t1|t2|t3|t3b|t3c|t3d|t3e|t4|t4b|t5|t5b|t6|t7|t8|f1|f2|f3|f4|f5)
+    t1|t2|t3|t3b|t3c|t3d|t3e|t4|t4b|t5|t5b|t6|t7|t8|t9|f1|f2|f3|f4|f5)
         run_and_verdict "$1"
         # A trainer failure or crashed run is recorded in its verdict file — the
         # script itself succeeded and must not end with a traceback.
