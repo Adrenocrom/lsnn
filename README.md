@@ -70,7 +70,7 @@ below. Accepted flag sets (exact, per the governance lists in `src/main.rs`):
 
 | mode | accepted flags |
 |---|---|
-| `train` | `--source` `--hidden` `--batch` `--window` `--steps` `--eta` `--eta-out` `--eta-bias` `--lambda-reg` `--tau-a` `--beta` `--alif-fraction` `--refrac` `--r-target` `--fb-scale` `--seed` `--load` `--save` `--autosave-k` `--allow-big` `--state` `--burn-in` `--reset-every` `--reset-jitter` `--noise-std` `--init-wout` `--learn-bias` `--steps-per-byte` `--adam` `--adam-beta1` `--adam-beta2` `--adam-eps` `--kp` `--kp-decay` |
+| `train` | `--source` `--hidden` `--batch` `--window` `--steps` `--eta` `--eta-out` `--eta-bias` `--l2-wout` `--lambda-reg` `--tau-a` `--beta` `--alif-fraction` `--refrac` `--r-target` `--fb-scale` `--seed` `--load` `--save` `--autosave-k` `--allow-big` `--state` `--burn-in` `--reset-every` `--reset-jitter` `--noise-std` `--init-wout` `--learn-bias` `--steps-per-byte` `--adam` `--adam-beta1` `--adam-beta2` `--adam-eps` `--kp` `--kp-decay` |
 | `run` | `--load` `--save` `--learn` `--autosave-k` `--window` `--state` `--steps-per-byte` `--adam` `--adam-beta1` `--adam-beta2` `--adam-eps` `--kp` `--kp-decay` |
 | `chat` | `--load` `--save` `--learn` `--autosave-k` `--window` `--state` `--steps-per-byte` `--adam` `--adam-beta1` `--adam-beta2` `--adam-eps` `--kp` `--kp-decay` (same set as `run`) |
 | `generate` | `--load` `--prompt` `--source` `--len` `--temperature` `--seed` `--state` `--steps-per-byte` |
@@ -112,6 +112,7 @@ per-window RECENT drift line that re-baselines after every state reset.
 | `--eta F` | 0.005 | f32, window-mean rate | finite ≥ 0 |
 | `--eta-out F` | 0.001 | f32, window-mean rate | finite ≥ 0 |
 | `--eta-bias F` | eta-out | f32, window-mean rate | finite ≥ 0 (0 = bias learning off; train only) |
+| `--l2-wout F` | 0.0 = off | f32, decay dose | finite ≥ 0 (decoupled WOUT weight decay: after the WOUT Adam/SGD update, `w ← w·(1 − min(eta_out·F/T, 0.5))` once per learn step (T = `--window`; the window's T-step compound ≈ `min(eta_out·F, 0.5)` is the window-count-invariant dose) — NOT through the gradient; 0 = off; train only) |
 | `--lambda-reg F` | 0.001 | f32 | finite ≥ 0 |
 | `--tau-a F` | 2000 | f32, ms | finite > 0 |
 | `--beta F` | 0.07 | f32 | finite ≥ 0 |
@@ -264,6 +265,38 @@ Mechanism:
   the readout bias as `OUTBIAS` and the hidden I_bias as `IBIAS` — the old
   `BIAS`/`HBIAS` spellings were routinely misread as the other families;
   historical run logs keep the old spellings.)
+- `Decoupled WOUT weight decay` — `--l2-wout <rate>` (train-only, default
+  0.0 = OFF): **the readout weight matrix WOUT gets an explicit DECOUPLED
+  decay (AdamW-style), applied OUTSIDE the gradient.** Motivation: the
+  t-series shows WOUT either stays weak (eta-out 0.008) or accumulates
+  saturation mass (eta-out 0.025 reached WOUT l1 ~6086 over 3000 windows
+  with the loss running away into the 11–21 band), and Adam's scale-free
+  null-space walk on tiny gradients is the mechanism (t6: `--adam-eps 1e-4`
+  suppressed the walk ~28 % but froze rather than learned). A decay routed
+  THROUGH the gradient would be rescaled away by Adam's per-coordinate
+  normalization — the exact pathology — so the decay is a direct multiply
+  in `reduce_out`: after the WOUT Adam/SGD update (every branch, all four
+  arms), `WOUT ← clamp((updated · (1 − k)), ±8)` with
+  `k = min(eta_out · rate / window, 0.5)` once per learn step — `reduce_out`
+  dispatches inside the window's step loop (each learn-gated step is one
+  optimizer step; Frozen steps run no P8), and since `--eta-out` is a
+  window-MEAN rate the per-step factor is 1/window-scaled: the CLI dose's
+  window-count invariance is the window's T-step compound,
+  (1 − k)^T ≈ 1 − eta_out·rate per window (e.g. eta-out 0.025, rate 0.1,
+  window 64 ⇒ k = 3.90625e−5/step, ≈ 0.0025 decay per window — the t7
+  convention). The rate is the WOUT rate
+  `--eta-out`, NOT `--eta-bias`; the KP matrix FB is NOT decayed (the
+  mirror rule keeps its own `--kp-decay`), and the readout bias carries no
+  decay. With `rate = 0` (the default) the factor folds to an exact ×1.0 —
+  every trajectory bit-identical to the pre-flag engine. Fresh-build
+  models stamp the CLI dose into the savefile meta (`l2_wout`, default
+  0.0 — bit-identical pre-flag behaviour); on `--load` a stored
+  `l2_wout > 0` is authoritative, `0.0` (old files / never-decayed
+  models) is filled from the CLI (`--l2-wout` when given, else 0.0), and
+  a fresh `--l2-wout 0` is preserved on save (decay stays off). The train
+  banner's `hyper:` line states the effective `l2_wout` after `eta_bias`.
+  The hidden-side regularization (`--lambda-reg` → the rate regularizer
+  λ in `learn_signal`) is untouched: `--l2-wout` is a WOUT-only term.
 - `--learn-bias on|off` (P7 B3, train-only): **learnable hidden bias
   current I_bias** (ideas.md §3/§4 `Prevent Baseline Drift with Learnable
   Neuron Biases`). On continuous streams the slow adaptive-threshold state
@@ -571,7 +604,9 @@ batch rows packed inside); readback stagings are sized once per engine.
 - Persisted in the header **meta**: `steps_trained`, `eta`, `eta_out`,
   `eta_bias` (the resolved readout-bias rate; OPTIONAL on read — old
   headers without the key load with `eta_bias = 0.0`, the unset sentinel),
-  `lambda_reg`, `batch`, `window`, `created`. Persisted in the header
+  `l2_wout` (the resolved WOUT decay dose; OPTIONAL on read with the same
+  0.0-sentinel semantics as `eta_bias`), `lambda_reg`, `batch`, `window`,
+  `created`. Persisted in the header
   **topology**: `input` (fixed 256), `hidden[]`, `readout` (fixed 256),
   `dt_ms`, `alif_fraction`, `refrac_steps`, `tau_m_ms`, `tau_a_ms`, `beta`,
   `gamma_pd`, `fb_scale`, `r_target`, and the block list. NOT persisted:
@@ -617,6 +652,20 @@ batch rows packed inside); readback stagings are sized once per engine.
   learning and is preserved on save (0.0 is only re-injected into
   models whose stored rates were both zero — the frozen-model class the
   eta/eta_out rule already treats the same way).
+- `--l2-wout` (train-only) follows the SAME sentinel shape on load (the
+  eta_bias precedent): `meta.l2_wout == 0.0` means UNSET (every savefile
+  written before the flag, and any model trained with the decay off) and
+  is filled from the CLI (`--l2-wout` when given, else 0.0 = off); a
+  stored `meta.l2_wout > 0` is AUTHORITATIVE for the decay dose (the
+  optimizer schedule travels with the model, like eta_bias/eta_out). A
+  fresh-build `--l2-wout 0` is preserved on save (0.0 stays 0.0 — decay
+  off). The decay itself is engine-schedule state applied once per learn
+  step (one optimizer step each; reduce_out runs inside the window's step
+  loop) as the per-step keep `1 − clamp(P.eta_out · P.l2_wout, 0, 0.5)` —
+  with `P.eta_out` the per-window mean, the window's T-step compound
+  (1 − k)^T ≈ `1 − eta_out · l2_wout` is the window-count-invariant dose;
+  it is never part of the learn-guard
+  disjunction (a decay>0 alone does not make a zero-rate meta learnable).
 
 ### Full network state (warm reload)
 
@@ -664,8 +713,10 @@ header length, then the header JSON — topology (`input/hidden[]/readout`,
 `dt_ms`, ALIF/tau/beta/gamma hyperparams, `r_target` and per-block
 `{kind,rows,cols}` list), meta (`steps_trained`, `eta`, `eta_out`,
 `eta_bias` — optional on read, old headers without it load as 0.0 = unset,
-`lambda_reg`, `batch`, `window`, `created`) and, when the model carries a
-state, an optional `state` object (`batch`, `cursor`, `corpus_len`) —
+`l2_wout` — the WOUT decay dose, optional on read with the same 0.0
+= unset sentinel semantics, `lambda_reg`, `batch`, `window`, `created`)
+and, when the model carries a state, an optional `state` object (`batch`,
+`cursor`, `corpus_len`) —
 followed by sections, each `[u32 id][u32 count][…]`: `0` = packed weights in
 canonical block order (input, per-layer recurrent/FF/FB, a single readout
 main block over the last hidden layer), `1` = dense readout `Wout[k][j]`
@@ -698,11 +749,10 @@ load with a zero hidden bias.
 
 ## Tests
 
-`cargo test` runs five suites (**240** dev-binary tests after the 3.2/3.3
-fix wave: 73 unit
-+ 55 CPU contract + 91 GPU contract (73 kept incl. the A.2-updated T14
-shared-fixed-point rig + the new A.2 pins, + the 3.2/3.3 optimizer contract
-tests T30–T35: legacy bit-compat with both flags off (OFF-run == OFF-run
+`cargo test` runs five suites (**260** dev-binary tests after the 2026-12-17
+`--l2-wout` wave; per-binary observable counts: 82 unit
++ 58 CPU contract + 98 GPU contract (the kept T3–T39 pins incl. the 3.2/3.3
+optimizer contract tests T30–T35: legacy bit-compat with both flags off (OFF-run == OFF-run
 bit-exact across all learned families and FB bit-identical to init), the
 Adam first-step formula on the reduce_out rig (bit-exact in the
 contraction-free β = 0 configuration, ≤ 2 ulp at the default β — GPU fma
@@ -713,22 +763,25 @@ bias-correction ordinals via the ADAMC readback, FB bitwise-unchanged while
 round-trip with the Adam warm-restart (moments all-zero + t = 0 after
 load), + the fix-wave T36: a Frozen-containing kinded learn window under
 `--adam` counts ONLY the non-Frozen learn steps in adam_t and the ADAMC
-ordinals))
-+ 16 CLI e2e (12 run-mode + the 3 chat tests living here count as chat;
+ordinals, + the readout-descent pins T37–T39, + the new T40: the
+`--l2-wout` decoupled WOUT decay is exact on both reduce branches
+(Adam/SGD, kp on/off compound), BIT-NEUTRAL at the default-off dose (×1.0
+exact — the whole default-off trajectory contract), WOUT-only on the
+engine (FB + hidden W bit-identical twins, decayed WOUT l1 strictly
+smaller) with the decay OUTSIDE the Adam moment math (M_WOUT keeps the
+raw gradient moment))
++ 17 CLI e2e (12 run-mode + the 3 chat tests living here count as chat;
 the 3.2/3.3 flag-governance/banner/REPL smoke is `r_optimizer_flags_e2e_smoke`,
 + the fix-wave `s_optimizer_help_rows_say_chat` pin: all six
 `--adam*`/`--kp*` help rows name chat)
 + 3 chat + 2 empirical validation harnesses (batch_control_e2e, the
 batch-mean control; adam_kp_e2e, the 3.2/3.3 three-arm sgd/adam/adam-kp
 trajectory experiment, ~35 s). Honesty note: earlier
-headline numbers ("219 tests, two harnesses"; a 66/15 unit+CLI split) could
-not be reproduced as per-binary observable counts on this working copy — the
-authoritative decomposition is
-73 unit + 3 chat + 16 CLI + 55 CPU + 91 GPU + 1 adam_kp e2e (+ 1 batch-control
-investigation harness) = 240 dev-binary; the 3.2/3.3
-implementation wave's claimed "239/239" was off by one against this
-decomposition (the pre-fix-wave observable count was 238 — the fix wave
-then added T36 + the s_ help pin); a headline
+headline numbers ("240 tests after the 3.2/3.3 fix wave") had drifted from
+the observable per-binary counts before the `--l2-wout` wave (the actual
+pre-wave total was 254); the authoritative decomposition is
+82 unit + 3 chat + 17 CLI + 58 CPU + 98 GPU + 1 adam_kp e2e (+ 1 batch-control
+investigation harness) = 260 dev-binary; a headline
 number that does not decompose into the harness totals was replaced by these
 observable ones rather than kept uncritically):
 CPU contract (rng streams + salts incl. the P7 B2 SALT_NOISE registry note, topology

@@ -123,6 +123,19 @@ pub struct TrainCfg {
     /// only (WOUT keeps `eta_out`). The resolved effective value is stamped
     /// into the model meta (`Meta::eta_bias`) so save/load resumes it.
     pub eta_bias: Option<f32>,
+    /// `--l2-wout <rate>` (train): the DECOUPLED weight-decay rate on the
+    /// readout WOUT only (AdamW-style: `w ← w · (1 − k)` AFTER the WOUT
+    /// update, applied once per learn step of the window with
+    /// k = clamp((eta_out/T)·rate, 0, 0.5) per step — the per-window
+    /// compound of the T per-step shrinks ≈ 1 − eta_out·rate is the
+    /// window-count-invariant dose — NOT routed through the gradient,
+    /// where Adam's per-coordinate
+    /// normalization would rescale the term away). `None` = NOT GIVEN —
+    /// the effective rate is 0.0 (DECAY OFF, the bit-identical pre-flag
+    /// behaviour; WOUT mass stays unbounded as before). The resolved
+    /// effective value is stamped into the model meta (`Meta::l2_wout`)
+    /// so save/load resumes it (sentinel 0.0 = unset on old files).
+    pub l2_wout: Option<f32>,
     pub lambda_reg: f32,
     pub seed: u64,
     /// Autosave interval in windows (0 = off).
@@ -234,6 +247,7 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
         cfg.eta,
         cfg.eta_out,
         cfg.eta_bias,
+        cfg.l2_wout,
         cfg.lambda_reg,
         cfg.batch,
         cfg.window,
@@ -1133,6 +1147,20 @@ pub fn reservoir_verdict(w_rel_l1: Option<f32>) -> String {
 /// same direction as the eta/eta_out injection above, so old files keep
 /// training exactly as before.
 ///
+/// `--l2-wout` (train only): the DECOUPLED WOUT decay rate, persisted with
+/// the exact eta_bias persistence SHAPE (fresh-build stamp ⇒ save/load
+/// resolution ⇒ banner). FRESH-build models resolve the effective rate
+/// immediately — `cli --l2-wout` when given, else `0.0` (decay OFF — the
+/// bit-identical pre-flag behaviour, unlike eta_bias whose fresh default
+/// needs the eta_out stamp: l2_wout's default IS off, so the fresh stamp
+/// and the sentinel coincide harmlessly). LOADED models follow the same
+/// sentinel rule: a stored `meta.l2_wout > 0` is AUTHORITATIVE (the
+/// decay dose is part of the trained schedule); `meta.l2_wout == 0.0`
+/// means UNSET (old savefiles OR trained-off models) and gets the CLI
+/// resolution (`--l2-wout` when given, else 0.0). The injection never
+/// REWRITES a resolved 0 (a fresh `--l2-wout 0` stays 0 through
+/// save/load, exactly like a fresh `--eta-bias 0`).
+///
 /// `--init-wout` (train only) rides the FRESH-BUILD branch only: `wout_init`
 /// is `WoutInit::Gauss` (the callers' default = the exact pre-flag
 /// behaviour, bit-identical for every seed) or `Zero`/`Small` from the CLI
@@ -1154,6 +1182,7 @@ pub fn load_or_build_model(
     eta: f32,
     eta_out: f32,
     eta_bias: Option<f32>,
+    l2_wout: Option<f32>,
     lambda_reg: f32,
     batch: u32,
     window: u32,
@@ -1179,6 +1208,15 @@ pub fn load_or_build_model(
             if m.meta.eta_bias == 0.0 {
                 m.meta.eta_bias = eta_bias.unwrap_or(eta_out);
             }
+            // --l2-wout: the SAME sentinel shape (the eta_bias precedent,
+            // byte-for-byte): meta.l2_wout == 0.0 means UNSET (old
+            // savefiles; the OFF default makes the fresh stamp coincide)
+            // — fill it from the CLI (`--l2-wout` when given, else 0.0).
+            // A stored meta.l2_wout > 0 is authoritative for the decay
+            // dose on every later load; a resolved 0 is never rewritten.
+            if m.meta.l2_wout == 0.0 {
+                m.meta.l2_wout = l2_wout.unwrap_or(0.0);
+            }
             // `--state off`: drop the persisted recurrent/adaptive buffers so
             // the engine starts from a zeroed (cold) state.
             if !state {
@@ -1198,12 +1236,16 @@ pub fn load_or_build_model(
             // Fresh build: the effective eta_bias is resolved HERE — the CLI
             // flag when given, else eta_out (the pre-flag behaviour, so a
             // flag-less model's meta carries eta_bias == eta_out and the
-            // engine's reduce_bias arithmetic is bit-identical).
+            // engine's reduce_bias arithmetic is bit-identical). --l2-wout
+            // resolves the same way with 0.0 as the fallback (decay OFF =
+            // the bit-identical pre-flag default; the value is persisted
+            // so save/load resumes the decay dose).
             let meta = Meta {
                 steps_trained: 0,
                 eta,
                 eta_out,
                 eta_bias: eta_bias.unwrap_or(eta_out),
+                l2_wout: l2_wout.unwrap_or(0.0),
                 lambda_reg,
                 batch,
                 window,
@@ -1249,13 +1291,18 @@ pub fn print_banner(
     // --eta-bias: the hyper line states the EFFECTIVE readout-bias rate
     // (meta.eta_bias — resolved at load_or_build_model: the CLI flag when
     // given, else eta_out; the flag-less line is thus unchanged value-wise
-    // but now states the bias rate explicitly).
+    // but now states the bias rate explicitly). --l2-wout: the hyper line
+    // states the EFFECTIVE WOUT decay dose the same way (meta.l2_wout —
+    // the CLI flag when given, else 0.0 = off), shown even when 0.0 so
+    // every run states its decay schedule honestly (the eta_bias
+    // convention).
     println!(
-        "hyper: eta {} eta_out {} eta_bias {} lambda {} tau_a {} beta {} alif {} refrac {} \
+        "hyper: eta {} eta_out {} eta_bias {} l2_wout {} lambda {} tau_a {} beta {} alif {} refrac {} \
          r_target {} window {} batch {} seed {}",
         meta.eta,
         meta.eta_out,
         meta.eta_bias,
+        meta.l2_wout,
         meta.lambda_reg,
         n.tau_a_ms,
         n.beta,

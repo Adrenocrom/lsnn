@@ -66,6 +66,14 @@ accepted set is a usage error, exit 2):
   --eta F                hidden learning rate (default 0.005; train, run)
   --eta-out F            readout learning rate (default 0.001; train, run)
   --eta-bias <rate>        readout-bias learning rate (default: eta-out)
+  --l2-wout <rate>         decoupled WOUT weight decay, once per learn
+                           step: w = w * (1 - min(eta-out * rate / window,
+                           0.5)) on the readout matrix only (the per-window
+                           compound over window T equals ≈ eta-out * rate),
+                           NOT through the gradient,
+                           NOT the hidden-side lambda-reg; a loaded model's
+                           stored l2_wout > 0 wins over the flag; 0 = off)
+                           (default 0.0 = off) (train only)
   --lambda-reg F         rate-regularizer strength (default 0.001; train, run)
   --tau-a F              ALIF adaptation tau in ms, > 0 (default 2000; train)
   --beta F               adaptation strength (default 0.07; train)
@@ -210,8 +218,8 @@ impl Mode {
 /// set are rejected (exit 2) instead of being silently ignored per mode cfg.
 const TRAIN_FLAGS: &[&str] = &[
     "--source", "--hidden", "--batch", "--window", "--steps", "--eta",
-    "--eta-out", "--eta-bias", "--lambda-reg", "--tau-a", "--beta",
-    "--alif-fraction",
+    "--eta-out", "--eta-bias", "--l2-wout", "--lambda-reg", "--tau-a",
+    "--beta", "--alif-fraction",
     "--refrac", "--r-target", "--fb-scale", "--seed", "--load", "--save",
     "--autosave-k", "--allow-big", "--state", "--burn-in", "--reset-every",
     "--reset-jitter", "--noise-std", "--init-wout", "--learn-bias",
@@ -234,7 +242,8 @@ const GEN_FLAGS: &[&str] = &[
 /// Every flag this parser knows (anything else is "unknown flag").
 const KNOWN_FLAGS: &[&str] = &[
     "--allow-big", "--source", "--hidden", "--batch", "--window", "--steps",
-    "--eta", "--eta-out", "--eta-bias", "--lambda-reg", "--tau-a", "--beta",
+    "--eta", "--eta-out", "--eta-bias", "--l2-wout", "--lambda-reg",
+    "--tau-a", "--beta",
     "--alif-fraction", "--refrac", "--r-target", "--fb-scale", "--seed",
     "--load", "--save", "--autosave-k", "--len", "--temperature", "--prompt",
     "--learn", "--state", "--burn-in", "--reset-every", "--reset-jitter",
@@ -432,6 +441,7 @@ fn dispatch(cfg: Cfg) -> Result<(), String> {
                 eta: f.eta,
                 eta_out: f.eta_out,
                 eta_bias: f.eta_bias,
+                l2_wout: f.l2_wout,
                 lambda_reg: f.lambda_reg,
                 seed: f.seed,
                 autosave_k: f.autosave_k,
@@ -578,6 +588,18 @@ struct Flags {
     /// `--eta-out` (finite >= 0; 0 = a legitimate off switch for the
     /// readout-bias learning).
     eta_bias: Option<f32>,
+    /// `--l2-wout <rate>` (train): the DECOUPLED weight-decay rate on the
+    /// readout WOUT only (AdamW-style direct multiply AFTER the WOUT
+    /// update, applied once per learn step of the window, with
+    /// k = clamp((eta_out/T)·rate, 0, 0.5) per step — so the per-window
+    /// compound of the T per-step shrinks ≈ 1 − eta_out·rate is the
+    /// window-count-invariant dose — NOT through the gradient, where
+    /// Adam's per-coordinate normalization would rescale the term away).
+    /// `None` = NOT GIVEN — the effective
+    /// rate is 0.0 (decay OFF, the bit-identical pre-flag default).
+    /// Validation (the single pass, `--eta-out` shape): finite >= 0
+    /// (0 = an accepted explicit off).
+    l2_wout: Option<f32>,
     lambda_reg: f32,
     tau_a: f32,
     beta: f32,
@@ -674,6 +696,9 @@ impl Default for Flags {
             // --eta-bias: None = NOT GIVEN — the effective rate falls back
             // to eta_out (the bit-identical pre-flag default).
             eta_bias: None,
+            // --l2-wout: None = NOT GIVEN — the effective decay rate is
+            // 0.0 (decay OFF, the bit-identical pre-flag default).
+            l2_wout: None,
             lambda_reg: 0.001,
             tau_a: 2000.0,
             beta: 0.07,
@@ -797,6 +822,11 @@ fn parse_flags(argv: &[String], mode: Mode) -> Result<Flags, FlagError> {
             // --eta-out shape). None = not given (the effective rate is
             // eta_out); Some(v) rides the same validation pass as --eta-out.
             "--eta-bias" => f.eta_bias = Some(num_f32(key, &take_val(&mut i, key)?)?),
+            // --l2-wout <rate>: the DECOUPLED WOUT weight-decay rate
+            // (train-only, --eta-bias shape). None = not given (the
+            // effective decay is 0.0 = OFF); Some(v) rides the same
+            // validation pass (finite >= 0, below).
+            "--l2-wout" => f.l2_wout = Some(num_f32(key, &take_val(&mut i, key)?)?),
             "--lambda-reg" => f.lambda_reg = num_f32(key, &take_val(&mut i, key)?)?,
             "--tau-a" => f.tau_a = num_f32(key, &take_val(&mut i, key)?)?,
             "--beta" => f.beta = num_f32(key, &take_val(&mut i, key)?)?,
@@ -975,6 +1005,13 @@ fn validate_flags(f: &mut Flags) -> Result<(), String> {
     if let Some(eb) = f.eta_bias {
         if !(eb.is_finite() && eb >= 0.0) {
             return Err(format!("--eta-bias must be finite >= 0, got {}", eb));
+        }
+    }
+    // --l2-wout mirrors --eta-bias/--eta-out exactly (finite >= 0;
+    // negative/NaN/±inf are usage errors; 0 is the accepted explicit OFF).
+    if let Some(l2) = f.l2_wout {
+        if !(l2.is_finite() && l2 >= 0.0) {
+            return Err(format!("--l2-wout must be finite >= 0, got {}", l2));
         }
     }
     if !(f.lambda_reg.is_finite() && f.lambda_reg >= 0.0) {

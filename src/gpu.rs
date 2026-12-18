@@ -413,7 +413,13 @@ struct ParamsStatic {
     /// post-update presyn trace exactly for ANY τ_m. The readout INTEGRATOR
     /// keeps its own leak `kappa` below (τ_out = 20 ms). (v2 review fix: the
     /// old `pad0: u32` slot forced both onto `kappa`, which was exact only
-    /// when τ_m == τ_out.)
+    /// when τ_m == τ_out.) SCOPE NOTE: "exactly" covers the TRACE identity
+    /// (e_out == x1^t) only — the e-prop readout ELIGIBILITY is the
+    /// integrator trace at the integrator's own leak κ_int (= this struct's
+    /// `kappa`, fixed τ = 20 ms); κ_m == κ_int only at the default
+    /// tau_m = 20 ms, so e_out is eligibility-EXACT there and a latent
+    /// divergence for non-default tau_m (update_out doc carries the full
+    /// retraction).
     kappa_m: f32,
     eta: f32,
     eta_out: f32,
@@ -451,11 +457,36 @@ struct ParamsStatic {
     /// bind-group size pin) is unchanged; the WGSL `struct ParamsStatic`
     /// is extended field-for-field, and the T14 rig's mirror with it.
     eta_bias: f32,
-    // WGSL uniform-layout padding to 96 B (see the WGSL struct's comment).
-    // The second former pad word (eta_bias took the first; never read,
-    // host-uploaded zero).
-    adam_pad1: u32,
+    /// `--l2-wout` (train): DECOUPLED weight-decay rate on WOUT ONLY,
+    /// traveling RAW (meta.l2_wout, NOT divided by the window length —
+    /// unlike eta_bias's window-mean form): `reduce_out` computes
+    /// k = clamp(P.eta_out · P.l2_wout, 0, 0.5) per optimizer step — once
+    /// per LEARN step (each learn-gated step's own P8 reduce_out dispatch;
+    /// Frozen steps run no P8 ⇒ no decay), NOT once per window — where
+    /// P.eta_out is ALREADY the per-window rate (meta.eta_out / window), so
+    /// the PER-STEP shrink is 1/T-scaled (k DEPENDS on --window) and the
+    /// CLI dose is window-independent only as the PER-WINDOW COMPOUND over
+    /// the window's T optimizer steps: (1 − k)^T ≈ 1 − eta_out·l2_wout
+    /// (first-order fold below the per-step 0.5 cap; worked example:
+    /// eta_out 0.025, l2_wout 0.1, T 64 ⇒ k = 3.90625e−5/step, compound
+    /// ≈ 0.99750 — the ≈0.0025-per-window dose the t7 calibration
+    /// measures). IS the second former pad word (the previous
+    /// `adam_pad1`, renamed in place) — the uniform stays EXACTLY 96 B
+    /// (min_binding_size 96 pinned; the struct has NO free pad word left
+    /// after this — do not grow it without re-pinning every binding).
+    /// 0.0 (the default) folds the kernel's decay factor to exactly 1.0
+    /// ⇒ bit-identical legacy trajectories on every path (the default-off
+    /// gpu-contract trajectory pins stay green untouched).
+    l2_wout: f32,
 }
+
+// The uniform's binding contract is a HARD 96-byte pin (BGL::uniform(0,
+// false, 96) + the WGSL struct's roundUp(16) size + the T14 rig's mirror):
+// any future field addition must re-pin every binding (user approval), so
+// the size cannot be allowed to drift silently — a compile-time assert
+// (the eta_bias precedent kept the pin comment-only; the l2_wout wave makes
+// it structural since the struct has NO free pad word left).
+const _: () = assert!(std::mem::size_of::<ParamsStatic>() == 96);
 
 // ------------------------------------------------------------------ window
 
@@ -1621,7 +1652,9 @@ impl Engine {
             entries: &[
                 // 0 = uniform ParamsStatic (96 B: the 3.2/3.3 optimizer
                 // fields appended — adam/beta1/beta2/eps/kp/kp_decay +
-                // uniform-layout padding to the 16 B multiple)
+                // the eta_bias + l2_wout pad-slot rate fields (l2_wout IS
+                // the former adam_pad1 word, renamed in place) — still
+                // EXACTLY 96 B: the struct is now fully packed)
                 BGL::uniform(0, false, 96),
                 // 2 = LOSS (dynamic), 3 = STEPDATA (dynamic)
                 BGL::storage_dynamic(2),
@@ -1861,7 +1894,13 @@ impl Engine {
         // presyn trace x1^t for ANY τ_m, not just τ_m == τ_out = 20 ms — the
         // old shared-kappa params were exact only in that coincidence, which
         // held for the default topology). For τ_m = 20 ms this is
-        // bit-identical to the old behaviour (same exp formula).
+        // bit-identical to the old behaviour (same exp formula). SCOPE
+        // NOTE (update_out doc retraction): the x1^t TRACE identity holds
+        // for any τ_m, but the eligibility-true leak is the readout
+        // integrator's κ (this struct's `kappa` = kappa_of(20.0, dt), a
+        // PINNED 20-ms constant), while this κ_m tracks tau_m — the two
+        // coincide exactly at the default tau_m = 20 ms (κ_m == κ_int
+        // there, and only there).
         let kappa_m = crate::topology::alpha_of(topo.neuron.tau_m_ms, topo.dt_ms);
         ParamsStatic {
             n_in: topo.input,
@@ -1902,7 +1941,17 @@ impl Engine {
             // stamped by an older code path is handled upstream, and a
             // loaded eta_bias==0 with eta_out==0 stays a frozen model.
             eta_bias: meta.eta_bias / window as f32,
-            adam_pad1: 0,
+            // --l2-wout: the second former pad word (the previous
+            // `adam_pad1`, renamed in place). The decay rides RAW
+            // (meta.l2_wout) — reduce_out combines it with the ALREADY
+            // per-window P.eta_out ONCE PER LEARN STEP, so the PER-STEP
+            // dose k = clamp((eta_out/T)·l2_wout, 0, 0.5) IS
+            // window-dependent (1/T-scaled), and it is the window's
+            // COMPOUND of these per-step shrinks, (1 − k)^T ≈
+            // 1 − eta_out·l2_wout, that stays window-independent at a
+            // fixed CLI dose. 0.0 (the default / the old-savefile
+            // sentinel) = decay off.
+            l2_wout: meta.l2_wout,
         }
     }
 
@@ -2513,6 +2562,10 @@ impl Engine {
         // --eta-bias 0.05 on an in-memory model) must not be rejected here
         // (the readout bias is a learned parameter with its own rate since
         // the --eta-bias decoupling). Message names all three rates.
+        // --l2-wout is deliberately NOT part of this disjunction: the decay
+        // is NOT a learning signal (it SHRINKS WOUT unconditionally), so a
+        // decay>0 alone must never make a zero-rate meta learnable — the
+        // spec keeps the guard's message and condition untouched.
         if learn
             && self.meta.eta == 0.0
             && self.meta.eta_out == 0.0

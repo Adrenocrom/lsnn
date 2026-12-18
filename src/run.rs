@@ -287,6 +287,11 @@ pub fn run_repl(cfg: &RunCfg) -> Result<(), String> {
         // --eta-bias is train-only: run rides the default resolution (the
         // bias rate = eta_out, the pre-flag behaviour).
         None,
+        // --l2-wout is train-only: run rides the default resolution (the
+        // decay dose 0.0 = off; a stored meta.l2_wout > 0 stays
+        // authoritative through the sentinel injection, so a saved
+        // decayed-training model resumes its decay in run too).
+        None,
         cfg.lambda_reg,
         1,
         cfg.window,

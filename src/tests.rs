@@ -1109,6 +1109,7 @@ fn eta_bias_rate_resolution_fresh_load_and_sentinel() {
             eta,
             eta_out,
             eta_bias,
+            None, // --l2-wout not under test here (its own resolution test below)
             0.001,
             1,
             8,
@@ -1149,6 +1150,7 @@ fn eta_bias_rate_resolution_fresh_load_and_sentinel() {
         0.01,
         0.008,
         Some(0.0),
+        None, // --l2-wout not under test here (its own resolution test below)
         0.001,
         1,
         8,
@@ -1227,5 +1229,297 @@ fn p2clone_zeroed(dir: &std::path::Path, m: &crate::savefile::Model) -> std::pat
     let p = dir.join("old_style_zeroed2.lsnn");
     m.save(&p).unwrap_or_else(|e| panic!("save: {e}"));
     p
+}
+
+// ---- --l2-wout (train-only decoupled WOUT weight decay) -------------------
+//
+// Mirrors the eta-bias test set: parse acceptance, validation rejection,
+// default-off sentinel, resolution round-trip and governance.
+
+#[test]
+fn l2_wout_parse_default_values_and_governance() {
+    // Default: None = NOT GIVEN — the effective decay rate is 0.0 (decay
+    // OFF, the bit-identical pre-flag behaviour; load_or_build_model
+    // stamps meta.l2_wout = 0.0 on a fresh build without the flag).
+    let f = parse_ok(&[]);
+    assert!(f.l2_wout.is_none());
+    // Explicit values parse (the num_f32 arm): the t7-style dose, an
+    // alternative sweep value and the exact-zero off switch.
+    let f = parse_ok(&["--l2-wout", "0.08"]);
+    assert_eq!(f.l2_wout, Some(0.08));
+    let f = parse_ok(&["--l2-wout", "0"]);
+    assert_eq!(f.l2_wout, Some(0.0), "--l2-wout 0 is an accepted off switch");
+    let f = parse_ok(&["--l2-wout", "1e-4"]);
+    assert_eq!(f.l2_wout, Some(1e-4));
+    // --l2-wout 0 alongside an explicit --eta-out / --eta-bias: both
+    // survive, the rates and the decay dose are independent knobs.
+    let f = parse_ok(&["--eta-out", "0.008", "--eta-bias", "0.05", "--l2-wout", "0"]);
+    assert_eq!(f.eta_out, 0.008);
+    assert_eq!(f.eta_bias, Some(0.05));
+    assert_eq!(f.l2_wout, Some(0.0));
+
+    // Validation mirrors --eta-bias EXACTLY (the house message shape).
+    assert_eq!(
+        parse_err(&["--l2-wout", "-1"]),
+        "--l2-wout must be finite >= 0, got -1"
+    );
+    assert_eq!(
+        parse_err(&["--l2-wout", "-0.5"]),
+        "--l2-wout must be finite >= 0, got -0.5"
+    );
+    // NaN/inf spellings parse in f32 and must hit the finite check (the
+    // --eta-bias/--noise-std precedent).
+    assert_eq!(
+        parse_err(&["--l2-wout", "NaN"]),
+        "--l2-wout must be finite >= 0, got NaN"
+    );
+    assert_eq!(
+        parse_err(&["--l2-wout", "inf"]),
+        "--l2-wout must be finite >= 0, got inf"
+    );
+    assert_eq!(
+        parse_err(&["--l2-wout", "-inf"]),
+        "--l2-wout must be finite >= 0, got -inf"
+    );
+    // Missing value is the generic take_val error (the flag-swallow guard).
+    assert_eq!(
+        parse_err(&["--l2-wout", "--eta"]),
+        "flag --l2-wout needs a value (got another flag, '--eta')"
+    );
+    assert!(parse_err(&["--l2-wout", "x"]).contains("not a valid f32"));
+
+    // Governance: TRAIN-only (the same train-only family as --eta-bias
+    // and --init-wout). run/chat/generate reject it with the standard
+    // accepted-list shape.
+    for (mode, name) in [
+        (Mode::Run, "run"),
+        (Mode::Chat, "chat"),
+        (Mode::Generate, "generate"),
+    ] {
+        let e = mode_err(mode, &["--l2-wout", "0.08"]);
+        assert!(
+            e.starts_with(&format!("--l2-wout is not valid in {name} mode")),
+            "--l2-wout must be a governance error in {name} mode: {e}"
+        );
+        assert!(e.contains("(accepted: "), "{e}");
+    }
+    // Train accepts it; the flag is known and rides the train set only
+    // (mirroring --eta-bias's membership exactly).
+    assert!(crate::KNOWN_FLAGS.contains(&"--l2-wout"));
+    for mode in [Mode::Train, Mode::Run, Mode::Chat, Mode::Generate] {
+        let has_eta_bias = crate::mode_flagset(mode).contains(&"--eta-bias");
+        let has_l2_wout = crate::mode_flagset(mode).contains(&"--l2-wout");
+        assert_eq!(
+            has_eta_bias, has_l2_wout,
+            "{mode:?}: --l2-wout membership must mirror --eta-bias's"
+        );
+    }
+    assert!(!crate::mode_flagset(Mode::Run).contains(&"--l2-wout"));
+
+    // The --help flag table documents the flag (one row, the styled line
+    // the task pins).
+    let usage = crate::USAGE;
+    assert!(
+        usage.contains("--l2-wout <rate>         decoupled WOUT weight decay"),
+        "usage must document --l2-wout:\n{usage}"
+    );
+}
+
+// ---- --l2-wout: load_or_build_model rate resolution (train.rs, CPU-side) --
+
+#[test]
+fn l2_wout_rate_resolution_fresh_load_and_sentinel() {
+    use crate::savefile::{Meta, Model};
+    use crate::topology::NeuronParams;
+    use crate::train::load_or_build_model;
+
+    let neuron = NeuronParams::default();
+    let dir =
+        std::env::temp_dir().join(format!("lsnn_l2wout_res_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let resolve = |l2_wout: Option<f32>,
+                   load: Option<std::path::PathBuf>,
+                   eta: f32,
+                   eta_out: f32| {
+        let hidden = if load.is_some() { None } else { Some(vec![16usize, 16]) };
+        load_or_build_model(
+            load.as_deref(),
+            hidden.as_deref(),
+            false,
+            neuron.clone(),
+            42,
+            eta,
+            eta_out,
+            None, // --eta-bias not under test here
+            l2_wout,
+            0.001,
+            1,
+            8,
+            false,
+            crate::savefile::WoutInit::Gauss,
+        )
+        .map(|m| m.meta)
+        .unwrap_or_else(|e| panic!("load_or_build_model: {e}"))
+    };
+    let cleanup = |p: &std::path::Path| {
+        let _ = std::fs::remove_file(p);
+    };
+
+    // (a) FRESH BUILD, flag ABSENT: the effective l2_wout falls back to
+    // 0.0 — DECAY OFF, the bit-identical pre-flag behaviour (the kernel's
+    // keep = 1 − clamp(eta_out · 0, 0, 0.5) folds to exactly 1.0).
+    let m = resolve(None, None, 0.01, 0.008);
+    assert_eq!(m.l2_wout.to_bits(), 0.0f32.to_bits(), "fall back to 0.0 = off");
+    assert_eq!(m.eta_out.to_bits(), 0.008f32.to_bits());
+
+    // (b) FRESH BUILD, flag GIVEN: the CLI dose lands in meta (WOUT keeps
+    // its eta_out dose AND the decay rides alongside — the two knobs are
+    // independent).
+    let m = resolve(Some(0.08), None, 0.01, 0.008);
+    assert_eq!(m.l2_wout.to_bits(), 0.08f32.to_bits(), "explicit l2-wout");
+    assert_eq!(m.eta_out.to_bits(), 0.008f32.to_bits(), "WOUT keeps eta_out");
+
+    // (c) FRESH BUILD `--l2-wout 0`: an explicit off IS PRESERVED on save
+    // (the fresh stamp coincides with the sentinel here — harmless, the
+    // resolution only ever fills UNSET loaded metas, never rewrites).
+    let m = resolve(Some(0.0), None, 0.01, 0.008);
+    assert_eq!(m.l2_wout.to_bits(), 0.0f32.to_bits());
+    let model = load_or_build_model(
+        None,
+        Some(&[16usize, 16]),
+        false,
+        neuron.clone(),
+        42,
+        0.01,
+        0.008,
+        None,
+        Some(0.0),
+        0.001,
+        1,
+        8,
+        false,
+        crate::savefile::WoutInit::Gauss,
+    )
+    .unwrap();
+    let p = dir.join("l2wout0.lsnn");
+    model.save(&p).unwrap_or_else(|e| panic!("save: {e}"));
+    let back = Model::load(&p).unwrap_or_else(|e| panic!("load: {e}"));
+    cleanup(&p);
+    assert_eq!(
+        back.meta.l2_wout.to_bits(),
+        0.0f32.to_bits(),
+        "a fresh --l2-wout 0 must survive save/load (off, not rewritten)"
+    );
+
+    // (c2) FRESH BUILD with the dose GIVEN round-trips BIT-EXACTLY.
+    let model = load_or_build_model(
+        None,
+        Some(&[16usize, 16]),
+        false,
+        neuron.clone(),
+        42,
+        0.01,
+        0.008,
+        None,
+        Some(0.08),
+        0.001,
+        1,
+        8,
+        false,
+        crate::savefile::WoutInit::Gauss,
+    )
+    .unwrap();
+    let p = dir.join("l2wout_dose.lsnn");
+    model.save(&p).unwrap_or_else(|e| panic!("save: {e}"));
+    let back = Model::load(&p).unwrap_or_else(|e| panic!("load: {e}"));
+    assert_eq!(
+        back.meta.l2_wout.to_bits(),
+        0.08f32.to_bits(),
+        "the resolved decay dose rides the savefile bit-exactly"
+    );
+
+    // (d) LOADED model, l2_wout UNSET (0.0 = the old-savefile sentinel):
+    // the CLI resolution fills it (0.0 fallback without the flag = the
+    // pre-flag behaviour on old files too; the flag wins when given).
+    let mut meta = Meta::default();
+    meta.eta = 0.01;
+    meta.eta_out = 0.02;
+    meta.lambda_reg = 0.001;
+    let model = Model::new_random(crate::topology::Topology::from_hidden(&[16, 16], neuron.clone()).unwrap(), 9, meta);
+    let p2 = dir.join("old_style_l2.lsnn");
+    model.save(&p2).unwrap_or_else(|e| panic!("save: {e}"));
+    let mut old = Model::load(&p2).unwrap_or_else(|e| panic!("load: {e}"));
+    cleanup(&p2);
+    old.meta.l2_wout = Meta::default().l2_wout; // 0.0 = "unset" sentinel
+    let p2z = dir.join("old_style_l2_zeroed.lsnn");
+    old.save(&p2z).unwrap_or_else(|e| panic!("save: {e}"));
+    let cfg_meta = resolve(None, Some(p2z.clone()), 0.05, 0.03);
+    assert_eq!(
+        cfg_meta.l2_wout.to_bits(),
+        0.0f32.to_bits(),
+        "an unset loaded l2_wout gets the CLI 0.0 fallback (decay stays off)"
+    );
+    cleanup(&p2z);
+    // ...and with the CLI flag given, the flag wins the injection.
+    let p2z2 = dir.join("old_style_l2_zeroed2.lsnn");
+    old.save(&p2z2).unwrap_or_else(|e| panic!("save: {e}"));
+    let cfg_meta = resolve(Some(0.12), Some(p2z2.clone()), 0.05, 0.03);
+    assert_eq!(
+        cfg_meta.l2_wout.to_bits(),
+        0.12f32.to_bits(),
+        "an unset loaded l2_wout gets the CLI --l2-wout when given"
+    );
+    cleanup(&p2z2);
+
+    // (e) LOADED model with a STORED l2_wout > 0: AUTHORITATIVE — both the
+    // CLI flag and the 0.0 default leave the stored dose alone, and the
+    // injection never REWRITES it (a later load of the re-saved model
+    // keeps the dose).
+    let p3 = dir.join("stored_l2.lsnn");
+    let mut stored = old.clone();
+    stored.meta.l2_wout = 0.08;
+    stored.save(&p3).unwrap_or_else(|e| panic!("save: {e}"));
+    let cfg_meta = resolve(None, Some(p3.clone()), 0.05, 0.03);
+    assert_eq!(
+        cfg_meta.l2_wout.to_bits(),
+        0.08f32.to_bits(),
+        "a stored l2_wout > 0 is authoritative (no CLI 0.0 override)"
+    );
+    let cfg_meta = resolve(Some(0.12), Some(p3.clone()), 0.05, 0.03);
+    assert_eq!(
+        cfg_meta.l2_wout.to_bits(),
+        0.08f32.to_bits(),
+        "a stored l2_wout > 0 is authoritative (no CLI flag override)"
+    );
+    // The authoritative stored dose also survives the RE-SAVE a
+    // continuation run performs (save/load round-trip of the resolved
+    // meta, bit-exact).
+    let reloaded = load_or_build_model(
+        None,
+        Some(&[16usize, 16]),
+        false,
+        neuron.clone(),
+        42,
+        0.01,
+        0.008,
+        None,
+        Some(0.99),
+        0.001,
+        1,
+        8,
+        false,
+        crate::savefile::WoutInit::Gauss,
+    )
+    .unwrap();
+    let p4 = dir.join("stored_l2_resaved.lsnn");
+    reloaded.save(&p4).unwrap_or_else(|e| panic!("save: {e}"));
+    let back = Model::load(&p4).unwrap_or_else(|e| panic!("load: {e}"));
+    assert_eq!(
+        back.meta.l2_wout.to_bits(),
+        0.99f32.to_bits(),
+        "the resolved dose round-trips through save/load bit-exactly"
+    );
+    cleanup(&p4);
+    cleanup(&p3);
 }
 

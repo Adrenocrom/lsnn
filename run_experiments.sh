@@ -9,7 +9,14 @@
 # bias free to move at --eta-bias 0.05) -> t5b (t5's pre-registered flat
 # contingency: same command, --eta-bias 0.15) -> t6 (the epsilon floor: t4 with
 # --adam-eps 1e-4 vs the engine default 1e-8, floors Adam's scale-free
-# null-space walk — the last zero-code lever) -> f1..f5 fallbacks (one knob changed
+# null-space walk — the last zero-code lever) -> t7 (the FIRST engine
+# on-ramp: t4b with --l2-wout 0.1, the decoupled WOUT weight decay — an
+# AdamW-style shrink after the update, k = 0.0025/step at this dose, bounding
+# the runaway readout mass) -> t8 (the t1-channel replication WITHOUT kp:
+# eta-out 0.0 freezes WOUT at exactly zero by rate — no decay flag added
+# — and eta-bias 0.05 grows the readout bias on the unsaturated bias-only
+# logits; EXPECT the t1 loss signature 3.0-3.2; stalled-flat => the first
+# genuine kp-off runtime-bug candidate) -> f1..f5 fallbacks (one knob changed
 # per run). Raw output -> runs/<task>.log; judgement -> runs/<task>.verdict.
 
 set -u -o pipefail
@@ -56,7 +63,7 @@ fi
 SRC="${LSNN_SOURCE:-corpus.txt}"
 
 RUNS_DIR=runs
-TASKS="t1 t2 t3 t3b t3c t3d t3e t4 t4b t5 t5b t6 f1 f2 f3 f4 f5"   # unquoted $TASKS in `for` is intended: fixed words
+TASKS="t1 t2 t3 t3b t3c t3d t3e t4 t4b t5 t5b t6 t7 t8 f1 f2 f3 f4 f5"   # unquoted $TASKS in `for` is intended: fixed words
 mkdir -p "$RUNS_DIR" || exit 1
 
 # t1 baseline snapshot used by the t2 gate. Initialized empty at top level so
@@ -70,7 +77,7 @@ now_iso() { date -Is; }   # sortable ISO-8601 stamp for verdict provenance lines
 write_usage() {
     cat <<'USAGE'
 Usage: bash run_experiments.sh <task>
-  <task> ∈ { t1, t2, t3, t3b, t3c, t3d, t3e, t4, t4b, t5, t5b, t6, f1, f2, f3, f4, f5, all, status, plan, help }
+  <task> ∈ { t1, t2, t3, t3b, t3c, t3d, t3e, t4, t4b, t5, t5b, t6, t7, t8, f1, f2, f3, f4, f5, all, status, plan, help }
 Env: LSNN_BIN (binary), LSNN_SOURCE (training file, default test.txt)
 USAGE
     return 0
@@ -236,6 +243,76 @@ build_t6() {
         --adam on --kp off --learn-bias off --eta 0.01 --eta-out 0.008 --init-wout zero
         --adam-eps 1e-4
         --seed 42 --save "$RUNS_DIR/t6.lsnn")
+    return 0
+}
+
+build_t7() {
+    # t7: the first engine ON-RAMP with a verified feature — the t4b command
+    # (zero-init readout on-ramp at eta-out 0.025; t4b recorded STALLED in the
+    # t3-family 11-21 runaway band: 15.313/0.068, escape 0/6, WOUT l1 6086 ≈
+    # t3e's 6034 — the dose's saturated mass walk) with ONLY --l2-wout 0.1
+    # added (the decoupled WOUT weight decay — src/gpu.rs:454-467 and
+    # shaders.wgsl reduce_out:1102; the former adam_pad1 uniform word, the
+    # uniform stays 96 B via the compile-time assert; verified by 260 passing
+    # tests incl. T40 t40_l2_wout_decoupled_decay_rig_and_engine). Mechanism:
+    # reduce_out multiplies WOUT by (1 - k) AFTER the Adam update (OUTSIDE
+    # the moment math), WOUT ONLY, where k = clamp(eta_out * l2_wout, 0,
+    # 0.5) = 0.0025/step ⇒ half-life ≈ 277 steps; per-step WOUT growth from
+    # the t3e family ≈ 2 l1 ⇒ crude equilibrium projection WOUT l1 ≈ 800-1000
+    # (vs saturated ~6034, vs t4's null-walk 2605). Same seed, same steps,
+    # same data, same output conventions. Gate: the same sustained
+    # 4-of-last-6 escape rule as t4/t4b/t5/t5b/t6 (verdict auto-classifies
+    # ESCAPED/STALLED). Contingencies per task.md: ESCAPED => the FIRST
+    # engine-on-ramp escape — l2-wout dose-response ladder next (t7b 0.5,
+    # t7c 0.02) with --eta-bias recombined; flat + WOUT l1 near the
+    # projection => readout bounded but not escaping: recombine --eta-bias
+    # or raise eta-out under decay; flat + WOUT l1 >> 1500 => decay inert
+    # under Adam growth — audit reduce_out before any next dose; loss 11-21
+    # WITH mass bounded => anomaly — full log analysis first.
+    task_args=(train --source "$SRC" --hidden 1024,1024 --window 64 --batch 1 --steps 3000
+        --adam on --kp off --learn-bias off --eta 0.01 --eta-out 0.025 --init-wout zero
+        --l2-wout 0.1
+        --seed 42 --save "$RUNS_DIR/t7.lsnn")
+    return 0
+}
+
+build_t8() {
+    # t8: the (D)-mandated review's prediction test (2026-12-18) — replicate
+    # t1's channel WITHOUT kp. The review decoded t1 (the only loss ~3.2 run
+    # in the whole ledger, 3.240/0.144): with kp ON, kp actively ANNIHILATED
+    # WOUT every window (init drift WOUT rel_l1 1.0123 = full sweep plus ~1%
+    # overshoot, runs/t1.log:60) leaving SOFTMAX LOGITS UNSATURATED, so the
+    # always-on readout bias could fit the unigram table (BIAS l1 174.4896 =
+    # the empirical frequency table at the per-window rate 0.008,
+    # runs/t1.log:61); final 3.240/0.144 (runs/t1.log:56). The kp-off flat
+    # family instead stalls because ~one-effective-step of WOUT mass (the
+    # Adam scale-free null-space walk; t5: WOUT l1 2855.8 at eta-out 0.008)
+    # drowns the bias-gradient SNR and freezes the bias growth at ~win 225
+    # (per-window drift 0.0000; t5 OUTBIAS 7.3479 at eta-bias 0.05 runs/t5.log:142,
+    # t5b 23.1433 at 0.15 runs/t5b.log:142 — dose-linear mass, same freeze).
+    # t8 is t5's command with EXACTLY ONE delta: --eta-out 0.008 -> 0.0
+    # (a LEGITIMATE off switch, validated finite >= 0, src/main.rs:1000-1002
+    # "0 = a legitimate off switch for the readout-bias learning") — WOUT is
+    # then frozen at EXACTLY zero BY RATE (no --l2-wout decay flag added:
+    # rate 0 means the Adam step is exactly zero, not a decayed walk). With
+    # WOUT at 0 the logits stay bias-only and unsaturated, so the bias
+    # gradient keeps its clean signal and should grow WITHOUT the ~win-225
+    # freeze toward the t1 scale (~100-200 l1) and fit the unigram table.
+    # Predicted signature (t1 without kp): win-1 ~5.5 (unsaturated zero-init
+    # start), WOUT l1 ~0 every window, OUTBIAS growing continuously, loss
+    # descending to 3.0-3.2, acc ~0.14-0.19, NO 11-21 band. Verdict gate:
+    # rides the standard gate_escape family (4-of-last-6 with loss < 2.7 or
+    # acc > 0.20) like every t3+ descendant — ADVISORY NOTE: this
+    # pre-registration's success criterion (loss in [3.0,3.3] with OUTBIAS
+    # >= 50 and growing, the t1 signature without kp) is WRITTEN ON TOP of
+    # the verdict word in task.md, because a final ~3.1/acc ~0.15 run may
+    # legitimately print STALLED under the literal 4-of-6 thresholds.
+    # Same seed, same steps, same data, same output conventions. Full
+    # contingencies per task.md t8 PRE-REGISTRATION.
+    task_args=(train --source "$SRC" --hidden 1024,1024 --window 64 --batch 1 --steps 3000
+        --adam on --kp off --learn-bias off --eta 0.01 --eta-out 0.0 --eta-bias 0.05
+        --init-wout zero
+        --seed 42 --save "$RUNS_DIR/t8.lsnn")
     return 0
 }
 
@@ -564,7 +641,7 @@ gate_t2() {
 }
 
 gate_escape() {
-    # t3/t3b/t3c/t3d/t4/t4b/t5/t5b/t6/f* gates: ESCAPED iff the sustained detector fires on a COMPLETED
+    # t3/t3b/t3c/t3d/t4/t4b/t5/t5b/t6/t7/t8/f* gates: ESCAPED iff the sustained detector fires on a COMPLETED
     # run; STALLED iff completed but still on the plateau; INCOMPLETE/LAUNCH_FAIL
     # otherwise. A crashed run must never be read as STALLED evidence.
     local logp="$RUNS_DIR/$task.log" verdict
@@ -669,7 +746,7 @@ run_and_verdict() {
             delta_loss="$(awk -v x="$task_final_loss" -v y="$t1_final_loss" 'BEGIN { d = x+0 - (y+0); if (d < 0) d = -d; printf "%.3f", d }')"
             delta_acc="$(awk -v x="$task_final_acc" -v y="$t1_final_acc" 'BEGIN { d = x+0 - (y+0); if (d < 0) d = -d; printf "%.3f", d }')"
             ;;
-        t3|t3b|t3c|t3d|t3e|t4|t4b|t5|t5b|t6|f1|f2|f3|f4|f5)
+        t3|t3b|t3c|t3d|t3e|t4|t4b|t5|t5b|t6|t7|t8|f1|f2|f3|f4|f5)
             gate_escape
             task_verdict="$escape_verdict"
             ;;
@@ -864,6 +941,7 @@ show_plan() {
     done
     build_all
     printf '%-4s: bash run_experiments.sh all   # t1 -> t2 -> t3 -> (t3b if not escaped) -> (t3c+t3d if t3b STALLED) -> (t3e if t3d STALLED) -> t4 -> fallback hint\n' all
+    printf '%-4s: t7 = contingency (D), ladder ON HOLD — t4b + --l2-wout 0.1 still STALLED in the 11-21 band (final 15.599) with WOUT mass bounded (l1 431.6): the eta-out-0.025 11-21 band is MASS-INSENSITIVE (tracks dose, not mass); t7b/t7c deliberately unregistered; the (D)-mandated analysis is DONE (review 2026-12-18: one-step saturation event, mass-insensitive band; the decoded t1 channel: kp annihilates WOUT, the always-on readout bias fits the unigram table); t8 REGISTERED: kp-free replication of the t1/t2 bias-channel escape (zero-init, eta-out 0.0, eta-bias 0.05) - EXPECT loss 3.0-3.2\n' t8
     return 0
 }
 
@@ -875,7 +953,7 @@ Automates the ladder from task.md against the lsnn GPU byte-trainer: each task
 runs the trainer once, streams output into runs/<task>.log (with a provenance
 header) and writes a judgement to runs/<task>.verdict.
 
-Escape criterion (t3/t3b/t3c/t3d/t4/t4b/t5/t5b/t6/f1..f5): ESCAPED requires SUSTAINED improvement — among
+Escape criterion (t3/t3b/t3c/t3d/t4/t4b/t5/t5b/t6/t7/t8/f1..f5): ESCAPED requires SUSTAINED improvement — among
 the last 6 eval lines (evals print every 25 windows, so 6 evals = 600 windows) at
 least 4 must show loss < 2.7, OR at least 4 must show acc > 0.20, each criterion
 counted independently and never mixed. 4-of-6 is required because a known-dead
@@ -928,6 +1006,59 @@ walk-suppression confirmed, eps axis closed; flat + |w| ~= t4 => eps inert
 at this scale, axis closed; sustained escape (the FIRST zero-code escape) =>
 plan the eps dose-response (t6b 1e-5, t6c 1e-3) and recombine --eta-bias on
 top; loss enters the 11-21 runaway band => anomaly, full log analysis first.
+
+t7 = the first engine on-ramp: the identical t4b command (zero-init readout
+at eta-out 0.025; t4b recorded the 11-21 runaway band) with ONLY --l2-wout
+0.1 added (the decoupled WOUT weight decay, the eta-out 0.008 engines of
+t5/t5b/t6 never left the band to test it). Rationale: reduce_out
+multiplies WOUT by (1 - k) AFTER the Adam update, k = clamp(eta_out *
+l2_wout, 0, 0.5) = 0.0025/step here — half-life ~= 277 steps — bounding the
+walk-off instead of hoping the dose change does. Expect the same unsaturated
+start as t6 (win-1 ~5.5), WOUT l1 plateauing near the projection ~800 (vs
+t4b's saturated 6086), and no 11-21 band. Contingencies: escape => l2-wout
+dose ladder next; flat with mass near the projection => recombine
+--eta-bias or raise eta-out under decay; flat with mass >> 1500 => decay
+inert — audit reduce_out; runaway 11-21 with bounded mass => anomaly (full
+log analysis first).
+
+t8 = the review's prediction test (the 2026-12-18 (D)-mandated code
+review): replicate t1's decoded channel WITHOUT kp. t1 (3.240/0.144, the
+only near-3 run in the ledger) worked because kp actively annihilated
+WOUT every window (init drift rel_l1 1.0123) leaving the softmax logits
+unsaturated, so the always-on readout bias fitted the unigram table
+(BIAS l1 174.5 = the empirical frequency table); the kp-off flat family
+instead freezes its bias growth at ~win 225 because ~one effective step
+of WOUT mass drowns the bias-gradient SNR (t5: OUTBIAS 7.35 at eta-bias
+0.05; t5b: 23.14 at 0.15 — same freeze window). t8 = t5's command with
+EXACTLY ONE delta: --eta-out 0.008 -> 0.0 (a legitimate 0 = off switch;
+WOUT frozen at exactly zero BY RATE — no --l2-wout decay flag added), so
+the logits stay bias-only and unsaturated and the bias keeps a clean
+gradient. Command:
+  lsnn train --source corpus.txt --hidden 1024,1024 --window 64 --batch 1
+  --steps 3000 --adam on --kp off --learn-bias off --eta 0.01 --eta-out 0.0
+  --eta-bias 0.05 --init-wout zero --seed 42 --save runs/t8.lsnn
+Expect: win-1 ~5.5 (unsaturated zero-init start); WOUT l1 ~0 all windows;
+OUTBIAS grows with NO ~win-225 freeze (the decisive discriminator vs
+t5/t5b), reaching ~100+ toward the t1 scale; loss descends from ~5.5 to
+the 3.005-attractor band 3.0-3.2; acc ~0.14-0.19; no 11-21 band.
+Adversarial note: t8 rides the standard escape gate (loss < 2.7 or acc >
+0.20, sustained 4-of-last-6) — a SUCCESSFUL t8 (final ~3.1, acc ~0.15)
+may legitimately print STALLED by those literal thresholds, so the
+success criterion is pre-registered in task.md as final loss in [3.0,
+3.3] WITH OUTBIAS l1 >= 50 and continued growth (the t1 signature
+without kp); the verdict word stands as recorded. Contingencies:
+(A) success as defined => t1's mechanism confirmed without kp — t8b next
+(re-enable WOUT learning on top: --eta-out 0.001, eta-bias kept, to grow
+a real readout beyond the unigram plateau); (B) flat 4.5-5.5 AND the
+OUTBIAS re-freeze at ~win 225 => WOUT-at-zero STILL drowns the bias SNR
+=> t1 needs kp's active per-window annihilation, or the bias channel is
+broken in kp-off mode => the review's designated bug-detector outcome —
+full bias-path runtime audit (reduce_bias, onehot delta, eval path)
+BEFORE any new register; (C) any 11-21-band row WITH WOUT l1 ~ 0 =>
+contradiction with the one-step-event picture (which needs WOUT mass)
+=> true anomaly => full audit; (D) OUTBIAS >= 50 but the loss plateaus
+above 3.4 => the bias saturates before fitting the table => eta-bias
+ladder (t8b at 0.15) or a logit temperature clamp on-ramp.
 
 Gate thresholds (t1): decide IN-BAND first — final loss in [2.75, 3.35] (order-0
 entropy H1 = 3.005 +/- 0.35) AND final acc in [0.10, 0.22] (unigram argmax ~
@@ -1048,7 +1179,7 @@ run_all() {
 # --------------------------------------------------------------- main dispatch
 
 case "${1:-}" in
-    t1|t2|t3|t3b|t3c|t3d|t3e|t4|t4b|t5|t5b|t6|f1|f2|f3|f4|f5)
+    t1|t2|t3|t3b|t3c|t3d|t3e|t4|t4b|t5|t5b|t6|t7|t8|f1|f2|f3|f4|f5)
         run_and_verdict "$1"
         # A trainer failure or crashed run is recorded in its verdict file — the
         # script itself succeeded and must not end with a traceback.

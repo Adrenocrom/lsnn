@@ -2,7 +2,9 @@
 //
 // Bind group 0 (compute only; dynamic-offset entries 2 and 3, per-step offset
 // = t * 256 B, slot stride 256 B):
-//   0  uniform ParamsStatic (64 B)
+//   0  uniform ParamsStatic (96 B: the legacy 64 B struct + the 3.2/3.3
+//               optimizer plane AND the two pad-slot rate fields --eta-bias
+//               and --l2-wout, see the struct's own docs below)
 //   2  LOSS     rw f32, slot = [batch] loss values
 //   3  STEPDATA rw u32, slot = [batch cur_byte][batch target] (no target = 0xFFFF)
 //   4  BETA     ro f32 per hidden neuron (alpha mask: beta_j or 0)
@@ -122,6 +124,26 @@
 // (P8) — this step's LJ therefore sees FB from the PREVIOUS learn step
 // (one-step staleness, accepted: the read is a pass boundary behind the
 // write, mirroring the DELW→reduce_apply within-step ordering).
+//
+// --l2-wout (the decoupled WOUT decay; P8 note): reduce_out applies
+// `w ← w · (1 − k)` to WOUT ONLY — explicitly NOT to FB (the KP mirror
+// matrix is the alignment reservoir, not the readout; the decay targets
+// the WOUT saturation mass) and NOT on the bias — AFTER the WOUT update on
+// EVERY branch (Adam/SGD, each kp arm) ONCE PER LEARN STEP (this P8
+// dispatch is one learn step's optimizer step; Frozen steps run no P8):
+// k = clamp(P.eta_out · P.l2_wout, 0, 0.5), the DECOUPLED AdamW form.
+// Since P.eta_out travels the per-window mean (meta.eta_out/window), the
+// PER-STEP shrink is 1/T-scaled and the CLI dose's window-independence
+// lives in the window's COMPOUND, (1 − k)^T ≈ 1 − eta_out·l2_wout
+// (first-order fold below the per-step 0.5 cap). Routing the term through
+// the gradient
+// would let Adam's per-coordinate normalization rescale it away (the exact
+// pathology the t6 eps probe isolated), hence the direct multiply. The
+// shrink is OUTSIDE the Adam moment math (m/v see only the gradient), so a
+// decayed-then-regrown coordinate re-enters through its real gradient.
+// k == 0 (l2_wout 0.0, the default) multiplies by exactly 1.0 — bit-identic-
+// al legacy arithmetic on every branch. reduce_bias carries NO decay (the
+// readout bias keeps its own --eta-bias dose).
 //
 // Layer dispatches: `deliver`, `integrate` and `traces` run as ONE pass each
 // with gid.z = hidden layer index, gid.x = neuron within that layer and
@@ -313,8 +335,12 @@ struct ParamsStatic {
     layer_count: u32,
     refrac_steps: u32,
     // Membrane leak kappa_m = alpha (exp(-dt/tau_m)); the readout eligibilities
-    // must decay with the presyn membrane trace, not the (separate) readout
-    // integrator leak `kappa` (v2 review fix; see update_out docs).
+    // (update_out's e_out = kappa_m·x1 + z) decay with the presyn membrane
+    // trace, not the (separate) readout integrator leak `kappa` (v2 review
+    // fix; see update_out docs). Equal only at the default tau_m = 20 ms
+    // (where kappa_m == kappa == the eligibility-true integrator leak);
+    // a latent eligibility divergence for non-default tau_m, comment-level
+    // only (see the update_out doc retraction).
     kappa_m: f32,
     eta: f32,
     eta_out: f32,
@@ -342,11 +368,27 @@ struct ParamsStatic {
     // the uniform's total 96 B size is unchanged. Only reduce_bias reads
     // it; the WOUT updates keep P.eta_out.
     eta_bias: f32,
-    // Uniform address-space padding: the WGSL uniform layout rounds struct
-    // sizes up to a multiple of 16 B, so the optimizer fields + eta_bias
-    // (28 B on top of the legacy 64 B = 92 B) are padded to 96 B. This
-    // second former pad word is never read; the host uploads a zero.
-    adam_pad1: u32,
+    // --l2-wout (train): DECOUPLED weight decay on WOUT ONLY (AdamW-style,
+    // applied OUTSIDE the Adam moment math so Adam's per-coordinate
+    // normalization cannot rescale it — the exact pathology under
+    // investigation). reduce_out multiplies WOUT by (1 - k) at its ONE
+    // PER-LEARN-STEP dispatch (inside encode_window's step loop; Frozen
+    // steps skip P8 entirely), AFTER its WOUT update, on EVERY branch
+    // (Adam/SGD, each kp arm), with k = clamp(P.eta_out * P.l2_wout, 0,
+    // 0.5); P.l2_wout travels RAW (meta.l2_wout, NOT divided by the
+    // window length — unlike eta_bias's window-mean form) but P.eta_out
+    // is ALREADY the per-window rate, so the PER-STEP shrink is
+    // 1/T-scaled: k = (eta_out/T)·l2_wout DEPENDS on --window, and
+    // window-independence at a fixed CLI dose belongs to the window's
+    // compound over its T optimizer steps, (1 − k)^T ≈ 1 − eta_out·l2_wout
+    // (first-order fold — worked example: eta_out 0.025, l2_wout 0.1,
+    // T 64 ⇒ k = 3.90625e−5 per step, compound ≈ 0.9975, i.e. a ≈0.0025
+    // per-window decay). Occupies the SECOND (last) former pad
+    // word — the uniform's total 96 B size is unchanged (min_binding_size
+    // 96 stays pinned; do NOT grow this struct without re-pinning every
+    // binding). 0.0 ⇒ k = 0 (decay off — the exact legacy arithmetic,
+    // since ×1.0 is exact); read by reduce_out only.
+    l2_wout: f32,
 }
 
 struct Neur {
@@ -899,13 +941,34 @@ fn update_eprop(@builtin(global_invocation_id) gid: vec3<u32>) {
 /// DELWOUT[b][k*ht+j] = δ_k * e_out_j and delbias[k,b] = δ_k. The readout
 /// eligibility is the κ_M-leaky presyn trace INCLUDING the current spike:
 ///   e_out^t = κ_m·e_out^{t-1} + z^t   (exact e-prop readout form z̄ = exp-leaky EMA of z)
-/// Since gpu.rs feeds κ_m ≡ α = exp(-dt/τ_m) (membrane leak, ParamsStatic
-/// kappa_m — NOT the readout integrator's κ; v2 review fix) and this kernel
-/// runs BEFORE `traces` (x1 still x1^{t-1}), κ_m·x1^{t-1} + z^t equals the
-/// post-update presyn trace x1^t EXACTLY for ANY τ_m — not just the τ_m =
-/// τ_out = 20 ms coincidence the previous shared-P.kappa version relied on.
-/// (That version's κ·x1^{t-1} + z^t omitted the correct leak and taught a
-/// shifted mapping whenever τ_m ≠ τ_out.) Runs BEFORE `traces` (x1 still
+/// WHAT THIS FACTOR IS: gpu.rs feeds κ_m ≡ α = exp(-dt/τ_m) — the MEMBRANE
+/// leak (ParamsStatic kappa_m, from topo.neuron.tau_m_ms — NOT the readout
+/// integrator's leak; v2 review fix), and z is this step's post-integrate
+/// presyn spike (NEUR.z, the integrate kernel's write). Because this kernel
+/// runs BEFORE `traces` (x1 still x1^{t-1}), the expression
+/// κ_m·x1^{t-1} + z^t equals the post-update presyn trace x1^t exactly —
+/// an identity of the trace recurrence x1 ← alpha·x1 + z for ANY τ_m (the
+/// v2 fix retired the old shared-P.kappa version, whose κ·x1^{t-1} + z^t
+/// omitted the correct membrane leak whenever τ_m ≠ τ_out).
+/// WHAT IT IS NOT (retraction): "equals x1^t" does NOT mean this e_out is
+/// the model family's true readout ELIGIBILITY for any τ_m. The true
+/// e-prop readout eligibility is the integrator trace with its OWN decay
+/// constant — the readout integrator's leak κ_int (`P.kappa`, host-computed
+/// as `kappa_of(20.0, dt)` in gpu.rs params_of: a PINNED 20-ms integrator
+/// leak (τ = 20 ms at every build — `Topo.NeuronParams.tau_m_ms` is
+/// hard-pinned to 20.0 at main.rs `neuron()`, and params_of passes the
+/// literal 20.0), the κ the `readout` kernel applies to Y). κ_int and
+/// kappa_m are DIFFERENT parameters — κ_int stays pinned, kappa_m tracks
+/// tau_m — and this kernel instead uses the membrane-leak factor: the two
+/// decays happen to NUMERICALLY coincide at the DEFAULT
+/// tau_m = 20 ms (κ_m = alpha_of(tau_m_ms = 20, dt) == kappa_int = the
+/// kappa_of(20.0, dt) pin, topology.rs asserts the identity, so the trace
+/// value is bit-identical); every
+/// campaign run uses that default, so recorded results are unaffected.
+/// For tau_m ≠ 20 ms, e_out would decay at the membrane rate instead of the
+/// readout-eligibility rate — a KNOWN LATENT DIVERGENCE, comment-level only
+/// (runtime behaviour at the defaults is exact, and no non-default tau_m
+/// path is exercised by any test or run). Runs BEFORE `traces` (x1 still
 /// x1^{t-1}, z already z^t from integrate).
 @compute @workgroup_size(64)
 fn update_out(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -1063,6 +1126,23 @@ fn reduce_out(@builtin(global_invocation_id) gid: vec3<u32>) {
         sum = sum + DELWOUT[b * osyn + g];
     }
     sum = sum / f32(P.batch); // mean over batch: keep effective LR independent of --batch
+    // --l2-wout: the DECOUPLED decay factor, evaluated once per lane
+    // (clamp(P.eta_out · P.l2_wout, 0, 0.5) — clamped INSIDE the product so
+    // the per-step shrink stays sub-linear for every dose; P.eta_out is this
+    // window's WOUT rate, NOT the bias rate). The kernel runs ONCE PER
+    // LEARN STEP (this pass IS the window's per-step optimizer step;
+    // Frozen steps dispatch no P8), so the decay applies per STEP, not per
+    // window: k = (eta_out/T)·l2_wout is 1/T-scaled, and the CLI dose's
+    // window-independence is the window's compound (1 − k)^T ≈
+    // 1 − eta_out·l2_wout. 0.0 folds the factor to 1.0
+    // ⇒ the ×1.0 multiplies below are exact — the pre-flag arithmetic,
+    // bit-identically. Applied AFTER the update step on every branch; WOUT
+    // ONLY (FB, the KP matrix, is NOT decayed). The factor binding avoids
+    // the bare `keep` identifier spelling that the NVIDIA-615 drift guard
+    // pins out of this file (see gpu_contract's shader_source_drift_guard)
+    // — the guard matches a literal spelling, this note is its rationale.
+    let decay = clamp(P.eta_out * P.l2_wout, 0.0, 0.5);
+    let w_keep = 1.0 - decay;
     if (P.adam == 1u) {
         // 3.2: per-STEP bias corrections from the slot grid (t = this
         // step's dynamic-offset slot).
@@ -1076,28 +1156,37 @@ fn reduce_out(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (P.kp == 1u) {
             // 3.3: same dw (the Adam-path step) and same decay for BOTH
             // matrices — the exact Kolen–Pollack mirror (FB index space ==
-            // WOUT index space, [k][j] row-major both).
+            // WOUT index space, [k][j] row-major both). NOTE the --l2-wout
+            // shrink hits ONLY WOUT: FB is the alignment reservoir and
+            // must stay in lockstep with the mirror rule (the kp branch's
+            // own `a`, not the L2 dose). With BOTH gates on, WOUT carries
+            // the compound (kp mirror a THEN the decay) — the mirror rule
+            // itself is untouched.
             let a = 1.0 - P.kp_decay;
             let dw = clamp(step, -CLAMP_DW, CLAMP_DW);
-            WOUT[g] = clamp(a * WOUT[g] - dw, -CLAMP_W, CLAMP_W);
+            WOUT[g] = clamp((a * WOUT[g] - dw) * w_keep, -CLAMP_W, CLAMP_W);
             FB[g] = clamp(a * FB[g] - dw, -CLAMP_W, CLAMP_W);
         } else {
-            WOUT[g] = clamp(WOUT[g] - clamp(step, -CLAMP_DW, CLAMP_DW), -CLAMP_W, CLAMP_W);
+            WOUT[g] = clamp((WOUT[g] - clamp(step, -CLAMP_DW, CLAMP_DW)) * w_keep, -CLAMP_W, CLAMP_W);
         }
     } else if (P.kp == 1u) {
         // 3.3 on the legacy (SGD) path: exactly the same dw the legacy
         // WOUT update applies (computed once, applied to both matrices);
         // the decay `a = 1 − kp_decay` pulls both toward their common
-        // fixed point (the exact weight-mirror rule).
+        // fixed point (the exact weight-mirror rule). The --l2-wout shrink
+        // again hits ONLY WOUT (w_keep == 1.0 when the flag is
+        // default-off, making the multiply exact and this branch
+        // bit-identical).
         let dw = clamp(P.eta_out * sum, -CLAMP_DW, CLAMP_DW);
         let a = 1.0 - P.kp_decay;
-        WOUT[g] = clamp(a * WOUT[g] - dw, -CLAMP_W, CLAMP_W);
+        WOUT[g] = clamp((a * WOUT[g] - dw) * w_keep, -CLAMP_W, CLAMP_W);
         FB[g] = clamp(a * FB[g] - dw, -CLAMP_W, CLAMP_W);
     } else {
         // Legacy path — expression text unchanged (3.2/3.3 OFF ⇒
-        // bit-identical).
+        // bit-identical; the trailing `* w_keep` is ×(1 − 0) = ×1.0, exact
+        // for the default-off L2 dose).
         let dw = clamp(P.eta_out * sum, -CLAMP_DW, CLAMP_DW);
-        WOUT[g] = clamp(WOUT[g] - dw, -CLAMP_W, CLAMP_W);
+        WOUT[g] = clamp((WOUT[g] - dw) * w_keep, -CLAMP_W, CLAMP_W);
     }
 }
 

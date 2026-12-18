@@ -78,6 +78,10 @@ pub fn run_generate(cfg: &GenCfg) -> Result<(), String> {
         // --eta-bias is train-only: generate rides the default resolution
         // (the bias rate = eta_out, the pre-flag behaviour).
         None,
+        // --l2-wout is train-only: generate rides the default resolution
+        // (the decay dose 0.0 = off; a stored meta.l2_wout > 0 stays
+        // authoritative through the sentinel injection).
+        None,
         cfg.lambda_reg,
         1,
         cfg.window,

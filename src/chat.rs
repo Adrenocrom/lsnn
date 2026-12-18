@@ -343,6 +343,10 @@ pub fn run_chat(cfg: &ChatCfg) -> Result<(), String> {
         // bias rate = eta_out, the pre-flag behaviour); the fresh-build
         // branch is unreachable here anyway (chat always --loads).
         None,
+        // --l2-wout is train-only: chat rides the default resolution (the
+        // decay dose 0.0 = off; a stored meta.l2_wout > 0 stays
+        // authoritative through the sentinel injection).
+        None,
         cfg.lambda_reg,
         1,
         cfg.window,

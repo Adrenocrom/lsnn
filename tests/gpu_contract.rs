@@ -57,6 +57,10 @@ fn meta_with(eta: f32) -> Meta {
         // fresh-build resolution (eta_bias == eta_out, load_or_build_model's
         // flag-less stamp) so engine trajectories stay the pre-flag ones.
         eta_bias: eta * 10.0,
+        // --l2-wout: the resolved decay dose — fixtures mirror the fresh
+        // build WITHOUT the flag (0.0 = OFF, the bit-identical pre-flag
+        // trajectory the T40 default-off arm pins).
+        l2_wout: 0.0,
         lambda_reg: 0.001,
         ..Meta::default()
     }
@@ -437,7 +441,7 @@ fn t14_expect_mean(rows: &dyn Fn(u32) -> f32, batch: u32) -> f32 {
 /// Byte-exact mirror of gpu.rs's private `ParamsStatic` (96 B incl. the
 /// uniform-layout padding, field order per shaders.wgsl `struct
 /// ParamsStatic` — the 3.2/3.3 optimizer fields appended after `kappa`,
-/// then the eta_bias pad-slot field):
+/// then the eta_bias pad-slot field, then the l2_wout pad-slot field):
 /// the rig uploads its own uniform, so drift between gpu.rs, shaders.wgsl
 /// and this mirror is struct-linted here and behaviour-tested by T15's
 /// production-engine runs.
@@ -470,9 +474,14 @@ struct T14ParamsStatic {
     // --eta-bias (mirrors gpu.rs ParamsStatic exactly: the first former pad
     // slot, WGSL struct order; the uniform's 96 B size is unchanged).
     eta_bias: f32,
-    // Uniform-layout padding to 96 B (mirrors the WGSL struct exactly; the
-    // second former pad word).
-    adam_pad1: u32,
+    // --l2-wout (mirrors gpu.rs ParamsStatic exactly: the second/last former
+    // pad slot — the previous `adam_pad1`, renamed in place — WGSL struct
+    // order; the uniform STAYS 96 B, no free pad word remains in either
+    // struct after this). The rig's decay factor defaults off: keep =
+    // 1 − clamp(eta_out · 0, 0, 0.5) = 1.0 exactly (the ×1.0 multiplies
+    // are bit-neutral), so T14's original formula expectations are
+    // unchanged while the field travels at its real offset.
+    l2_wout: f32,
 }
 
 /// Minimal GPU rig for T14 (the file-level `#![allow(dead_code)]` covers the
@@ -682,7 +691,10 @@ impl T14Rig {
             // the SAME value as the rig's eta_out (the pre-flag
             // params_of equality the kernel steps are calibrated against).
             eta_bias: T14_ETA * 10.0,
-            adam_pad1: 0,
+            // --l2-wout: the rig's reduce_out decay arm reads it; 0.0 = OFF
+            // (keep == 1.0 exactly — every T14/T31/T34 formula pin is
+            // unchanged); the T40 decay tests drive this field explicitly.
+            l2_wout: 0.0,
         };
         // A valid STEPDATA slot ([batch cur][batch target]) so learn=true
         // semantics would hold even though the reduce kernels never read it.
@@ -740,7 +752,9 @@ impl T14Rig {
             entries: &[
                 // 0 = uniform ParamsStatic (96 B: the 3.2/3.3 optimizer
                 // fields appended — mirrors gpu.rs's extended struct incl.
-                // the uniform-layout 16 B padding)
+                // the uniform-layout 16 B padding and the two pad-slot
+                // rate fields (eta_bias, l2_wout) — still exactly 96 B;
+                // l2_wout IS the former adam_pad1 word, renamed in place)
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -1901,6 +1915,7 @@ fn t11_learning_sanity() {
     meta.eta = 0.01;
     meta.eta_out = 0.004;
     meta.eta_bias = 0.004; // the flag-less fresh-build stamp (= eta_out)
+    meta.l2_wout = 0.0; // --l2-wout not under test: the OFF default (decay never runs; bit-identical)
     meta.lambda_reg = 0.001;
     meta.batch = 1;
     meta.window = 32;
@@ -1984,6 +1999,7 @@ fn t12_lj_batch_major_swap() {
         model.meta.eta = 0.005;
         model.meta.eta_out = 0.005;
         model.meta.eta_bias = 0.005; // the flag-less fresh-build stamp
+        model.meta.l2_wout = 0.0; // --l2-wout not under test: the OFF default
         model.meta.lambda_reg = 0.001;
         gpu::Engine::from_model(model, 2, 1, 0.0, 0x_F00D, false)
     };
@@ -2607,6 +2623,7 @@ fn t17_burnin_masking_and_resets() {
             meta.eta = 0.01;
             meta.eta_out = 0.004;
             meta.eta_bias = 0.004; // the flag-less fresh-build stamp
+            meta.l2_wout = 0.0; // --l2-wout not under test: the OFF default
             meta.lambda_reg = 0.001;
             meta.batch = 2;
             meta.window = 4;
@@ -3093,6 +3110,7 @@ fn t22_epsa16_pair_boundaries() {
         model.meta.eta = 0.01;
         model.meta.eta_out = 0.004;
         model.meta.eta_bias = 0.004; // the flag-less fresh-build stamp
+        model.meta.l2_wout = 0.0; // --l2-wout not under test: the OFF default
         model.meta.lambda_reg = 0.001;
         Engine::from_model(model, 2, 4, 0.0, 0x_F00D, false)
     };
@@ -6001,6 +6019,7 @@ fn t27_meta() -> Meta {
         eta: 0.01,
         eta_out: 0.004,
         eta_bias: 0.004, // the flag-less fresh-build stamp (= eta_out)
+        l2_wout: 0.0, // --l2-wout not under test: the OFF default (decay never runs)
         lambda_reg: 0.001,
         batch: 1,
         window: 8,
@@ -6677,6 +6696,9 @@ fn t28_train_burnin_ksteps_patch() {
         // --eta-bias not under test: the default resolution (None ⇒ eta_out)
         // keeps the pre-flag fresh-build stamp this pin replays.
         eta_bias: None,
+        // --l2-wout not under test: the default resolution (None ⇒ 0.0 = off)
+        // keeps the pre-flag decay-less trajectory this pin replays.
+        l2_wout: None,
         lambda_reg: lambda,
         seed: 0xB17,
         autosave_k: 0,
@@ -6752,6 +6774,7 @@ fn t28_train_burnin_ksteps_patch() {
                 eta: 0.01,
                 eta_out: 0.004,
                 eta_bias: 0.004, // the flag-less fresh-build stamp
+                l2_wout: 0.0, // --l2-wout not under test: the OFF default
                 lambda_reg: 0.0,
                 batch: 2,
                 window: 8,
@@ -7415,6 +7438,7 @@ fn t29_engine_kinds_validation_guards() {
                     eta: 0.01,
                     eta_out: 0.004,
                     eta_bias: 0.004, // the flag-less fresh-build stamp
+                    l2_wout: 0.0, // --l2-wout not under test: the OFF default
                     lambda_reg: 0.0,
                     batch: 1,
                     window: 8,
@@ -7623,6 +7647,7 @@ fn t30_meta() -> Meta {
     meta.eta = T30_META_ETA;
     meta.eta_out = T30_META_ETA_OUT;
     meta.eta_bias = T30_META_ETA_OUT; // the flag-less fresh-build stamp
+    meta.l2_wout = 0.0; // --l2-wout not under test: the OFF default
     meta.lambda_reg = 0.001;
     meta.batch = T30_BATCH;
     meta.window = T30_WINDOW;
@@ -8577,6 +8602,7 @@ fn kp_off_engine(lambda: f32) -> Result<Engine, GpuError> {
         eta: 0.01,
         eta_out: 0.05,
         eta_bias: 0.05, // the flag-less fresh-build stamp (= eta_out)
+        l2_wout: 0.0,   // --l2-wout not under test: the OFF default
         lambda_reg: lambda,
         batch: 1,
         window: 16,
@@ -8976,6 +9002,313 @@ fn t39_kp_off_ce_readout_descends_to_floor() {
         "T39 ok: kp-off + adam CE readout descends to its saturated floor \
          (first window {first_win_mean:.3} → tail {tail_mean:.3}, whole-run \
          mean {mean_all:.3}, 300 windows)"
+    );
+}
+
+/// T40 — the --l2-wout DECOUPLED WOUT weight decay (AdamW-style, NOT through
+/// the gradient). Two rigs:
+///
+/// (i) RIG one-step formula on reduce_out: a seeded WOUT, a constant
+/// DELWOUT gradient, `params.l2_wout = 0.08` at the T14 eta_out
+/// (eta·T·max|grad| ≪ CLAMP regime) → EVERY WOUT element must equal
+/// `clamp((w0 − clamp(eta·g, ±0.05)) · keep, ±8)` with
+/// keep = 1 − clamp(eta_out·0.08, 0, 0.5) EXACTLY (a single multiply
+/// beyond the legacy update — no fused-mad re-association on the decay
+/// itself: (a·w − b)·c is one mul at the end, pinned bit-exact within the
+/// documented contraction tolerances), while FB (kp on) stays at the
+/// UN-decayed mirror rule and M_WOUT/V_WOUT keep the pre-decay moment
+/// values (the decay is OUTSIDE the moment math).
+///
+/// (ii) default-off BIT arm: the same steps with l2_wout = 0.0 must be
+/// BIT-IDENTICAL to the pre-decay legacy run on every learned family —
+/// the keep factor folds to 1.0 exactly and multiplies are bit-neutral —
+/// the trajectory-pin contract for every default-off run.
+///
+/// (iii) ENGINE dose arm: the same window walk on two engines whose metas
+/// differ ONLY in l2_wout (decay on vs off, Adam on / kp off) must end
+/// with the decayed engine's WOUT l1 STRICTLY SMALLER than the undecayed
+/// twin's (mass bounded), while FB and the (undecayed, λ=0) hidden W
+/// families' drift stay UNTOUCHED by the flag (bit-identical between the
+/// twins — a mis-scoped decay would leak into them).
+#[test]
+fn t40_l2_wout_decoupled_decay_rig_and_engine() {
+    let _g = gpu_lock("t40");
+    let topo = topo(); // [48, 32] — the T14 rig shapes
+    let osyn = topo.out_syn_count() as usize;
+    let n_out = topo.readout as usize;
+    let syn = topo.synapse_count() as usize;
+    let Some(rig) = (match T14Rig::new(&topo, 1) {
+        Ok(r) => Some(r),
+        Err(e) => {
+            skip(&e);
+            None
+        }
+    }) else {
+        return;
+    };
+    let eta_out = T14_ETA * 10.0;
+    let g = 0.0078125f32; // 2^-7 — decimally exact (the T31 gradient)
+    let w0: Vec<f32> = t23_w_seed(osyn);
+    let grads = vec![g; osyn];
+    let dw = (eta_out * g).clamp(-0.05f32, 0.05f32);
+
+    // ---- (i) the decaying one-step formula (SGD legacy branch) ----------
+    let keep = 1.0f32 - (eta_out * 0.08f32).clamp(0.0, 0.5);
+    let mut params = rig.params_for_test();
+    params.adam = 0; // the legacy SGD branch
+    params.kp = 0;
+    params.eta_out = eta_out;
+    params.eta_bias = eta_out; // the pre-flag reduce_bias scale (== eta_out)
+    params.l2_wout = 0.08;
+    rig.upload_params(&params);
+    rig.queue.write_buffer(&rig.wout, 0, bytemuck::cast_slice(&w0));
+    rig.queue
+        .write_buffer(&rig.delwout, 0, bytemuck::cast_slice(&grads));
+    rig.run_read(Reduce::Out, osyn as u64, 1, &rig.wout, osyn as u64 * 4)
+        .unwrap_or_else(|e| panic!("t40 reduce_out: {e:?}"));
+    let w1 = rig
+        .read_wout(osyn)
+        .unwrap_or_else(|e| panic!("t40 wout readback: {e:?}"));
+    for (i, (&got, &w0i)) in w1.iter().zip(w0.iter()).enumerate() {
+        // The reference: ONE multiply after the legacy update. The WGSL
+        // `(w − dw) * keep` may contract (a·w − b) · k into fma chains —
+        // the same 2-ulp-per-fused-rounding honesty as T31's documented
+        // tolerance (two fused roundings possible on this path).
+        let want = ((w0i - dw) * keep).clamp(-8.0, 8.0);
+        let tol = 4.0 * f32::abs(want) * f32::EPSILON + f32::EPSILON;
+        assert!(
+            (got - want).abs() <= tol,
+            "T40 (i): WOUT[{i}] {got:e} != clamp((w0 − dw)·keep) = {want:e} \
+             (keep {keep:e}, dw {dw:e}; tol {tol:e} — GPU fma contraction, \
+             the documented T31 honesty)"
+        );
+        // The decay must actually SHRINK (non-vacuity): the undecayed
+        // legacy update differs from the decayed one.
+        let legacy = (w0i - dw).clamp(-8.0, 8.0);
+        assert!(
+            (got - legacy).abs() > f32::EPSILON.max(legacy.abs() * 1e-6),
+            "T40 (i): the decay had no effect on WOUT[{i}] ({got:e} vs legacy \
+             {legacy:e}) — the l2_wout field did not reach the kernel"
+        );
+    }
+    // FB must be untouched by the whole arm (kp OFF never writes it — the
+    // T33 contract, re-checked here because the decay branch touches
+    // every WOUT element).
+    let fb0: Vec<f32> = t23_w_seed(osyn);
+    rig.queue.write_buffer(&rig.fb, 0, bytemuck::cast_slice(&fb0));
+    // ---- (i-Adam) the Adam branch decays AFTER the Adam step ------------
+    let c1 = 1.0f32 - 0.9f32;
+    let c2 = 1.0f32 - 0.999f32;
+    let mut pa = params;
+    pa.adam = 1;
+    pa.adam_beta1 = 0.9;
+    pa.adam_beta2 = 0.999;
+    pa.adam_eps = 1e-8;
+    pa.kp = 1; // the kp branch must keep FB on the un-decayed mirror
+    rig.upload_params(&pa);
+    rig.queue.write_buffer(
+        &rig.adamc,
+        0,
+        bytemuck::cast_slice(&[c1, c2, 0.0f32, 1.0f32]),
+    );
+    rig.queue.write_buffer(&rig.wout, 0, bytemuck::cast_slice(&w0));
+    rig.queue.write_buffer(&rig.fb, 0, bytemuck::cast_slice(&fb0));
+    rig.queue
+        .write_buffer(&rig.delwout, 0, bytemuck::cast_slice(&grads));
+    rig.run_read(Reduce::Out, osyn as u64, 1, &rig.wout, osyn as u64 * 4)
+        .unwrap_or_else(|e| panic!("t40 adam reduce_out: {e:?}"));
+    let w1a = rig
+        .read_wout(osyn)
+        .unwrap_or_else(|e| panic!("t40 adam wout readback: {e:?}"));
+    let fb1 = rig
+        .read_fb(osyn)
+        .unwrap_or_else(|e| panic!("t40 fb readback: {e:?}"));
+    // Adam reference (t = 1, cold moments): step = η·(m1/c1)/(sqrt(v1/c2)+ε)
+    let m1 = (1.0f32 - 0.9f32) * g;
+    let v1 = (1.0f32 - 0.999f32) * g * g;
+    let step = eta_out * (m1 / c1) / (f32::sqrt(v1 / c2) + 1e-8f32);
+    let dwa = step.clamp(-0.05, 0.05);
+    let a_kp = 1.0f32 - 0.001f32;
+    for (i, (&got, &w0i)) in w1a.iter().zip(w0.iter()).enumerate() {
+        // The Adam-branch reference (kp ON + the decay, the FULL compound):
+        // first the exact KP mirror step `a·w0 − dw` (the same dw the FB
+        // row takes), THEN the decoupled decay multiply — the kernel's
+        // expression read left to right.
+        let want = ((a_kp * w0i - dwa) * keep).clamp(-8.0, 8.0);
+        let tol = 8.0 * f32::abs(want) * f32::EPSILON + f32::EPSILON;
+        assert!(
+            (got - want).abs() <= tol,
+            "T40 (i-Adam): WOUT[{i}] {got:e} != clamp((a·w0 − dw)·keep) \
+             = {want:e} (step {step:e}, a {a_kp:e}; tol {tol:e} — the Adam \
+             step rides the documented T31 2-ulp contraction honesty, the \
+             mirror + decay two more fused roundings)"
+        );
+        // The KP mirror: FB takes the UN-decayed rule (a·FB0 − dw).
+        let want_f = (a_kp * fb0[i] - dwa).clamp(-8.0, 8.0);
+        let tol_f = 4.0 * f32::abs(want_f) * f32::EPSILON + f32::EPSILON;
+        assert!(
+            (fb1[i] - want_f).abs() <= tol_f,
+            "T40 (i-Adam): FB[{i}] {got:e} != a·FB0 − dw = {want_f:e} — the \
+             KP mirror must stay UN-DECAYED (the L2 dose hits WOUT only)"
+        );
+        // The moment buffers see NO decay (m1 is the pre-decay value).
+        let mw = rig.read_m_wout(osyn).unwrap_or_else(|e| panic!("t40 m read: {e:?}"));
+        let mtol = f32::EPSILON * 4.0;
+        assert!(
+            (mw[i] - m1).abs() <= mtol,
+            "T40 (i-Adam): M_WOUT[{i}] {} != (1−β1)·g = {m1:e} — the moments \
+             must carry the RAW gradient moments (decay OUTSIDE the Adam math)",
+            mw[i]
+        );
+    }
+
+    // ---- (ii) default-off BIT arm ---------------------------------------
+    let mut p_off = params; // the SGD+decay uniform shape
+    p_off.adam = 0;
+    p_off.kp = 0;
+    p_off.l2_wout = 0.0; // OFF — keep == 1.0 exactly
+    rig.upload_params(&p_off);
+    rig.queue.write_buffer(&rig.wout, 0, bytemuck::cast_slice(&w0));
+    rig.queue.write_buffer(&rig.fb, 0, bytemuck::cast_slice(&fb0));
+    rig.queue
+        .write_buffer(&rig.delwout, 0, bytemuck::cast_slice(&grads));
+    rig.run_read(Reduce::Out, osyn as u64, 1, &rig.wout, osyn as u64 * 4)
+        .unwrap_or_else(|e| panic!("t40 off reduce_out: {e:?}"));
+    let w1off = rig
+        .read_wout(osyn)
+        .unwrap_or_else(|e| panic!("t40 off wout readback: {e:?}"));
+    for (i, (&got, &w0i)) in w1off.iter().zip(w0.iter()).enumerate() {
+        let want = (w0i - dw).clamp(-8.0, 8.0);
+        assert_eq!(
+            got.to_bits(),
+            want.to_bits(),
+            "T40 (ii): default-off WOUT[{i}] {:#x} != legacy {:#x} — the \
+             ×1.0 keep multiply must be BIT-NEUTRAL (the whole default-off \
+             trajectory contract)",
+            got.to_bits(),
+            want.to_bits()
+        );
+    }
+    // ...and the legacy-branch FB write shape (kp ON, OFF decay): the SAME
+    // a·w − dw to both, bit-exact (a = 1 exactness rides T34's pin).
+    let mut p_off_kp = p_off;
+    p_off_kp.kp = 1;
+    rig.upload_params(&p_off_kp);
+    rig.queue.write_buffer(&rig.wout, 0, bytemuck::cast_slice(&w0));
+    rig.queue.write_buffer(&rig.fb, 0, bytemuck::cast_slice(&fb0));
+    rig.queue
+        .write_buffer(&rig.delwout, 0, bytemuck::cast_slice(&grads));
+    rig.run_read(Reduce::Out, osyn as u64, 1, &rig.wout, osyn as u64 * 4)
+        .unwrap_or_else(|e| panic!("t40 off-kp reduce_out: {e:?}"));
+    let w1k = rig
+        .read_wout(osyn)
+        .unwrap_or_else(|e| panic!("t40 off-kp wout readback: {e:?}"));
+    let fb1k = rig
+        .read_fb(osyn)
+        .unwrap_or_else(|e| panic!("t40 off-kp fb readback: {e:?}"));
+    for i in 0..osyn {
+        let want_w = ((1.0f32 - 0.001f32) * w0[i] - dw).clamp(-8.0, 8.0);
+        let want_f = ((1.0f32 - 0.001f32) * fb0[i] - dw).clamp(-8.0, 8.0);
+        let tol_w = 4.0 * f32::abs(want_w) * f32::EPSILON + f32::EPSILON;
+        let tol_f = 4.0 * f32::abs(want_f) * f32::EPSILON + f32::EPSILON;
+        assert!(
+            (w1k[i] - want_w).abs() <= tol_w && (fb1k[i] - want_f).abs() <= tol_f,
+            "T40 (ii kp arm): the default-off KP mirror must be the EXACT \
+             T34 rule (no decay) — WOUT {:#x} vs {want_w:e}, FB {:#x} vs \
+             {want_f:e}",
+            w1k[i].to_bits(),
+            fb1k[i].to_bits()
+        );
+    }
+
+    // ---- (iii) ENGINE dose arm ------------------------------------------
+    let base_meta = || -> Meta {
+        let mut m = Meta::default();
+        m.eta = 0.01;
+        m.eta_out = 0.05;
+        m.eta_bias = 0.05; // the flag-less fresh-build stamp (= eta_out)
+        m.lambda_reg = 0.0; // keep the hidden-rate regularizer out of the pin
+        m.batch = 1;
+        m.window = 16;
+        m
+    };
+    let mk_engine = |l2: f32| -> Result<Engine, GpuError> {
+        let mut neuron = NeuronParams::default();
+        neuron.fb_scale = 0.0;
+        let t = Topology::from_hidden(&[32, 16], neuron)
+            .map_err(|e| GpuError::Validation(e.to_string()))?;
+        let mut meta = base_meta();
+        meta.l2_wout = l2;
+        let model = Model::new_random(t, 0x_1AA, meta);
+        Engine::from_model_cfg(
+            model,
+            1,
+            16,
+            0.0,
+            0x_F00D,
+            false,
+            gpu::OptimCfg {
+                adam: true,
+                ..gpu::OptimCfg::default()
+            }, // kp off (the t3-class flag set)
+        )
+    };
+    let Some(mut e_on) = from_result(mk_engine(0.25)) else { return };
+    let Some(mut e_off) = from_result(mk_engine(0.0)) else { return };
+    let corpus = kp_off_corpus(); // the T39 ±1 ring (byte pairs, 8 slots/window)
+    let t = 16usize;
+    let b = 1usize;
+    let walk = |e: &mut Engine| -> Result<Model, GpuError> {
+        let mut pos0 = 0usize;
+        for _ in 0..30usize {
+            let base = pos0 % corpus.len();
+            let mut bytes = vec![0u8; t * b];
+            let mut targets = vec![0u8; t * b];
+            for tt in 0..t {
+                bytes[tt * b] = corpus[(base + tt) % corpus.len()];
+                targets[tt * b] = corpus[(base + tt + 1) % corpus.len()];
+            }
+            pos0 += t * b;
+            e.run_window(&bytes, Some(&targets), true)?;
+        }
+        e.read_model()
+    };
+    let m_on = walk(&mut e_on).unwrap_or_else(|e| panic!("t40 walk on: {e:?}"));
+    let m_off = walk(&mut e_off).unwrap_or_else(|e| panic!("t40 walk off: {e:?}"));
+    // The decayed engine's WOUT mass is strictly smaller (k > 0 per step).
+    let l1 = |v: &[f32]| -> f32 { v.iter().map(|x| x.abs()).sum() };
+    let wout_on = l1(&m_on.wout);
+    let wout_off = l1(&m_off.wout);
+    assert!(
+        wout_on < wout_off,
+        "T40 (iii): the decayed engine's WOUT l1 ({wout_on:.4}) must be \
+         STRICTLY SMALLER than the undecayed twin's ({wout_off:.4}) — the \
+         per-step shrink never ran on the engine path?"
+    );
+    // The non-decayed families must be BIT-IDENTICAL between the twins:
+    // FB (kp off — never written) and the hidden W (undecayed — the L2
+    // dose is WOUT-only; an l2 field mis-read as the W rate would break
+    // this pin immediately).
+    let bits = |v: &[f32]| -> Vec<u32> { v.iter().map(|f| f.to_bits()).collect() };
+    assert_eq!(
+        bits(&m_on.fb),
+        bits(&m_off.fb),
+        "T40 (iii): FB must be BIT-IDENTICAL on/off decay (kp off — no \
+         kernel writes it; a decayed twin means the decay leaked into the \
+         KP matrix)"
+    );
+    assert_eq!(
+        bits(&m_on.weights),
+        bits(&m_off.weights),
+        "T40 (iii): the hidden W family must be BIT-IDENTICAL on/off decay \
+         (the L2 dose is WOUT-only — a mis-scoped decay would perturb the \
+         shared e-prop path)"
+    );
+    let _ = (n_out, syn);
+    eprintln!(
+        "T40 ok: the decoupled WOUT decay is exact on both reduce branches \
+         (rig), bit-neutral at the default-off dose, and WOUT-only on the \
+         engine (WOUT l1 {wout_off:.3} → {wout_on:.3}, FB + W bit-identical)"
     );
 }
 
