@@ -6699,6 +6699,15 @@ fn t28_train_burnin_ksteps_patch() {
         // --l2-wout not under test: the default resolution (None ⇒ 0.0 = off)
         // keeps the pre-flag decay-less trajectory this pin replays.
         l2_wout: None,
+        // --reset-rates not under test: the all-None map (= the flag unset)
+        // keeps the exact pre-flag stored-wins behaviour this pin replays.
+        rate_reset: train::RateReset {
+            eta: None,
+            eta_out: None,
+            eta_bias: None,
+            l2_wout: None,
+            lambda_reg: None,
+        },
         lambda_reg: lambda,
         seed: 0xB17,
         autosave_k: 0,

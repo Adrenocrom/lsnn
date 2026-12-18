@@ -292,6 +292,9 @@ pub fn run_repl(cfg: &RunCfg) -> Result<(), String> {
         // authoritative through the sentinel injection, so a saved
         // decayed-training model resumes its decay in run too).
         None,
+        // --reset-rates is train-only (governance rejects it here):
+        // run keeps the stored-wins precedence on a loaded model.
+        crate::train::NO_RESET,
         cfg.lambda_reg,
         1,
         cfg.window,

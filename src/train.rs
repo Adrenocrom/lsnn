@@ -136,6 +136,16 @@ pub struct TrainCfg {
     /// effective value is stamped into the model meta (`Meta::l2_wout`)
     /// so save/load resumes it (sentinel 0.0 = unset on old files).
     pub l2_wout: Option<f32>,
+    /// `--reset-rates` (train, default all-None = the bit-identical
+    /// pre-flag behaviour): CLI-priority override of the LOADED model's
+    /// persisted schedule rates. `None` fields leave the stored values
+    /// authoritative (the eta/eta_out/lambda_reg plain-cfg values ride
+    /// alongside untouched — they are read here ONLY as the sentinel
+    /// fills' fallback data); `Some(v)` fields override the loaded value
+    /// (validated at the flag layer: requires `--load`; explicitly-passed
+    /// CLI 0.0 is a REAL zero, never sentinel-substituted). See
+    /// [`RateReset`] for the full reset-set/exclusions contract.
+    pub rate_reset: RateReset,
     pub lambda_reg: f32,
     pub seed: u64,
     /// Autosave interval in windows (0 = off).
@@ -248,6 +258,7 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
         cfg.eta_out,
         cfg.eta_bias,
         cfg.l2_wout,
+        cfg.rate_reset,
         cfg.lambda_reg,
         cfg.batch,
         cfg.window,
@@ -1129,6 +1140,75 @@ pub fn reservoir_verdict(w_rel_l1: Option<f32>) -> String {
     }
 }
 
+/// CLI-priority reset map for the trainer's persisted schedule floats —
+/// `--reset-rates` (train only, requires `--load`; validated at the flag
+/// layer). Field semantics: `Some(v)` = the user EXPLICITLY passed the
+/// rate on THIS invocation (with `--reset-rates`) and `v` must REPLACE the
+/// loaded meta value; `None` = the rate was not passed, so the loaded
+/// value stays authoritative (the pre-flag stored-wins precedence, kept
+/// field-wise so a partial reset never disturbs untouched rates).
+///
+/// Reset set (exactly five fields — every f32 schedule float the savefile
+/// header carries; see the `Meta` field docs for the sentinel shapes):
+/// * `eta` — the hidden-window learning rate;
+/// * `eta_out` — the WOUT/readout-window rate (NO sentinel of its own; an
+///   explicit CLI 0.0 here is an explicit rate-zero, the `--eta-out 0.0`
+///   freeze twin of the t11 warm-start `--eta-out 0.002` re-admission —
+///   NOT the unset sentinel, which exists as an ABSENT-header-key rule
+///   for eta_bias/l2_wout only);
+/// * `eta_bias` — the readout-bias rate (sentinel 0.0 = unset on load);
+/// * `l2_wout` — the decoupled WOUT decay dose (sentinel 0.0 = unset;
+///   a stored >0 dose and an explicit CLI 0.0 reset are both legitimate);
+/// * `lambda_reg` — the hidden-path rate-regularizer weight.
+///
+/// Deliberate exclusions (this flag is a LEARNING-RATES lever only):
+/// weights/WOUT/FB, the FULL network state (NEUR/Y/X1IN/EPSA), `--seed`,
+/// the Adam moment buffers and the optimizer gates (`--adam*`/`--kp*` —
+/// per-run schedule flags by design, never persisted), `--window`/
+/// `--batch` shape, and every stored topology/neuron hyperparameter
+/// (τ_a, β, alif fraction, refractory, r_target, fb_scale). No new meta
+/// field: the savefile format is byte-unchanged by `--reset-rates`.
+///
+/// No `Default` impl: the no-reset call sites must spell out the all-`None`
+/// map (or take the [`NO_RESET`] constant) so the bit-identical historical
+/// behaviour is visible at every call site, never an accidental default.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RateReset {
+    pub eta: Option<f32>,
+    pub eta_out: Option<f32>,
+    pub eta_bias: Option<f32>,
+    pub l2_wout: Option<f32>,
+    pub lambda_reg: Option<f32>,
+}
+
+impl RateReset {
+    /// True iff at least one rate was explicitly passed (the help text's
+    /// no-op arm: `--reset-rates` alone resets nothing, so the reset block
+    /// below can skip entirely; a `reset_rates: true` invocation with no
+    /// rates and a plain load produce the SAME model — the flag layer
+    /// keeps the two distinguishable only for its banner line).
+    pub fn any(&self) -> bool {
+        self.eta.is_some()
+            || self.eta_out.is_some()
+            || self.eta_bias.is_some()
+            || self.l2_wout.is_some()
+            || self.lambda_reg.is_some()
+    }
+}
+
+/// The load-arm's all-`None` constant (the bit-identical historical path):
+/// taken verbatim by every non-train call site (run/chat/generate carry
+/// no `--reset-rates` flag — governance rejects it outside train mode —
+/// so their loader call must be honest about that in the signature).
+#[allow(dead_code)]
+pub const NO_RESET: RateReset = RateReset {
+    eta: None,
+    eta_out: None,
+    eta_bias: None,
+    l2_wout: None,
+    lambda_reg: None,
+};
+
 /// CLI model wiring shared by train/run/generate: `--load PATH` →
 /// `Model::load`, else fresh `Model::new_random(topology, seed, meta)` with
 /// the schedule meta stamped from the flags. A loaded model whose meta has
@@ -1172,6 +1252,20 @@ pub fn reservoir_verdict(w_rel_l1: Option<f32>) -> String {
 /// it (`m.state = None`, the engine starts COLD). This is the single
 /// choke point for `--load` in all three modes, so the `--state off` flag
 /// has exactly one implementation.
+///
+/// `reset` carries `--reset-rates` (train only, the warm-start rate lever;
+/// see [`RateReset`]): WITHOUT it this loader is BIT-IDENTICAL to the
+/// pre-flag behaviour for every input (the stored meta rates win; only the
+/// sentinel fills below ever write). WITH it, each of the five persisted
+/// schedule floats the user explicitly passed on THIS invocation overrides
+/// the loaded value — the saved learning schedule is re-weighted without
+/// touching weights, state, seeds, Adam moments or window shape; unset
+/// rate flags keep today's stored-wins precedence. A bare `--reset-rates`
+/// with zero explicitly-passed rates is an accepted NO-OP (documented in
+/// the flag help). The pass runs BEFORE the sentinel fills, so it cannot
+/// be re-substituted by them; each fill's fallback reads the SAME CLI
+/// value, which keeps an explicit CLI 0.0 a real zero (the eta_out has no
+/// sentinel of its own — see the merge-block comment).
 #[allow(clippy::too_many_arguments)]
 pub fn load_or_build_model(
     load: Option<&Path>,
@@ -1183,6 +1277,7 @@ pub fn load_or_build_model(
     eta_out: f32,
     eta_bias: Option<f32>,
     l2_wout: Option<f32>,
+    reset: RateReset,
     lambda_reg: f32,
     batch: u32,
     window: u32,
@@ -1193,7 +1288,66 @@ pub fn load_or_build_model(
         (Some(_), Some(_)) => Err("--hidden cannot be combined with --load".to_string()),
         (Some(path), _) => {
             let mut m = Model::load(path)?;
-            if m.meta.eta == 0.0 && m.meta.eta_out == 0.0 {
+            // ── --reset-rates (the warm-start rate lever) ────────────────
+            //
+            // CLI-PRIORITY override pass: each explicitly-passed CLI rate
+            // replaces the stored meta value BEFORE the sentinel fills run,
+            // so an explicit CLI 0.0 stays a real zero (a sentinel fill
+            // fallback that receives an explicit 0.0 substitutes the same
+            // 0.0 — see the l2_wout fill comment below). The reset set is
+            // exactly the five persisted schedule floats: eta, eta_out,
+            // eta_bias, l2_wout, lambda_reg (see RateReset's field docs for
+            // the deliberate exclusions: state, weights, seeds, Adam
+            // moments, window/batch shape and the topology/neuron
+            // hyperparameters are NOT touched).
+            //
+            // WITHOUT --reset-rates (reset is all-None) this block is an
+            // exact no-op — the stored rates keep winning, the historical
+            // precedence documented in README's `--load` section. Note
+            // eta/eta_out/lambda_reg are plain f32 here, so they stay
+            // CLI-untracked in the Option sense: the struct carries
+            // Option-fied copies for them (RateReset.eta/eta_out/
+            // lambda_reg), filled from the same cfg values as the plain
+            // params above.
+            if reset.any() {
+                if let Some(v) = reset.eta {
+                    m.meta.eta = v;
+                }
+                if let Some(v) = reset.eta_out {
+                    m.meta.eta_out = v;
+                }
+                if let Some(v) = reset.eta_bias {
+                    m.meta.eta_bias = v;
+                }
+                if let Some(v) = reset.l2_wout {
+                    m.meta.l2_wout = v;
+                }
+                if let Some(v) = reset.lambda_reg {
+                    m.meta.lambda_reg = v;
+                }
+            }
+            // --reset-rates vs the PAIRWISE schedule-agnostic injection
+            // (the historical mechanism that stamps CLI eta/eta_out/
+            // lambda_reg ONLY when a file's meta carries BOTH rates as
+            // 0.0 — the old frozen/all-zero-file bootstrap): when the
+            // reset pass explicitly wrote eta OR eta_out, the injection
+            // is SUPERSEDED (skipped). Why structural, not incidental:
+            // an explicit `--reset-rates --eta 0.0` on a t8-class file
+            // (stored eta 0.01, eta_out 0.0) leaves BOTH rates 0.0 in the
+            // meta — the injection's trigger condition — and without this
+            // guard it would re-fire and STOMP the user's schedule
+            // (eta_out ← CLI --eta-out's default 0.001 over the stored/
+            // unfrozen 0.0, lambda_reg ← the CLI default over a stored
+            // 0.042). The reset pass is the user's explicit, complete
+            // declaration for the rates they named; the injection's
+            // bootstrap purpose (old all-zero schedule-agnostic files)
+            // does not apply to a schedule this invocation just re-declared.
+            // The un-reset fields keep their stored values (the flag's
+            // field-wise precedence).
+            if !(reset.eta.is_some() || reset.eta_out.is_some())
+                && m.meta.eta == 0.0
+                && m.meta.eta_out == 0.0
+            {
                 m.meta.eta = eta;
                 m.meta.eta_out = eta_out;
                 m.meta.lambda_reg = lambda_reg;
@@ -1205,7 +1359,16 @@ pub fn load_or_build_model(
             // and stamped at the model's build/train time). A fresh-build
             // `--eta-bias 0` (disable readout-bias learning) is therefore
             // preserved on save/load: 0.0 stays 0.0 on every later load.
-            if m.meta.eta_bias == 0.0 {
+            //
+            // --reset-rates interaction: the `reset.eta_bias.is_none()`
+            // guard skips this fill when the CLI explicitly passed the
+            // rate WITH --reset-rates — the reset pass already wrote the
+            // EXPLICIT value, and an explicit CLI 0.0 stays a real zero
+            // instead of being re-read by the sentinel machinery and
+            // substituted with a fallback (whose value happens to be the
+            // same CLI value, so outcomes coincide — the guard makes that
+            // invariant structural, not an argument).
+            if m.meta.eta_bias == 0.0 && reset.eta_bias.is_none() {
                 m.meta.eta_bias = eta_bias.unwrap_or(eta_out);
             }
             // --l2-wout: the SAME sentinel shape (the eta_bias precedent,
@@ -1214,7 +1377,12 @@ pub fn load_or_build_model(
             // — fill it from the CLI (`--l2-wout` when given, else 0.0).
             // A stored meta.l2_wout > 0 is authoritative for the decay
             // dose on every later load; a resolved 0 is never rewritten.
-            if m.meta.l2_wout == 0.0 {
+            //
+            // --reset-rates interaction (the same structural guard as the
+            // eta_bias fill): a reset-covered l2_wout skips this fill, so
+            // the explicit CLI value (0.0 included = a legitimate
+            // decay-off dose, NOT the unset sentinel) survives verbatim.
+            if m.meta.l2_wout == 0.0 && reset.l2_wout.is_none() {
                 m.meta.l2_wout = l2_wout.unwrap_or(0.0);
             }
             // `--state off`: drop the persisted recurrent/adaptive buffers so

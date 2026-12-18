@@ -75,6 +75,23 @@ accepted set is a usage error, exit 2):
                            stored l2_wout > 0 wins over the flag; 0 = off)
                            (default 0.0 = off) (train only)
   --lambda-reg F         rate-regularizer strength (default 0.001; train, run)
+  --reset-rates          train+--load only: with this flag, every rate the
+                         user explicitly passes on THIS invocation
+                         (--eta, --eta-out, --eta-bias, --l2-wout,
+                         --lambda-reg) overrides the model's stored meta
+                         value (warm-start schedule re-weighting). Without
+                         it, stored meta rates win over CLI on --load
+                         (today's precedence, unchanged). Rates NOT passed
+                         keep the stored values (a partial reset is fine).
+                         An explicit CLI 0.0 IS honored as a real zero
+                         rate (not the 0.0-unset convention of
+                         --eta-bias/--l2-wout on load). Without --load the
+                         flag is a usage error; with --load but zero
+                         explicitly-passed rates it is an accepted no-op.
+                         Nothing else is reset (weights, state, seed,
+                         optimizer gates/moments, window/batch, topology
+                         are the stored model's values).
+                         (train only)
   --tau-a F              ALIF adaptation tau in ms, > 0 (default 2000; train)
   --beta F               adaptation strength (default 0.07; train)
   --alif-fraction F      fraction of ALIF neurons per layer, 0..=1
@@ -218,7 +235,8 @@ impl Mode {
 /// set are rejected (exit 2) instead of being silently ignored per mode cfg.
 const TRAIN_FLAGS: &[&str] = &[
     "--source", "--hidden", "--batch", "--window", "--steps", "--eta",
-    "--eta-out", "--eta-bias", "--l2-wout", "--lambda-reg", "--tau-a",
+    "--eta-out", "--eta-bias", "--l2-wout", "--reset-rates", "--lambda-reg",
+    "--tau-a",
     "--beta", "--alif-fraction",
     "--refrac", "--r-target", "--fb-scale", "--seed", "--load", "--save",
     "--autosave-k", "--allow-big", "--state", "--burn-in", "--reset-every",
@@ -242,7 +260,8 @@ const GEN_FLAGS: &[&str] = &[
 /// Every flag this parser knows (anything else is "unknown flag").
 const KNOWN_FLAGS: &[&str] = &[
     "--allow-big", "--source", "--hidden", "--batch", "--window", "--steps",
-    "--eta", "--eta-out", "--eta-bias", "--l2-wout", "--lambda-reg",
+    "--eta", "--eta-out", "--eta-bias", "--l2-wout", "--reset-rates",
+    "--lambda-reg",
     "--tau-a", "--beta",
     "--alif-fraction", "--refrac", "--r-target", "--fb-scale", "--seed",
     "--load", "--save", "--autosave-k", "--len", "--temperature", "--prompt",
@@ -428,6 +447,21 @@ fn dispatch(cfg: Cfg) -> Result<(), String> {
                 return Err("train requires --hidden \"n1,n2\" (or --load model.lsnn)".to_string());
             }
             let neuron = f.neuron()?;
+            // --reset-rates: build the CLI-priority reset map from the
+            // per-arm explicit markers (see Flags::reset_rates). Only the
+            // five rates are reset — nothing else in the model. With zero
+            // rates passed (a bare --reset-rates) the map is all-None and
+            // the loader is an exact no-op (accepted, see the flag table).
+            // marker.map(|_| value) is the (was-explicitly-passed, value)
+            // → Option<value> join: an explicitly passed 0.0 lands as
+            // Some(0.0) — a REAL zero, not an unset.
+            let rate_reset = train::RateReset {
+                eta: f.eta_given.map(|_| f.eta),
+                eta_out: f.eta_out_given.map(|_| f.eta_out),
+                eta_bias: f.eta_bias_explicit.map(|_| f.eta_bias.unwrap_or(0.0)),
+                l2_wout: f.l2_wout_explicit.map(|_| f.l2_wout.unwrap_or(0.0)),
+                lambda_reg: f.lambda_reg_given.map(|_| f.lambda_reg),
+            };
             let cfg = TrainCfg {
                 source,
                 load: f.load.clone(),
@@ -442,6 +476,7 @@ fn dispatch(cfg: Cfg) -> Result<(), String> {
                 eta_out: f.eta_out,
                 eta_bias: f.eta_bias,
                 l2_wout: f.l2_wout,
+                rate_reset,
                 lambda_reg: f.lambda_reg,
                 seed: f.seed,
                 autosave_k: f.autosave_k,
@@ -600,6 +635,30 @@ struct Flags {
     /// Validation (the single pass, `--eta-out` shape): finite >= 0
     /// (0 = an accepted explicit off).
     l2_wout: Option<f32>,
+    /// `--reset-rates` (train only, boolean no-value flag): on a
+    /// `--load`ed model, every rate the user EXPLICITLY passed on this
+    /// invocation overrides the stored meta value (warm-start rate
+    /// lever). Without the flag the stored values win for ALL rates
+    /// (the bit-identical pre-flag behaviour, eta/eta_out/lambda_reg/
+    /// eta_bias/l2_wout alike). Track presence with Option-fied flags:
+    /// the eta/eta_out/lambda_reg parse arms stamp `*_given = Some(())`
+    /// and every rate arm stamps its own `*_explicit = Some(())` (the
+    /// value stays in the plain f32 field) — a plain field cannot
+    /// distinguish "user passed --eta 0.002" from "flag default", and a
+    /// value==default heuristic would misfire exactly on the
+    /// reset-the-default case the flag exists for (e.g. stored
+    /// lambda_reg 0.042, user re-passes the default 0.001 and WANTS the
+    /// 0.001). Validation: requires --load; `Some(true)` with zero
+    /// explicitly-passed rates is an accepted NO-OP (help text).
+    reset_rates: bool,
+    /// Explicitly-passed markers for the five reset rates (see
+    /// `reset_rates`). `Some(())` = the flag was given with a
+    /// well-formed value on THIS invocation.
+    eta_given: Option<()>,
+    eta_out_given: Option<()>,
+    eta_bias_explicit: Option<()>,
+    l2_wout_explicit: Option<()>,
+    lambda_reg_given: Option<()>,
     lambda_reg: f32,
     tau_a: f32,
     beta: f32,
@@ -699,6 +758,16 @@ impl Default for Flags {
             // --l2-wout: None = NOT GIVEN — the effective decay rate is
             // 0.0 (decay OFF, the bit-identical pre-flag default).
             l2_wout: None,
+            // --reset-rates: false = NOT GIVEN — the loaded model's stored
+            // rates stay authoritative (the bit-identical pre-flag);
+            // true activates the CLI-priority pass for THIS invocation's
+            // explicitly-passed rates only.
+            reset_rates: false,
+            eta_given: None,
+            eta_out_given: None,
+            eta_bias_explicit: None,
+            l2_wout_explicit: None,
+            lambda_reg_given: None,
             lambda_reg: 0.001,
             tau_a: 2000.0,
             beta: 0.07,
@@ -816,18 +885,33 @@ fn parse_flags(argv: &[String], mode: Mode) -> Result<Flags, FlagError> {
             "--batch" => f.batch = num_u32(key, &take_val(&mut i, key)?)?,
             "--window" => f.window = num_u32(key, &take_val(&mut i, key)?)?,
             "--steps" => f.steps = num_u32(key, &take_val(&mut i, key)?)?,
-            "--eta" => f.eta = num_f32(key, &take_val(&mut i, key)?)?,
-            "--eta-out" => f.eta_out = num_f32(key, &take_val(&mut i, key)?)?,
+            "--eta" => {
+                f.eta = num_f32(key, &take_val(&mut i, key)?)?;
+                f.eta_given = Some(());
+            }
+            "--eta-out" => {
+                f.eta_out = num_f32(key, &take_val(&mut i, key)?)?;
+                f.eta_out_given = Some(());
+            }
             // --eta-bias <rate>: the readout-bias learning rate (train-only,
             // --eta-out shape). None = not given (the effective rate is
             // eta_out); Some(v) rides the same validation pass as --eta-out.
-            "--eta-bias" => f.eta_bias = Some(num_f32(key, &take_val(&mut i, key)?)?),
+            "--eta-bias" => {
+                f.eta_bias = Some(num_f32(key, &take_val(&mut i, key)?)?);
+                f.eta_bias_explicit = Some(());
+            }
             // --l2-wout <rate>: the DECOUPLED WOUT weight-decay rate
             // (train-only, --eta-bias shape). None = not given (the
             // effective decay is 0.0 = OFF); Some(v) rides the same
             // validation pass (finite >= 0, below).
-            "--l2-wout" => f.l2_wout = Some(num_f32(key, &take_val(&mut i, key)?)?),
-            "--lambda-reg" => f.lambda_reg = num_f32(key, &take_val(&mut i, key)?)?,
+            "--l2-wout" => {
+                f.l2_wout = Some(num_f32(key, &take_val(&mut i, key)?)?);
+                f.l2_wout_explicit = Some(());
+            }
+            "--lambda-reg" => {
+                f.lambda_reg = num_f32(key, &take_val(&mut i, key)?)?;
+                f.lambda_reg_given = Some(());
+            }
             "--tau-a" => f.tau_a = num_f32(key, &take_val(&mut i, key)?)?,
             "--beta" => f.beta = num_f32(key, &take_val(&mut i, key)?)?,
             "--alif-fraction" => f.alif_fraction = num_f32(key, &take_val(&mut i, key)?)?,
@@ -836,6 +920,11 @@ fn parse_flags(argv: &[String], mode: Mode) -> Result<Flags, FlagError> {
             "--fb-scale" => f.fb_scale = num_f32(key, &take_val(&mut i, key)?)?,
             "--seed" => f.seed = num_u64(key, &take_val(&mut i, key)?)?,
             "--load" => f.load = Some(PathBuf::from(take_val(&mut i, key)?)),
+            // --reset-rates: a bare boolean (the --allow-big shape): no
+            // value, presence-only. The per-rate explicit markers above do
+            // the bookkeeping; the validation pass (below) rejects the
+            // flag without --load.
+            "--reset-rates" => f.reset_rates = true,
             "--save" => f.save = Some(PathBuf::from(take_val(&mut i, key)?)),
             "--autosave-k" => f.autosave_k = num_u32(key, &take_val(&mut i, key)?)?,
             "--burn-in" => f.burn_in = num_u32(key, &take_val(&mut i, key)?)?,
@@ -1115,6 +1204,23 @@ fn validate_flags(f: &mut Flags) -> Result<(), String> {
         return Err(
             "--reset-jitter requires --reset-every (it jitters the reset \
              interval, which must exist)"
+                .to_string(),
+        );
+    }
+    // --reset-rates (train-only; governance rejects it everywhere else
+    // before this pass): the CLI-priority rate pass has nothing to act ON
+    // without a loaded model — a fresh `--hidden` build already stamps the
+    // CLI rates, so the flag would be a lying no-op there. Reject it the
+    // --reset-jitter-requires--reset-every way. `--reset-rates` WITH
+    // --load but zero explicitly-passed rates is an accepted NO-OP (see
+    // the flag table): no rate means nothing to override, the stored
+    // schedule keeps winning — the banner states the effective rates, so
+    // the outcome is directly visible.
+    if f.reset_rates && f.load.is_none() {
+        return Err(
+            "--reset-rates requires --load (it re-weights the LOADED \
+             model's learning rates; a fresh --hidden build already uses \
+             the CLI rates)"
                 .to_string(),
         );
     }

@@ -70,7 +70,7 @@ below. Accepted flag sets (exact, per the governance lists in `src/main.rs`):
 
 | mode | accepted flags |
 |---|---|
-| `train` | `--source` `--hidden` `--batch` `--window` `--steps` `--eta` `--eta-out` `--eta-bias` `--l2-wout` `--lambda-reg` `--tau-a` `--beta` `--alif-fraction` `--refrac` `--r-target` `--fb-scale` `--seed` `--load` `--save` `--autosave-k` `--allow-big` `--state` `--burn-in` `--reset-every` `--reset-jitter` `--noise-std` `--init-wout` `--learn-bias` `--steps-per-byte` `--adam` `--adam-beta1` `--adam-beta2` `--adam-eps` `--kp` `--kp-decay` |
+| `train` | `--source` `--hidden` `--batch` `--window` `--steps` `--eta` `--eta-out` `--eta-bias` `--l2-wout` `--reset-rates` `--lambda-reg` `--tau-a` `--beta` `--alif-fraction` `--refrac` `--r-target` `--fb-scale` `--seed` `--load` `--save` `--autosave-k` `--allow-big` `--state` `--burn-in` `--reset-every` `--reset-jitter` `--noise-std` `--init-wout` `--learn-bias` `--steps-per-byte` `--adam` `--adam-beta1` `--adam-beta2` `--adam-eps` `--kp` `--kp-decay` |
 | `run` | `--load` `--save` `--learn` `--autosave-k` `--window` `--state` `--steps-per-byte` `--adam` `--adam-beta1` `--adam-beta2` `--adam-eps` `--kp` `--kp-decay` |
 | `chat` | `--load` `--save` `--learn` `--autosave-k` `--window` `--state` `--steps-per-byte` `--adam` `--adam-beta1` `--adam-beta2` `--adam-eps` `--kp` `--kp-decay` (same set as `run`) |
 | `generate` | `--load` `--prompt` `--source` `--len` `--temperature` `--seed` `--state` `--steps-per-byte` |
@@ -113,6 +113,7 @@ per-window RECENT drift line that re-baselines after every state reset.
 | `--eta-out F` | 0.001 | f32, window-mean rate | finite ≥ 0 |
 | `--eta-bias F` | eta-out | f32, window-mean rate | finite ≥ 0 (0 = bias learning off; train only) |
 | `--l2-wout F` | 0.0 = off | f32, decay dose | finite ≥ 0 (decoupled WOUT weight decay: after the WOUT Adam/SGD update, `w ← w·(1 − min(eta_out·F/T, 0.5))` once per learn step (T = `--window`; the window's T-step compound ≈ `min(eta_out·F, 0.5)` is the window-count-invariant dose) — NOT through the gradient; 0 = off; train only) |
+| `--reset-rates` | off | boolean (no value) | requires `--load` (usage error otherwise): on a loaded model, each rate explicitly passed on this invocation (`--eta`, `--eta-out`, `--eta-bias`, `--l2-wout`, `--lambda-reg`) overrides the stored meta value; rates not passed keep the stored values; an explicit CLI 0.0 is a real zero rate (the `--eta-bias`/`--l2-wout` 0.0-unset convention is not applied to an explicitly passed 0.0); `--reset-rates` with zero explicitly-passed rates is an accepted no-op; nothing but the five rates is reset (train only) |
 | `--lambda-reg F` | 0.001 | f32 | finite ≥ 0 |
 | `--tau-a F` | 2000 | f32, ms | finite > 0 |
 | `--beta F` | 0.07 | f32 | finite ≥ 0 |
@@ -643,7 +644,30 @@ batch rows packed inside); readback stagings are sized once per engine.
   schedule-agnostic: if `meta.eta == 0.0 && meta.eta_out == 0.0`, the CLI
   `--eta`/`--eta-out`/`--lambda-reg` are stamped in (learn windows otherwise
   fail the engine guard "learn=true requires eta/eta_out/eta_bias > 0 in the
-  model meta"). A model saved with non-zero rates keeps them on reload.
+  model meta"). A model saved with non-zero rates keeps them on reload —
+  CLI rate values are otherwise silently ignored on `--load`; `--reset-rates`
+  (below) is the explicit CLI-priority lever for that.
+- `--reset-rates` (train-only, boolean; requires `--load` — a usage error
+  otherwise): on a loaded model, every rate the user explicitly passed on
+  THIS invocation (`--eta`, `--eta-out`, `--eta-bias`, `--l2-wout`,
+  `--lambda-reg`) overrides the file's stored meta value — the t11-class
+  warm start can re-admit a WOUT dose (`-load runs/t8.lsnn --reset-rates
+  --eta-out 0.002`) or freeze one (`--eta-out 0.0`). Rates not passed keep
+  the stored values (a partial reset is fine; the eta/eta_out/lambda_reg
+  precedence and both sentinel fills otherwise behave exactly as today —
+  without the flag nothing changes at bit level). The pass runs BEFORE the
+  sentinel fills, and each fill's fallback reads the same CLI value, so an
+  explicit CLI 0.0 with `--reset-rates` is a REAL zero (never
+  sentinel-substituted: `--reset-rates --eta-bias 0` disables readout-bias
+  learning outright, `--reset-rates --l2-wout 0` sets the decay dose to
+  off even on a model storing a positive dose). When the reset names eta
+  or eta_out, the schedule-agnostic injection above is SUPERSEDED (an
+  explicit schedule declaration replaces the bootstrap; notably
+  `--reset-rates --eta 0.0` on an eta_out-0.0 file does not re-arm it).
+  `--reset-rates` with `--load` but zero explicitly-passed rates is an
+  accepted NO-OP. No meta field is added: the savefile format is
+  byte-unchanged (only resolved values ride the file, exactly like
+  `--eta-bias`/`--l2-wout`).
 - `--eta-bias` (train-only) follows the SENTINEL rule on load:
   `meta.eta_bias == 0.0` means UNSET (every savefile written before the
   flag) and is filled from the CLI (`--eta-bias` when given, else the CLI
@@ -749,8 +773,8 @@ load with a zero hidden bias.
 
 ## Tests
 
-`cargo test` runs five suites (**260** dev-binary tests after the 2026-12-17
-`--l2-wout` wave; per-binary observable counts: 82 unit
+`cargo test` runs five suites (**262** dev-binary tests after the
+`--reset-rates` wave; per-binary observable counts: 84 unit
 + 58 CPU contract + 98 GPU contract (the kept T3–T39 pins incl. the 3.2/3.3
 optimizer contract tests T30–T35: legacy bit-compat with both flags off (OFF-run == OFF-run
 bit-exact across all learned families and FB bit-identical to init), the
@@ -780,8 +804,11 @@ trajectory experiment, ~35 s). Honesty note: earlier
 headline numbers ("240 tests after the 3.2/3.3 fix wave") had drifted from
 the observable per-binary counts before the `--l2-wout` wave (the actual
 pre-wave total was 254); the authoritative decomposition is
-82 unit + 3 chat + 17 CLI + 58 CPU + 98 GPU + 1 adam_kp e2e (+ 1 batch-control
-investigation harness) = 260 dev-binary; a headline
+84 unit + 3 chat + 17 CLI + 58 CPU + 98 GPU + 1 adam_kp e2e (+ 1 batch-control
+investigation harness) = 262 dev-binary (the `--reset-rates` wave added the
+two unit tests `reset_rates_parse_default_values_and_governance` and
+`reset_rates_cli_priority_merge_default_identity_and_trap` to src/tests.rs;
+a headline
 number that does not decompose into the harness totals was replaced by these
 observable ones rather than kept uncritically):
 CPU contract (rng streams + salts incl. the P7 B2 SALT_NOISE registry note, topology

@@ -1110,6 +1110,7 @@ fn eta_bias_rate_resolution_fresh_load_and_sentinel() {
             eta_out,
             eta_bias,
             None, // --l2-wout not under test here (its own resolution test below)
+            crate::train::NO_RESET, // --reset-rates not under test in this helper
             0.001,
             1,
             8,
@@ -1151,6 +1152,7 @@ fn eta_bias_rate_resolution_fresh_load_and_sentinel() {
         0.008,
         Some(0.0),
         None, // --l2-wout not under test here (its own resolution test below)
+        crate::train::NO_RESET,
         0.001,
         1,
         8,
@@ -1325,6 +1327,125 @@ fn l2_wout_parse_default_values_and_governance() {
     );
 }
 
+// ---- --reset-rates (train-only warm-start rate lever) ---------------------
+//
+// Mirrors the eta-bias/l2-wout test shape: parse acceptance, governance,
+// the cross-flag --load requirement, help-text presence. The MERGE
+// behaviour (the override precedence + the explicit-0.0/trap semantics)
+// is the dedicated resolution test after the l2_wout one.
+
+#[test]
+fn reset_rates_parse_default_values_and_governance() {
+    // Default: false = NOT GIVEN — the loaded model's stored rates stay
+    // authoritative for every rate (the bit-identical pre-flag behaviour).
+    let f = parse_ok(&[]);
+    assert!(!f.reset_rates);
+    // The reset markers are unset without the flag, too.
+    assert!(f.eta_given.is_none());
+    assert!(f.eta_out_given.is_none());
+    assert!(f.eta_bias_explicit.is_none());
+    assert!(f.l2_wout_explicit.is_none());
+    assert!(f.lambda_reg_given.is_none());
+    // The bare boolean (the --allow-big shape): no value, presence only.
+    // validation runs inside parse_flags, so the no-load form fails the
+    // cross-flag check (pinned below); the flag SHAPE is pinned with
+    // --load present.
+    let f = parse_ok(&["--load", "m.lsnn", "--reset-rates"]);
+    assert!(f.reset_rates, "--reset-rates parses as a bare boolean");
+    // The banner map construction lives in dispatch; here we pin that each
+    // rate arm stamps its own explicit marker so the map can carry the
+    // user's values verbatim (an explicit CLI 0.0 must survive as a real
+    // zero — see the resolution test's trap arms).
+    let f = parse_ok(&[
+        "--load", "m.lsnn",
+        "--reset-rates",
+        "--eta", "0.0",
+        "--eta-out", "0.002",
+        "--eta-bias", "0.0",
+        "--l2-wout", "0.1",
+        "--lambda-reg", "0.007",
+    ]);
+    assert!(f.reset_rates);
+    assert_eq!(f.eta_given, Some(()), "--eta stamped its given marker");
+    assert_eq!(f.eta, 0.0, "--eta 0.0 is a real explicit zero");
+    assert_eq!(f.eta_out_given, Some(()));
+    assert_eq!(f.eta_out, 0.002);
+    assert_eq!(f.eta_bias_explicit, Some(()));
+    assert_eq!(f.eta_bias, Some(0.0), "--eta-bias 0.0 + --reset-rates is an explicit zero, NOT 'unset' (the sentinel convention must not interpret it)");
+    assert_eq!(f.l2_wout_explicit, Some(()));
+    assert_eq!(f.l2_wout, Some(0.1), "an explicit l2_wout dose rides alongside --reset-rates");
+    assert_eq!(f.lambda_reg_given, Some(()));
+    assert_eq!(f.lambda_reg, 0.007);
+    // A bare --reset-rates with NO rate flags: accepted parse (the
+    // validation no-op arm — the governance check below pins that it
+    // still requires --load).
+    let f = parse_ok(&["--load", "m.lsnn", "--reset-rates"]);
+    assert!(f.reset_rates);
+    assert!(f.eta_given.is_none() && f.eta_out_given.is_none() && f.eta_bias_explicit.is_none()
+        && f.l2_wout_explicit.is_none() && f.lambda_reg_given.is_none(),
+        "bare --reset-rates sets no rate markers (the accepted no-op arm)");
+
+    // It takes no value: the value form is the flag-swallow guard's shape
+    // ("--reset-rates on" reads 'on' as the next flag position).
+    let e = parse_err(&["--reset-rates", "on"]);
+    assert_eq!(e, "unknown flag 'on'", "--reset-rates is valueless (the guard eats 'on')");
+
+    // Train-only: run/chat/generate governance-reject it (run's accepted
+    // list shape; chat aliases run).
+    for (mode, name) in [
+        (Mode::Run, "run"),
+        (Mode::Chat, "chat"),
+        (Mode::Generate, "generate"),
+    ] {
+        let e = mode_err(mode, &["--reset-rates"]);
+        assert!(
+            e.starts_with(&format!("--reset-rates is not valid in {name} mode")),
+            "--reset-rates must be a governance error in {name} mode: {e}"
+        );
+        assert!(e.contains("(accepted: "), "{e}");
+    }
+    // Train accepts it; KNOWN_FLAGS contains it exactly once.
+    assert!(crate::KNOWN_FLAGS.contains(&"--reset-rates"));
+    assert!(crate::mode_flagset(Mode::Train).contains(&"--reset-rates"));
+    assert!(!crate::mode_flagset(Mode::Run).contains(&"--reset-rates"));
+    assert!(!crate::mode_flagset(Mode::Generate).contains(&"--reset-rates"));
+    // The --load requirement: --reset-rates without --load is the clean
+    // CLI parse error (exit-2 class; the message names the mechanism).
+    let e = parse_err(&["--source", "corpus.txt", "--hidden", "16,16", "--reset-rates"]);
+    assert!(
+        e.contains("--reset-rates requires --load"),
+        "the no-load form must be the cross-flag usage error (exit 2 class): {e}"
+    );
+    assert!(
+        e.contains("--hidden"),
+        "the message must name why a fresh build cannot use it (CLI rates are already effective): {e}"
+    );
+    // ...and the WITH-load form has no parse-level error (validation ok).
+    let f = parse_ok(&["--load", "m.lsnn", "--reset-rates", "--eta", "0.02"]);
+    assert!(f.reset_rates);
+    assert_eq!(f.eta_given, Some(()));
+
+    // The --help flag table documents the flag (one row, the styled
+    // multi-line block the task pins; the row states the reset set and
+    // the no-op arm).
+    let usage = crate::USAGE;
+    assert!(
+        usage.contains("--reset-rates"),
+        "usage must document --reset-rates:\n{usage}"
+    );
+    for fragment in [
+        "--eta, --eta-out, --eta-bias, --l2-wout,",
+        "--lambda-reg",
+        "explicitly passes",
+        "accepted no-op",
+    ] {
+        assert!(
+            usage.contains(fragment),
+            "the --reset-rates help row must state the reset set / no-op arm ({fragment}):\n{usage}"
+        );
+    }
+}
+
 // ---- --l2-wout: load_or_build_model rate resolution (train.rs, CPU-side) --
 
 #[test]
@@ -1352,6 +1473,7 @@ fn l2_wout_rate_resolution_fresh_load_and_sentinel() {
             eta_out,
             None, // --eta-bias not under test here
             l2_wout,
+            crate::train::NO_RESET, // --reset-rates not under test in this helper
             0.001,
             1,
             8,
@@ -1394,6 +1516,7 @@ fn l2_wout_rate_resolution_fresh_load_and_sentinel() {
         0.008,
         None,
         Some(0.0),
+        crate::train::NO_RESET,
         0.001,
         1,
         8,
@@ -1422,6 +1545,7 @@ fn l2_wout_rate_resolution_fresh_load_and_sentinel() {
         0.008,
         None,
         Some(0.08),
+        crate::train::NO_RESET,
         0.001,
         1,
         8,
@@ -1504,6 +1628,7 @@ fn l2_wout_rate_resolution_fresh_load_and_sentinel() {
         0.008,
         None,
         Some(0.99),
+        crate::train::NO_RESET,
         0.001,
         1,
         8,
@@ -1522,4 +1647,430 @@ fn l2_wout_rate_resolution_fresh_load_and_sentinel() {
     cleanup(&p4);
     cleanup(&p3);
 }
+
+// ---- --reset-rates: load_or_build_model CLI-priority merge (train.rs) -----
+//
+// The exact scenario the campaign needs (the t11 warm-start class): a
+// savefile whose TRAINED schedule (eta 0.01 / eta_out 0.0 / eta_bias 0.05)
+// must be re-weighted by the CLI on load — today (without --reset-rates)
+// the STORED meta rates win and the CLI rates are silently ignored
+// (train.rs's stored-wins merge; README documents it verbatim).
+//
+// Fixture style: the eta_bias/l2_wout resolution tests' temp-dir + real
+// savefile shape (Model::new_random + save + Model::load), never a
+// synthetic Model value in memory — the merge runs on Model::load's
+// output, so the fixture must be a real file.
+
+#[test]
+fn reset_rates_cli_priority_merge_default_identity_and_trap() {
+    use crate::savefile::{Meta, Model, WoutInit};
+    use crate::topology::NeuronParams;
+    use crate::train::{load_or_build_model, RateReset};
+
+    let neuron = NeuronParams::default();
+    let dir =
+        std::env::temp_dir().join(format!("lsnn_reset_rates_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cleanup = |p: &std::path::Path| {
+        let _ = std::fs::remove_file(p);
+    };
+
+    // The t8-class trained schedule, as a REAL savefile: the campaign's
+    // frozen-WOUT + bias-learning artifact (eta 0.01, eta_out 0.0,
+    // eta_bias 0.05, l2_wout 0.0, lambda_reg 0.001).
+    // Note on the shape: l2_wout 0.0 = the unset sentinel, so an
+    // UN-RESET l2_wout resolution legitimately fills from the CLI
+    // (pre-existing sentinel behaviour, pinned in arm (1) below).
+    let t8_fixture = |tag: &str| -> (Model, std::path::PathBuf) {
+        let mut meta = Meta::default();
+        meta.steps_trained = 192_000;
+        meta.eta = 0.01;
+        meta.eta_out = 0.0;
+        meta.eta_bias = 0.05;
+        meta.l2_wout = 0.0;
+        meta.lambda_reg = 0.001;
+        let topo = crate::topology::Topology::from_hidden(&[16usize, 16], neuron.clone())
+            .unwrap();
+        let model = Model::new_random(topo, 9, meta);
+        let p = dir.join(format!("{tag}.lsnn"));
+        model.clone().save(&p).unwrap_or_else(|e| panic!("save: {e}"));
+        (model, p)
+    };
+    // The loader call with the train-mode wiring exactly as main.rs's
+    // dispatch builds it (the marker→Option join: marker.map(|_| value)).
+    let load = |p: &std::path::Path,
+                reset: RateReset,
+                eta: f32,
+                eta_out: f32,
+                eta_bias: Option<f32>,
+                l2_wout: Option<f32>,
+                lambda_reg: f32| {
+        load_or_build_model(
+            Some(p),
+            None, // --hidden cannot ride with --load
+            false,
+            neuron.clone(),
+            42,
+            eta,
+            eta_out,
+            eta_bias,
+            l2_wout,
+            reset,
+            lambda_reg,
+            1,
+            8,
+            false,
+            WoutInit::Gauss,
+        )
+        .map(|m| m.meta)
+        .unwrap_or_else(|e| panic!("load_or_build_model: {e}"))
+    };
+    let none = RateReset {
+        eta: None,
+        eta_out: None,
+        eta_bias: None,
+        l2_wout: None,
+        lambda_reg: None,
+    };
+    let bits = |v: f32| v.to_bits();
+
+    // ── (1) DEFAULT BIT-IDENTITY (pin the CURRENT behaviour) ────────────
+    // CLI rates passed but NO --reset-rates ⇒ the STORED values win, CLI
+    // ignored (the historical precedence the feature must not disturb).
+    // l2_wout NOTE: the fixture stores 0.0 = the UNSET sentinel, so the
+    // UN-RESET l2_wout resolution is today's sentinel fill → the CLI dose
+    // 0.1 legitimately wins there (the pre-flag behaviour, pinned at the
+    // l2_wout resolution test); arm (4c) below pins the reset-covered
+    // variant of this exact shape.
+    let (_model, p1) = t8_fixture("t8_identity");
+    let m = load(&p1, none, 0.02, 0.002, Some(0.15), Some(0.1), 0.007);
+    assert_eq!(m.eta.to_bits(), bits(0.01), "no reset: stored eta wins (CLI ignored)");
+    assert_eq!(m.eta_out.to_bits(), bits(0.0), "no reset: stored eta_out wins (the frozen-WOUT regime)");
+    assert_eq!(m.eta_bias.to_bits(), bits(0.05), "no reset: stored eta_bias stays authoritative");
+    assert_eq!(m.l2_wout.to_bits(), bits(0.1), "no reset: stored l2_wout 0.0 = the UNSET sentinel → resolved from the CLI dose (today's pre-existing sentinel behaviour)");
+    assert_eq!(m.lambda_reg.to_bits(), bits(0.001), "no reset: stored lambda_reg wins");
+    cleanup(&p1);
+
+    // A bare --reset-rates with zero explicitly-passed rates is the
+    // accepted NO-OP arm: the resolved meta equals the no-flag load
+    // bit-for-bit (including here, where it passes THROUGH the
+    // schedule-agnostic injection untouched — the fixture carries nonzero
+    // stored eta, so that injection does not fire anyway; the trap arm
+    // (6b) covers the injection's trigger class).
+    let (model, p2) = t8_fixture("t8_bare_reset");
+    let m_noop = load(
+        &p2,
+        RateReset { eta: None, eta_out: None, eta_bias: None, l2_wout: None, lambda_reg: None },
+        0.02, 0.002, Some(0.15), Some(0.1), 0.007,
+    );
+    let m_plain = load(&p2, none, 0.02, 0.002, Some(0.15), Some(0.1), 0.007);
+    assert_eq!(m_noop.eta.to_bits(), m_plain.eta.to_bits());
+    assert_eq!(m_noop.eta_out.to_bits(), m_plain.eta_out.to_bits());
+    assert_eq!(m_noop.eta_bias.to_bits(), m_plain.eta_bias.to_bits());
+    assert_eq!(m_noop.l2_wout.to_bits(), m_plain.l2_wout.to_bits());
+    assert_eq!(m_noop.lambda_reg.to_bits(), m_plain.lambda_reg.to_bits());
+    drop(model);
+    cleanup(&p2);
+
+    // ── (2) OVERRIDE (the feature): CLI-priority on the named rates ─────
+    // The campaign's actual command shape: --reset-rates --eta-out 0.002
+    // re-admits a weak-alive WOUT dose on the frozen-WOUT t8 artifact.
+    let (model, p3) = t8_fixture("t8_reopen");
+    let m = load(
+        &p3,
+        RateReset { eta: None, eta_out: Some(0.002), eta_bias: None, l2_wout: None, lambda_reg: None },
+        0.02, 0.002, Some(0.15), Some(0.1), 0.007,
+    );
+    assert_eq!(m.eta_out.to_bits(), bits(0.002), "reset: the explicitly-passed CLI eta_out overrides the stored frozen 0.0");
+    // Everything NOT passed keeps the stored schedule (partial reset).
+    assert_eq!(m.eta.to_bits(), bits(0.01), "reset is field-wise: unpassed eta keeps the stored value (the CLI's plain 0.02 is ignored outside the reset map)");
+    assert_eq!(m.eta_bias.to_bits(), bits(0.05), "reset is field-wise: unpassed eta_bias keeps the stored authoritative value");
+    assert_eq!(m.l2_wout.to_bits(), bits(0.1), "reset is field-wise: unpassed l2_wout rides today's UNSET-sentinel fill from the CLI dose (the same value the no-flag load resolves — see arms (1)/(4c))");
+    assert_eq!(m.lambda_reg.to_bits(), bits(0.001), "reset is field-wise: unpassed lambda_reg keeps the stored value (and the pairwise injection did not fire — stored eta is nonzero)");
+    drop(model);
+    cleanup(&p3);
+
+    // ── (3) FULL reset arm: all five rates in one command ───────────────
+    let (model, p4) = t8_fixture("t8_full");
+    let m = load(
+        &p4,
+        RateReset {
+            eta: Some(0.02),
+            eta_out: Some(0.004),
+            eta_bias: Some(0.03),
+            l2_wout: Some(0.2),
+            lambda_reg: Some(0.007),
+        },
+        0.005, 0.001, None, None, 0.001,
+    );
+    assert_eq!(m.eta.to_bits(), bits(0.02));
+    assert_eq!(m.eta_out.to_bits(), bits(0.004));
+    assert_eq!(m.eta_bias.to_bits(), bits(0.03), "reset: the explicit CLI bias rate replaces the stored authoritative one");
+    assert_eq!(m.l2_wout.to_bits(), bits(0.2));
+    assert_eq!(m.lambda_reg.to_bits(), bits(0.007));
+    drop(model);
+    cleanup(&p4);
+
+    // ── (4) SENTINEL-TRAP arms: explicit CLI 0.0 WITH --reset-rates ─────
+    // The 0.0-sentinel machinery (eta_bias/l2_wout: stored 0.0 = UNSET,
+    // filled from the CLI) must not misinterpret an explicit CLI 0.0
+    // passed alongside --reset-rates. The t8-class fixture stores
+    // eta_bias 0.05 > 0 and l2_wout 0.0.
+    //
+    // (4a) --reset-rates --eta-bias 0: the explicit ZERO must land (the
+    // "disable readout-bias learning" command), NOT be re-filled from the
+    // eta_out fallback (0.002), which the unguarded sentinel fill would do
+    // if the reset pass ran BEFORE it without the is_none guard.
+    let (model, p5) = t8_fixture("t8_bias_zero");
+    let m = load(
+        &p5,
+        RateReset { eta: None, eta_out: Some(0.002), eta_bias: Some(0.0), l2_wout: None, lambda_reg: None },
+        0.02, 0.002, Some(0.15), None, 0.001,
+    );
+    assert_eq!(
+        m.eta_out.to_bits(), bits(0.002),
+        "the reset eta_out landed"
+    );
+    assert_eq!(
+        m.eta_bias.to_bits(), bits(0.0),
+        "an explicit --eta-bias 0 with --reset-rates is a REAL zero (the sentinel fill its eta_out fallback must not substitute it)"
+    );
+    drop(model);
+    cleanup(&p5);
+    // Same arm, but the sentinel fill would see eta_out == 0.0 too
+    // (reset-only-eta_out invocation): the explicit zero still holds.
+    let (_model, p6) = t8_fixture("t8_bias_zero_no_fallback");
+    let m = load(
+        &p6,
+        RateReset { eta: None, eta_out: None, eta_bias: Some(0.0), l2_wout: None, lambda_reg: None },
+        0.0, 0.0, None, None, 0.0,
+    );
+    assert_eq!(
+        m.eta_bias.to_bits(), bits(0.0),
+        "explicit --eta-bias 0 stays 0.0 even when the sentinel fill's fallback data would also read 0.0 (the guard makes the invariant structural)"
+    );
+    cleanup(&p6);
+
+    // (4c) the l2_wout sentinel's UN-RESET shape on this file: today's
+    // code resolves stored-0.0 (= unset) from the CLI dose; with
+    // --reset-rates but l2_wout NOT explicitly passed the same fill runs
+    // (the flag is field-wise) — bit-identical to the no-flag load.
+    let (model, p14) = t8_fixture("t8_l2_unset_partial");
+    let m = load(
+        &p14,
+        RateReset { eta: None, eta_out: Some(0.002), eta_bias: None, l2_wout: None, lambda_reg: None },
+        0.02, 0.002, Some(0.15), Some(0.1), 0.007,
+    );
+    assert_eq!(
+        m.l2_wout.to_bits(), bits(0.1),
+        "partial reset with l2_wout unpassed: the unset-sentinel fill still resolves from the CLI dose (today's behaviour, the flag is field-wise)"
+    );
+    drop(model);
+    cleanup(&p14);
+    // ...and the explicit CLI 0.0 reset of a STORED dose: the zero must
+    // land (decay OFF command) and the sentinel fill must NOT re-fill or
+    // re-interpret it (the unset sentinel means an ABSENT header key for
+    // l2_wout, never an explicit CLI 0.0).
+    let (model, p15) = t8_fixture("t8_l2_explicit_zero");
+    // The t8 fixture stores l2_wout 0.0; give it a stored dose first.
+    let stored_m = load(
+        &p15,
+        RateReset { eta: None, eta_out: None, eta_bias: None, l2_wout: Some(0.3), lambda_reg: None },
+        0.02, 0.002, None, None, 0.001,
+    );
+    assert_eq!(stored_m.l2_wout.to_bits(), bits(0.3), "the stored dose landed via the first reset");
+    let model_l2 = Model::new_random(
+        crate::topology::Topology::from_hidden(&[16usize, 16], neuron.clone()).unwrap(),
+        9,
+        {
+            let tmp = model.meta.clone();
+            let mut meta = tmp;
+            meta.l2_wout = 0.3;
+            meta
+        },
+    );
+    let p16 = dir.join("t8_l2_stored.lsnn");
+    model_l2.save(&p16).unwrap_or_else(|e| panic!("save: {e}"));
+    let m = load(
+        &p16,
+        RateReset { eta: None, eta_out: Some(0.0), eta_bias: None, l2_wout: Some(0.0), lambda_reg: None },
+        0.02, 0.0, None, None, 0.001,
+    );
+    assert_eq!(
+        m.l2_wout.to_bits(), bits(0.0),
+        "an explicit --l2-wout 0 with --reset-rates overrides a STORED dose 0.3 to the real zero (decay OFF command honoured, NOT sentinel-confused)"
+    );
+    assert_eq!(
+        m.eta_out.to_bits(), bits(0.0),
+        "the same command's explicit --eta-out 0.0 landed (both explicit-with-reset zeros in one schedule)"
+    );
+    drop(stored_m);
+    drop(model);
+    cleanup(&p15);
+    cleanup(&p16);
+
+    // (4b) --eta_out 0.0 as a LEGITIMATE explicit reset value: t8's stored
+    // eta_out is ALREADY 0.0, so store a nonzero one first and reset it to
+    // the explicit CLI zero (the freeze-twin of the re-admission command).
+    let mut meta = Meta::default();
+    meta.steps_trained = 192_000;
+    meta.eta = 0.01;
+    meta.eta_out = 0.008;
+    meta.eta_bias = 0.05;
+    meta.l2_wout = 0.0;
+    meta.lambda_reg = 0.001;
+    let topo =
+        crate::topology::Topology::from_hidden(&[16usize, 16], neuron.clone()).unwrap();
+    let model = Model::new_random(topo, 11, meta);
+    let p7 = dir.join("t5_class.lsnn");
+    model.save(&p7).unwrap_or_else(|e| panic!("save: {e}"));
+    let m = load(
+        &p7,
+        RateReset { eta: None, eta_out: Some(0.0), eta_bias: None, l2_wout: None, lambda_reg: None },
+        0.02, 0.005, None, None, 0.001,
+    );
+    assert_eq!(
+        m.eta_out.to_bits(), bits(0.0),
+        "an explicit --eta-out 0.0 with --reset-rates freezes the readout rate (0.0 is a real rate here, not 'unset' — meta.eta_out has NO sentinel of its own)"
+    );
+    assert_eq!(
+        m.eta.to_bits(), bits(0.01),
+        "the reset-zero eta_out does NOT re-arm the schedule-agnostic injection (eta stayed stored)"
+    );
+    cleanup(&p7);
+
+    // ── (5) PAIRWISE-INJECTION TRAP (the campaign's documented region) ──
+    // The schedule-agnostic bootstrap (m.meta.eta == 0.0 && eta_out == 0.0
+    // ⇒ CLI eta/eta_out/lambda_reg stamped in) fires for OLD all-zero-rate
+    // files. Pin BOTH directions:
+    // (5a) WITHOUT --reset-rates the historical behaviour is preserved
+    // bit-for-bit (the injection fires and stamps the trio).
+    let mut meta = Meta::default();
+    meta.eta = 0.0;
+    meta.eta_out = 0.0;
+    meta.eta_bias = 0.0;
+    meta.l2_wout = 0.0;
+    meta.lambda_reg = 0.042; // a stored lambda the injection REPLACES
+    let topo =
+        crate::topology::Topology::from_hidden(&[16usize, 16], neuron.clone()).unwrap();
+    let model = Model::new_random(topo, 12, meta);
+    let p8 = dir.join("allzero_rates.lsnn");
+    model.save(&p8).unwrap_or_else(|e| panic!("save: {e}"));
+    let m = load(&p8, none, 0.02, 0.002, Some(0.15), Some(0.1), 0.007);
+    assert_eq!(m.eta.to_bits(), bits(0.02), "no reset, all-zero file: the pairwise injection stamps CLI eta");
+    assert_eq!(m.eta_out.to_bits(), bits(0.002), "no reset, all-zero file: the pairwise injection stamps CLI eta_out");
+    assert_eq!(m.lambda_reg.to_bits(), bits(0.007), "no reset, all-zero file: the pairwise injection stamps CLI lambda_reg");
+    assert_eq!(m.eta_bias.to_bits(), bits(0.15), "no reset, all-zero file: the eta_bias sentinel fill resolves 0.0 → CLI flag");
+    drop(model);
+    cleanup(&p8);
+
+    // (5b) WITH --reset-rates --eta <v> on the all-zero file: the
+    // injection is SUPERSEDED. The user's schedule declaration wins; the
+    // injection's bootstrap purpose (giving a schedule-agnostic file a
+    // schedule) is already served by the reset itself. lambda_reg keeps
+    // the STORED 0.042 (unpassed), eta_out keeps the STORED 0.0.
+    let model = Model::new_random(
+        crate::topology::Topology::from_hidden(&[16usize, 16], neuron.clone()).unwrap(),
+        12,
+        {
+            let mut meta = Meta::default();
+            meta.eta = 0.0;
+            meta.eta_out = 0.0;
+            meta.eta_bias = 0.0;
+            meta.l2_wout = 0.0;
+            meta.lambda_reg = 0.042;
+            meta
+        },
+    );
+    let p9 = dir.join("allzero_reset_eta.lsnn");
+    model.save(&p9).unwrap_or_else(|e| panic!("save: {e}"));
+    let m = load(
+        &p9,
+        RateReset { eta: Some(0.011), eta_out: None, eta_bias: None, l2_wout: None, lambda_reg: None },
+        0.02, 0.002, None, None, 0.007,
+    );
+    assert_eq!(m.eta.to_bits(), bits(0.011), "reset: the explicit eta landed");
+    assert_eq!(m.eta_out.to_bits(), bits(0.0), "reset superseding the injection: unpassed eta_out keeps its STORED 0.0 (the injection must not stomp it with CLI 0.002)");
+    assert_eq!(m.lambda_reg.to_bits(), bits(0.042), "reset superseding the injection: unpassed lambda_reg keeps the STORED 0.042 (the injection must not stomp it with 0.007)");
+    cleanup(&p9);
+
+    // (5c) the exact TRAP from the merge-note comment: --reset-rates
+    // --eta 0.0 on the t8-class file leaves meta with eta 0.0 AND eta_out
+    // 0.0 — the injection's own trigger — and the injection must NOT
+    // re-fire (it would restamp eta_out/lambda_reg from the CLI and undo
+    // the user's schedule; stored lambda_reg was 0.001, CLI carried
+    // 0.007 — the wrong stomp is the observable).
+    let (_model, p10) = t8_fixture("t8_trap_eta_zero");
+    let m = load(
+        &p10,
+        RateReset { eta: Some(0.0), eta_out: None, eta_bias: None, l2_wout: None, lambda_reg: None },
+        0.02, 0.002, None, None, 0.007,
+    );
+    assert_eq!(m.eta.to_bits(), bits(0.0), "the explicit zero eta landed");
+    assert_eq!(m.eta_out.to_bits(), bits(0.0), "the trigger condition (both zero) holds but the injection did NOT fire");
+    assert_eq!(m.lambda_reg.to_bits(), bits(0.001), "the stored lambda_reg survived (an unguarded injection would have stamped the CLI 0.007)");
+    // The 0.0-eta_bias sentinel fill is also guarded here (reset.eta_bias
+    // is None, so it WOULD run — but stored eta_bias is 0.05 > 0, so the
+    // fill never fires; pin it anyway for the schedule's completeness).
+    assert_eq!(m.eta_bias.to_bits(), bits(0.05));
+    cleanup(&p10);
+
+    // ── (6) SAVEFILE ROUNDTRIP UNCHANGED ────────────────────────────────
+    // --reset-rates adds NO meta field: a save→load of a model saved after
+    // a reset-resolved continuation produces a byte-identical header (the
+    // savefile format has no knowledge of the flag; only resolved VALUES
+    // ride it, like --eta-bias/--l2-wout before it).
+    let (model, p11) = t8_fixture("t8_rt");
+    let m = load(
+        &p11,
+        RateReset { eta: None, eta_out: Some(0.002), eta_bias: None, l2_wout: Some(0.2), lambda_reg: None },
+        0.02, 0.002, Some(0.15), Some(0.1), 0.007,
+    );
+    assert_eq!(m.eta_out.to_bits(), bits(0.002));
+    assert_eq!(m.l2_wout.to_bits(), bits(0.2));
+    drop(model);
+    // Persist via the same in-memory roundtrip the campaign's
+    // continuation run performs: save the RESOLVED meta and re-load.
+    let topo =
+        crate::topology::Topology::from_hidden(&[16usize, 16], neuron.clone()).unwrap();
+    let resolved = Model::new_random(topo, 9, m);
+    let p12 = dir.join("t8_rt_resaved.lsnn");
+    resolved.save(&p12).unwrap_or_else(|e| panic!("save: {e}"));
+    let bytes_a = std::fs::read(&p12).unwrap();
+    // A re-load of that file WITHOUT the flag (a later plain continuation)
+    // keeps the reset schedule (the resolved values now ARE the stored
+    // values — the flag's persistence shape).
+    let back = Model::load(&p12)
+        .unwrap_or_else(|e| panic!("load: {e}"));
+    assert_eq!(back.meta.eta_out.to_bits(), bits(0.002));
+    assert_eq!(back.meta.l2_wout.to_bits(), bits(0.2));
+    assert_eq!(back.meta.eta_bias.to_bits(), bits(0.05));
+    // Byte-identity: save the re-loaded model again (same resolved meta)
+    // — the headers must be byte-equal apart from nothing (created is
+    // carried, not regenerated — Meta rides the file). The two files' FULL
+    // byte images must be equal (same weights: same seed + same top).
+    let re_resolved = Model::new_random(
+        crate::topology::Topology::from_hidden(&[16usize, 16], neuron.clone()).unwrap(),
+        9,
+        back.meta.clone(),
+    );
+    let p13 = dir.join("t8_rt_resaved2.lsnn");
+    re_resolved.save(&p13).unwrap_or_else(|e| panic!("save: {e}"));
+    let bytes_b = std::fs::read(&p13).unwrap();
+    assert_eq!(
+        bytes_a.len(), bytes_b.len(),
+        "the reset-resolved meta must carry the savefile byte-unchanged by the feature (no header growth)"
+    );
+    assert_eq!(bytes_a, bytes_b, "the savefile image is byte-identical across the reset-resolved save/load roundtrip");
+    cleanup(&p12);
+    cleanup(&p13);
+    cleanup(&p11);
+
+    // Sanity: `model` (the t8_rt fixture model) must still be alive here
+    // or the compiler would have dropped it — the drop(model) calls above
+    // only release the earlier fixture clones. (No assertion needed: this
+    // block pins compile-time liveness of the fixture variable semantics.)
+    let _ = model;
+}
+
 

@@ -347,6 +347,9 @@ pub fn run_chat(cfg: &ChatCfg) -> Result<(), String> {
         // decay dose 0.0 = off; a stored meta.l2_wout > 0 stays
         // authoritative through the sentinel injection).
         None,
+        // --reset-rates is train-only (governance rejects it here): chat
+        // keeps the stored-wins precedence on a loaded model.
+        crate::train::NO_RESET,
         cfg.lambda_reg,
         1,
         cfg.window,
