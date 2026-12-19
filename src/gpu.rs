@@ -353,7 +353,9 @@ pub fn f16_unpack_host(word: u32) -> f32 {
 }
 
 /// Dynamic-offset slot stride: STEPDATA holds `batch cur + batch target` u32
-/// (≤ 128 B) and LOSS holds `batch` f32 (≤ 128 B); 256 B satisfies the
+/// words (2·batch ≤ 64 words = ≤ 256 B, EXACTLY full at the MAX_BATCH=32
+/// cap — see the `4·MAX_BATCH ≤ STEP_STRIDE` pin) and LOSS holds `batch`
+/// f32 (≤ 128 B); 256 B satisfies the
 /// dynamic-offset alignment for storage AND uniform bindings, so one offset
 /// `t * 256` serves both dynamic entries.
 pub const STEP_STRIDE: u64 = 256;
@@ -363,8 +365,10 @@ pub const STEP_STRIDE: u64 = 256;
 /// TOPOLOGY-DERIVED, not a fixed constant: `encode_step` multiplies the
 /// per-step dynamic offset by it, `Buffers::new` derives the whole buffer
 /// size from it and `dyn_row_buf(21, …)` bounds the binding window with it
-/// — all three must agree on the same value. Host mirror of the WGSL
-/// `noise_row_stride()` helper (same round-up arithmetic); e.g. 2048
+/// — all three must agree on the same value. HOST-SIDE ONLY: WGSL never
+/// computes the stride (there is no shader-side `noise_row_stride()` —
+/// integrate reads the bound one-row window row-relatively), the host
+/// must both pad rows to it and slide the window by it; e.g. 2048
 /// hidden ⇒ `8192` (= 32 × 256), 8 hidden ⇒ `256` (rounded up from 32).
 /// [`NOISE_ROWS`] rows at this stride = the whole payload allocation.
 pub fn noise_row_stride(hidden_total: u32) -> u64 {
@@ -1407,10 +1411,20 @@ pub struct Engine {
     noise_seed: u64,
     /// P7 B2: the ENGINE-LEVEL window ordinal (0-based) — advanced once per
     /// `encode_window` call (= once per dispatched window; train.rs's own
-    /// in-training reset schedule counts the same windows). Keys the
-    /// per-window noise substream, so window w's payload is a pure function
-    /// of (seed, w) and a `--state`-resumed run reproduces each window's
-    /// payload exactly (the cursor may reset, the ordinal continues).
+    /// in-training reset schedule counts the same windows only at
+    /// `--steps-per-byte 1` — at K > 1 a train window is split into
+    /// ceil(T / bytes_per_call) engine calls, each with its own ordinal
+    /// and substream). Keys the
+    /// per-window noise substream, so window w's payload is a pure
+    /// function of (seed, w). The ordinal is ENGINE-RUNTIME state: it
+    /// restarts at 0 on every engine build — including a cross-process
+    /// `--load` resume (the savefile deliberately does not persist it) —
+    /// so a resumed `--noise-std > 0` run replays payloads w = 0.. from
+    /// the resume point rather than continuing the original run's
+    /// sequence. Payloads are i.i.d. per window, so this affects only
+    /// which perturbations play when, never results' validity; only an
+    /// in-process cursor restart (train.rs's in-training resets, same
+    /// engine) continues the ordinal.
     noise_window_index: u64,
     /// P7 B3: whether the learnable hidden bias (IBIAS) is LEARNED on learn
     /// windows (`--learn-bias on`, train only). The IBIAS buffer always

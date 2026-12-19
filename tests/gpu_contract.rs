@@ -190,6 +190,18 @@ fn shader_source_drift_guard() {
         (gpu::MAX_BATCH as i64) * gpu::DEW_I_CLAMP < (1i64 << 31),
         "A.2.1 overflow proof broken: MAX_BATCH * DEW_I_CLAMP must stay < 2^31"
     );
+    // STEPDATA slot headroom pin: a batch-b step's STEPDATA slot holds
+    // 2·batch u32 words (cur + target), so at the MAX_BATCH cap the 256 B
+    // slot (64 words) is EXACTLY full — zero headroom. Raising MAX_BATCH
+    // beyond 32 silently breaks LOSS (needs 64 B) + STEPDATA decoding at
+    // the 256 B dynamic-offset alignment (robust-degrade OOB reads, no
+    // validation error), so the caps may not drift apart.
+    assert_eq!(gpu::STEP_STRIDE, 256);
+    assert!(
+        4 * (gpu::MAX_BATCH as u64) <= gpu::STEP_STRIDE,
+        "STEPDATA slot pin broken: 4·MAX_BATCH must stay ≤ STEP_STRIDE \
+         (2·batch u32 words must fit the 256 B slot)"
+    );
     // ... and the host mirror of the quantizer must round 2^-10-grid values
     // EXACTLY (the T14 fixture's contract) and stay inside the i32 clamp.
     for k in -8192i32..=8192i32 {
@@ -1137,6 +1149,13 @@ fn t14_zero_outputs(rig: &T14Rig, syn: usize, osyn: usize, n_out: usize, batch: 
         .write_buffer(&rig.epsa, 0, bytemuck::cast_slice(&epsa_zeros));
 }
 
+/// COVERAGE NOTE: this per-kernel rig binds only the dynamic-offset
+/// bindings it needs (LOSS 2, STEPDATA 3, ADAMC 24 — NOISE 21 omitted,
+/// legal because no reduce kernel reads NOISE) and therefore exercises
+/// NONE of the NOISE one-row-window machinery (binding 21 dynamic
+/// offsets, `noise_row_stride`, `dyn_row_buf`, the `t % NOISE_ROWS`
+/// offset wrap). The NOISE row-grid contract is pinned END-TO-END only,
+/// by `t18b_noise_row_grid_layout` below.
 #[test]
 fn t14_reduce_kernels_batch_mean_on_gpu() {
     let _g = gpu_lock("t14");

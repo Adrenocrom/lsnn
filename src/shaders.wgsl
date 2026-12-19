@@ -618,8 +618,8 @@ fn deliver(@builtin(global_invocation_id) gid: vec3<u32>) {
 /// LIF/ALIF integration including subtractive reset, tentative pseudo-
 /// derivative (respecting the PRE-step refractory state) and rate EMA.
 /// One per (layer, batch-row) lane of the P1 membrane update (the ONLY P7 B2
-/// shader change): `v0 = alpha·v + CUR + NOISE[t·n_hidden_total + j]` — the
-/// per-window Gaussian noise current rides the exact line where accumulated
+/// shader change): `v0 = alpha·v + CUR + noise` — the per-window Gaussian
+/// noise current rides the exact line where accumulated
 /// input current enters the state update, so the DELIVERED current (a
 /// one-hot byte kick through W_in and z^{t-1} kicks through W_rec) is
 /// perturbed BEFORE the threshold/reset/psi math consumes it. Never reads
@@ -886,8 +886,9 @@ fn decode_block(s: u32) -> BlockSel {
 /// deterministic). Runs BEFORE `traces` so NEUR.x1 is still x1^{t-1}.
 ///
 /// A.2.2 PAIR VECTORIZATION: one lane owns one EPSAP word — synapse pair
-/// (s0, s0+1), s0 = mstart + 2·(g / P.batch) (mstart = block-1 w_off =
-/// layer0·layer0 is even, so s0 is always even), b = g % P.batch. Both
+/// (s0, s0+1), s0 = mstart + 2·(g / P.batch) (mstart = the Input block's
+/// w_off = layer0·input and `validate()` pins input = 256, so mstart is
+/// always even and s0 is always even), b = g % P.batch. Both
 /// halves run the SAME block-scan/decode (via decode_block, fixed order)
 /// and the SAME per-half recurrence in f32; a single packed store writes
 /// the word, so the host-side pair-word contract (one lane = one word) is

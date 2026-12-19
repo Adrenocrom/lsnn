@@ -1436,7 +1436,14 @@ pub mod json {
 
         pub fn as_u64(&self) -> Result<u64, String> {
             match self {
-                Json::Num(v) if v.is_finite() && *v >= 0.0 && v.fract() == 0.0 && *v <= u64::MAX as f64 => {
+                // `v <= u64::MAX as f64` admits values between 2^63 and 2^64
+                // that f64 rounds UP to exactly 2^64 — `as u64` would then
+                // silently saturate; require the f64 to round-trip
+                // (`v as u64 as f64 == v`) so only exactly-representable
+                // integers are accepted, everything else is a loud error.
+                Json::Num(v) if v.is_finite() && *v >= 0.0 && v.fract() == 0.0
+                    && *v <= u64::MAX as f64 && *v as u64 as f64 == *v =>
+                {
                     Ok(*v as u64)
                 }
                 other => Err(format!("expected non-negative integer, got {}", other.tn())),

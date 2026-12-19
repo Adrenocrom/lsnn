@@ -111,10 +111,11 @@ accepted set is a usage error, exit 2):
   --autosave-k N         autosave every N windows (train) / N learned lines
                          (run) / N learned turns (chat)
                          (default 0 = off; train, run, chat)
-  --burn-in B            NO_TARGET-mask the first min(B, T) STEPS of reset
-                         windows (loss/gradient stay 0; bytes still feed the
-                         engine) (default 0 = off; B without --reset-every is
-                         an accepted no-op) (train only)
+  --burn-in B            NO_TARGET-mask the first min(B, T) BYTE GROUPS of
+                         reset windows (the reset window itself; loss/gradient
+                         stay 0; bytes still feed the engine) (default 0 = off;
+                         B without --reset-every is an accepted no-op)
+                         (train only)
   --reset-every K        randomized in-training state RESET every K windows
                          (K >= 1; each reset clears the network state and
                          re-baselines the drift) (train only)
@@ -680,9 +681,10 @@ struct Flags {
     /// written to / read from the model file. Default ON: a reload that
     /// drops the state is a cold boot, which regresses training.
     state_runtime: bool,
-    /// P7 `--burn-in B` (train): NO_TARGET-mask the first `min(B, T)` steps
-    /// of reset windows (windows that follow an in-training state reset).
-    /// Default 0 = no masking.
+    /// P7 `--burn-in B` (train): NO_TARGET-mask the first `min(B, T)` BYTE
+    /// GROUPS of reset windows (the reset window itself — burn-in never
+    /// spans windows; each byte group is one scored step at
+    /// `--steps-per-byte 1`). Default 0 = no masking.
     burn_in: u32,
     /// P7 `--reset-every K` (train): reset the engine state every K
     /// windows. Default None = never reset.

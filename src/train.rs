@@ -347,13 +347,23 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
                 "bias: I_bias always applied ({}; learn gate --learn-bias)",
                 if cfg.learn_bias { "learning on" } else { "learning off" }
             ),
-            // --init-wout: the fresh-readout init mode (the flag is never
-            // persisted in the model — the banner is the honest per-run
-            // statement of the fresh init, exactly like the noise/bias
-            // lines; gauss = the default seeded WOUT draw).
+            // --init-wout: the fresh-readout init mode. The flag rides the
+            // FRESH-BUILD branch only — a `--load`ed model keeps its file's
+            // WOUT (`wout_init` is discarded on the load arm) — so the
+            // banner is the honest per-run statement: on the load path it
+            // says `none` instead of echoing a mode that never applied
+            // (the same not-lying standard `--reset-rates` governance set).
+            // On the fresh path: gauss = the default seeded WOUT draw.
             format!(
-                "init-wout: {} (fresh-model readout init; gauss|zero|small)",
-                cfg.init_wout.as_str()
+                "init-wout: {}",
+                if cfg.load.is_some() {
+                    "none (load keeps the file's WOUT)".to_string()
+                } else {
+                    format!(
+                        "{} (fresh-model readout init; gauss|zero|small)",
+                        cfg.init_wout.as_str()
+                    )
+                }
             ),
             // Part 2 (2.3): the steps-per-byte schedule line (the flag is
             // never persisted in the model — the banner is the honest
@@ -780,7 +790,8 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
         let mut hits: usize = 0;
         // Slots counted ONCE for this window's per-window loss/acc: all
         // T*B in the flat path, the unique corpus positions in dedup mode.
-        // P7: burn-in slots count NOWHERE — a masked step contributes loss
+        // P7: burn-in slots count NOWHERE — a masked BYTE GROUP contributes
+        // loss
         // 0 / no hits by construction; counting its (always-missing)
         // targets would drag acc/loss toward meaningless "0 hits, 0 loss"
         // entries. The burn-in steps still advanced the ring + the state.
