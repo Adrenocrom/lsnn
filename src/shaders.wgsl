@@ -34,9 +34,11 @@
 //               3.2/3.3 OFF ⇒ never written by any kernel — the read-only
 //               era's semantics, one extra buffer the same shape WOUT has)
 //   18 X1IN     rw f32 n_in × batch (persistent input traces)
-//   21 NOISE    ro f32 [window × hidden_total] per-window noise payload
-//               (uploaded per window BEFORE the steps, host-seeded; see the
-//               B2 note above)
+//   21 NOISE    ro f32 [NOISE_ROWS=64 × hidden_total] per-window payload
+//               rows; bound PER STEP through the binding's dynamic offset
+//               (one-row window of noise_row_stride(ht) bytes; integrate
+//               indexes row-relatively — info.x + j); uploaded per window
+//               BEFORE the steps, host-seeded; see the B2 note above
 //   22 IBIAS    rw f32 per hidden neuron (ALWAYS-APPLIED learned bias current
 //               I_bias; saved in savefile section 8 — see the B3 note below)
 //   23 DELBIAS  rw f32 per hidden neuron × batch (per-stream bias gradient)
@@ -68,13 +70,19 @@
 // HOST (gpu.rs) derives a seeded Gaussian current payload [window ×
 // hidden_total] from SplitMix64 (salt(seed, SALT_NOISE) further salted with
 // window_index) and uploads it into binding 21 via set_window_noise before
-// the window's steps dispatch. Row t carries the noise-current sample for
-// every hidden neuron at step t (t = the dispatch's dynamic-offset STEPDATA
-// slot index), so with B > 1 stream b reuses row t's sample — one noise
-// field per STEP (per (t, neuron)), batch streams share it. The kernel add
-// is BELOW; the zero path is exact: gpu.rs uploads all zeros (the bit
-// pattern) for --noise-std 0, and `v0 + 0.0` is the identity for every
-// finite membrane value, so legacy runs are bit-identical. A non-uploaded
+// the window's steps dispatch. Row s carries the noise-current sample for
+// every hidden neuron at SLOT s = step s for steps ≤ 64 (rows beyond 64
+// wrap: step t reads row t % NOISE_ROWS = 64, keyed by the host-side % in
+// encode_step's dynamic offset), so with B > 1 stream b reuses row t's
+// sample — one noise field per STEP (per (t, neuron)), batch streams share
+// it. The kernel add is BELOW; the zero path is exact: gpu.rs uploads all
+// zeros (the bit pattern) for --noise-std 0, and `v0 + 0.0` is the identity
+// for every finite membrane value, so legacy runs are bit-identical. Historical
+// bug fixed here: the pre-fix kernel keyed rows by the flat lane
+// (lane0(gid)) under a plain whole-buffer binding — every lane aliased/OOB-
+// read one row (returning 0), silently inert only while the payload was all
+// zeros; the dynamic-offset row binding + row-relative read restore the
+// per-step keying. A non-uploaded
 // buffer would read uninitialized storage, so gpu.rs ALWAYS uploads
 // (all-zeros by construction) — there is no unbound noise path at runtime.
 //
@@ -431,14 +439,17 @@ struct Neur {
 @group(0) @binding(20) var<storage, read> HTBL: array<vec4u>;
 
 // P7 B2 state noise (--noise-std): the per-window Gaussian current payload is
-// uploaded by the HOST (gpu.rs) per window; row `t` of the array holds one
-// noise value per hidden neuron for step `t` (one noise field per STEP,
-// batch streams share it). `integrate` adds NOISE[t*n_hidden_total + j] into
-// the membrane input current, perturbing the DYNAMICS on every step —
-// including the NO_TARGET (burn-in) and frozen learn-false steps and
-// INDEPENDENT of target masking (ideas.md: the perturbation must hit the
-// state update, not the loss math — host_outputs stays verbatim). The
-// zero path is bit-exact: v0 + 0.0 is the IEEE identity for finite v0.
+// uploaded by the HOST (gpu.rs) per window; the binding's per-step dynamic
+// offset (a one-row window of noise_row_stride(ht) bytes, offset
+// (t % NOISE_ROWS) * noise_row_stride(ht)) selects step `t`'s row (one noise
+// field per STEP, batch streams share it). `integrate` adds NOISE[info.x + j]
+// (row-relative) into the membrane input current, perturbing the DYNAMICS on
+// every step — including the NO_TARGET (burn-in) and frozen learn-false steps
+// and INDEPENDENT of target masking (ideas.md: the perturbation must hit the
+// state update, not the loss math — host_outputs stays verbatim). The zero
+// path is bit-exact: v0 + 0.0 is the IEEE identity for finite v0; the buffer
+// always holds NOISE_ROWS = 64 uploaded rows, refreshed by set_window_noise
+// every call (set-window noise, never uninitialized).
 @group(0) @binding(21) var<storage, read> NOISE: array<f32>;
 
 // P7 B3 learnable hidden bias (--learn-bias): IBIAS is a learned PARAMETER
@@ -628,9 +639,12 @@ fn integrate(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let b = gid.y;
-    // P7 B2: the dynamic-offset slot index (the same decode STEPDATA uses
-    // — see lane0/encode_step); keys the NOISE payload row.
-    let t = lane0(gid);
+    // P7 B2: the STEP coordinate arrives through the binding-21 dynamic
+    // offset (encode_step supplies (t % NOISE_ROWS) * noise_row_stride(ht)):
+    // the bound window IS the current step's noise row, so the kernel only
+    // indexes WITHIN the row — row-relative over the hidden span, exactly
+    // the `info.x + j` term (see lane0/encode_step for the LOSS/STEPDATA
+    // per-slot pattern this rides alongside).
     let par = LAYPAR[layer];
     let alpha = par.x;
     let rho = par.y;
@@ -640,11 +654,12 @@ fn integrate(@builtin(global_invocation_id) gid: vec3<u32>) {
     let neu = NEUR[idx];
     let beta = BETA[info.x + j];
     let a_old = neu.a;
-    // P7 B2: NOISE row t (t = this step's dynamic-offset slot index = the
-    // STEPDATA slot order) is uploaded per window by the host (never
-    // uninitialized — see the binding-21 header note). Bit-exact zero path:
+    // P7 B2: the bound NOISE row (the row the dynamic offset selects —
+    // step t's payload, uploaded per window by the host, never
+    // uninitialized: the buffer holds NOISE_ROWS = 64 rows and
+    // set_window_noise refreshes them every call). Bit-exact zero path:
     // `+ 0.0` is the identity for every finite value.
-    let noise = NOISE[t * P.n_hidden_total + info.x + j];
+    let noise = NOISE[info.x + j];
     // P7 B3 (learnable hidden bias I_bias, owner-commented line): the bias
     // current is added AFTER the noise term, so the per-step membrane input
     // is v0 = alpha·v + CUR + noise + IBIAS[j]. The +0.0 f32 identity makes
@@ -1021,8 +1036,12 @@ fn update_out(@builtin(global_invocation_id) gid: vec3<u32>) {
 /// comment); the bias rides the SAME legitimate path (IBIAS floats like
 /// hidden W on masked steps — see the T19 masked-window contract).
 ///
-/// Mirrors update_input/update_eprop one lane per (j, b):
-/// DELBIAS[b * n_hidden_total + j] = LJ[b * n_hidden_total + j] * ψ_j.
+/// One lane per (j, b) as in update_input/update_eprop: the flat lane decodes
+/// BATCH-MAJOR, g = b*n_hidden_total + j — the same batch-major layout LJ,
+/// NEUR and DELBIAS all use — and writes
+///     DELBIAS[b * n_hidden_total + j] = LJ[b * n_hidden_total + j] * ψ_j.
+/// Fixed layout bug: the historical decode `j = g / P.batch` was j-MAJOR, so
+/// the LJ/ψ pairing was scrambled at B > 1 (identity at B = 1).
 @compute @workgroup_size(64)
 fn update_ibias(@builtin(global_invocation_id) gid: vec3<u32>) {
     let g = lane0(gid);
@@ -1030,10 +1049,11 @@ fn update_ibias(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (g >= n) {
         return;
     }
-    let j = g / P.batch;
-    let b = g % P.batch;
+    // Batch-major decode (mirrors LJ/NEUR/DELBIAS): g = b*n_hidden_total + j.
+    let b = g / P.n_hidden_total;
+    let j = g % P.n_hidden_total;
     let psi = NEUR[state(j, b)].psi;
-    DELBIAS[g] = LJ[g] * psi;
+    DELBIAS[b * P.n_hidden_total + j] = LJ[b * P.n_hidden_total + j] * psi;
 }
 
 // ------------------------------------------------------------ P7: spike traces
@@ -1240,13 +1260,22 @@ fn reduce_bias(@builtin(global_invocation_id) gid: vec3<u32>) {
 /// ⇒ bit-reproducible; η_window = P.eta is already divided by the window
 /// length host-side in params_of, and the divide-by-f32(P.batch) of
 /// reduce_apply keeps effective LR independent of --batch).
+///
+/// Lane contract: ONE lane per hidden neuron j (`j = lane0(gid)`, guard
+/// `j >= n_hidden_total`; dispatched via the engine's dispatch_flat_1d with
+/// exactly `hidden_total` lanes, like reduce_bias/loss_delta — the batch is
+/// folded into the fixed inner loop, so the update applies exactly once per
+/// neuron). Over-dispatch bug fixed: the kernel was historically launched
+/// ht×batch lanes (the old update_ibias lane shape, decode `j = g/P.batch`),
+/// so B lanes per neuron raced the same IBIAS/Adam-moment read-modify-writes
+/// and the update applied up to B× nondeterministically at B > 1 (exactly
+/// one owner at B = 1).
 @compute @workgroup_size(64)
 fn reduce_ibias(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let g = lane0(gid);
-    if (g >= P.n_hidden_total * P.batch) {
+    let j = lane0(gid);
+    if (j >= P.n_hidden_total) {
         return;
     }
-    let j = g / P.batch;
     var sum = 0.0;
     for (var b = 0u; b < P.batch; b = b + 1u) {
         sum = sum + DELBIAS[b * P.n_hidden_total + j];

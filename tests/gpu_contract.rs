@@ -2409,12 +2409,16 @@ fn t16_full_state_roundtrip_is_a_warm_start() {
 //
 // Pins the plan.md P7 B1 GPU contract end-to-end on the production Engine
 // (mirrors the t11 harness shape: tiny net, abcabc-style rotation ring,
-// train.rs's window walk, learn=true everywhere).
+// train.rs's window walk, learn=true everywhere). M2: the rig pairs the
+// reset AND the MaskedLearn prefix on the SAME window index (train.rs's
+// fixed contract — verified bitwise against production run_train by T28
+// (A2)).
 //
 //   (i)     every loss of both runs is finite;
 //   (ii)    per-step losses of the NO_TARGET (masked) prefix steps are
-//           EXACTLY 0.0 — the kernel's no-target branch — while the real
-//           steps' losses are >= 0; verified through run_burnin_window's
+//           EXACTLY 0.0 — the kernel's no-target branch — while the masked
+//           tiles' losses stay exactly 0.0 and the scored tiles' losses
+//           are >= 0; verified through run_burnin_window's
 //           WindowOut.losses (the host takes the GPU LOSS column verbatim
 //           for masked steps and the target-recompute for real steps);
 //   (iii)   weights MOVE across the training run (learning happened), and
@@ -2471,7 +2475,8 @@ fn t17_train(
         }
     }
     for i in 0..12u64 {
-        if reset_at.binary_search(&i).is_ok() {
+        let reset_here = reset_at.binary_search(&i).is_ok();
+        if reset_here {
             // The re-baseline ORDER (plan.md GPU layout): reset_state()
             // FIRST, then the drift baseline readback, then the window.
             e.reset_state();
@@ -2487,11 +2492,13 @@ fn t17_train(
             }
         }
         pos0 += (t * b) as usize;
-        let masked = if i > 0 && reset_at.binary_search(&(i - 1)).is_ok() {
-            burn
-        } else {
-            0
-        };
+        // M2 pairing fix (train.rs): the MaskedLearn(burn-in) prefix and the
+        // reset share the SAME window index i — the clear runs at the top of
+        // iteration i and window i (the SAME window) receives the masked
+        // prefix. (The pre-fix rig masked window i−1 of the reset, so the
+        // reset window trained fully-scored cold; pinned same-index by the
+        // T28 (A2) bit-identity between this rig and production run_train.)
+        let masked = if reset_here { burn } else { 0 };
         let out = if masked > 0 {
             e.run_burnin_window(&bytes, Some(&targets), true, masked)?
         } else {
@@ -2508,9 +2515,9 @@ fn t17_train(
 fn t17_burnin_masking_and_resets() {
     let _g = gpu_lock("t17");
     // Three run configurations over the same tiny fixture:
-    //   * (4, Some(1)): every window after the first is a reset window —
-    //     fully masked (burn = 4 == T), so windows 1..11 must report ONLY
-    //     exact-0.0 losses (the NO_TARGET pin) while window 0 is real;
+    //   * (4, Some(1)): EVERY window is a reset window (schedule = all
+    //     indices) — fully masked (burn = 4 == T), so windows 0..11 must
+    //     report ONLY exact-0.0 losses (the NO_TARGET pin);
     //   * (0, Some(1)): resets WITHOUT masking — the same windows score
     //     real (>= 0) losses, proving the reset alone does not zero the
     //     loss column (the MASK does);
@@ -2527,27 +2534,23 @@ fn t17_burnin_masking_and_resets() {
         }
     };
     // (i)+(ii) masked-step losses are exactly 0.0 and real losses >= 0.
-    // reset_every = Some(1) makes EVERY window after the first a reset
-    // window: window 1..11 (0-based index) are masked with burn = 4 == T.
+    // reset_every = Some(1) yields schedule = [0..11]: EVERY window is a
+    // reset window AND carries the MaskedLearn prefix on the SAME index
+    // (the M2 pairing contract) with burn = 4 == T ⇒ all 12 window tiles
+    // are exactly-0.0 masked losses (a fully masked engine call takes the
+    // NO_TARGET branch on every step). This also exercises the pre-fix
+    // shape's previously UNSCORED reset window 0 — the old rig masked it
+    // away (mask on i−1), so window 0's no-target column was never pinned;
+    // the fixed pairing trains (masked) it on the clear-fresh state.
     let Some((_, losses)) = run(4, Some(1)) else { return };
     for (i, w) in losses.iter().enumerate() {
-        // Deterministic expectation from the schedule: window 0 is real
-        // (no reset before it), windows 1.. follow resets ⇒ masked fully.
-        if i == 0 {
-            assert!(
-                w.iter().all(|&l| l.is_finite() && l >= 0.0),
-                "T17 (ii): real window 0 losses must be finite >= 0: {w:?}"
-            );
-            assert!(
-                w.iter().any(|&l| l > 0.0),
-                "T17 (ii): window 0 has real targets — at least one loss > 0"
-            );
-        } else {
-            assert!(
-                w.iter().all(|&l| l == 0.0),
-                "T17 (ii): masked window {i} step loss must be exactly 0.0 (NO_TARGET), got {w:?}"
-            );
-        }
+        // Deterministic expectation from the M2 schedule: every window
+        // 0..11 is a fully-masked reset window (engine-side min(B, T)
+        // == 4 == T ⇒ no scored step remains anywhere in the run).
+        assert!(
+            w.iter().all(|&l| l == 0.0),
+            "T17 (ii): fully-masked reset window {i} step loss must be exactly 0.0 (NO_TARGET), got {w:?}"
+        );
     }
     // ... and the SAME run with burn = 0 produces real (>= 0) losses on the
     // reset windows instead of exact zeros (the mask, not the reset, zeroes
@@ -2773,6 +2776,41 @@ fn t19_train(learn_bias: bool, windows: u64) -> Result<Model, GpuError> {
     e.read_model()
 }
 
+/// T41 variant of [`t19_train`]: an INDEPENDENT model seed (every seed ⇒ a
+/// different deterministic init — new_random's weights/wout/bias/fb streams
+/// diverge by salt, so a changed seed changes the whole random start) and a
+/// WINDOW-COUNT parameter, otherwise identical construction to the T19 rig.
+fn t19_train_seed(learn_bias: bool, windows: u64, seed: u64) -> Result<Model, GpuError> {
+    let topo = Topology::from_hidden(&[3, 6, 3], NeuronParams::default()).unwrap();
+    let model = Model::new_random(topo, seed, t19_meta());
+    let Some(mut e) = from_result(Engine::from_model(
+        model, 2, 4, 0.0, 0x_F00D, learn_bias,
+    )) else {
+        return Err(GpuError::NoAdapter("T41 engine unavailable".to_string()));
+    };
+    let corpus = t19_corpus();
+    let (t, b) = (4usize, 2usize);
+    let mut pos0: usize = 0;
+    for _ in 0..windows {
+        let base = pos0 % corpus.len();
+        let mut bytes = vec![0u8; t * b];
+        let mut targets = vec![0u8; t * b];
+        for tt in 0..t {
+            for bb in 0..b {
+                bytes[tt * b + bb] = corpus[(base + bb + tt * b) % corpus.len()];
+                targets[tt * b + bb] = corpus[(base + bb + (tt + 1) * b) % corpus.len()];
+            }
+        }
+        pos0 += (t * b) as usize;
+        let out = e.run_window(&bytes, Some(&targets), true)?;
+        assert!(
+            out.losses.iter().all(|&l| l.is_finite()),
+            "T41: all losses must stay finite"
+        );
+    }
+    e.read_model()
+}
+
 #[test]
 fn t19_learnable_hidden_bias() {
     let _g = gpu_lock("t19");
@@ -2894,6 +2932,10 @@ fn t19_learnable_hidden_bias() {
     //            LJ = 0·δ-path + λ·(rate − r_target) on masked steps, so
     //            the regularizer DOES touch DELW there — the bias floats
     //            the same way; only a rate exactly at r_target freezes it).
+    //            (T17 (v)'s identical DELTA-cold masked pin now lives in
+    //            T17 (A1) at min(B, T) = 4: the M2 pairing fix made every
+    //            reset window self-masked while the schedule (reset_at =
+    //            every window) also self-restarts each of them.)
     {
         let topo = Topology::from_hidden(&[3, 6, 3], NeuronParams::default()).unwrap();
         let model = Model::new_random(topo, 0xB17, t19_meta());
@@ -3057,6 +3099,195 @@ fn t19_learnable_hidden_bias() {
          bit-exact + v3 fixture loads zeros)"
     );
 }
+
+// ---- T41: batch-2 learn-bias IBIAS determinism + DELBIAS layout pin --------
+//
+// WHY batch-major + one-owner matters at B > 1 (the noise-on-batch-16
+// output2 class): at B = 1 the historical update_ibias decode `j = g /
+// P.batch` and the fixed batch-major decode `b = g / n_hidden_total,
+// j = g % n_hidden_total` coincide — the layout bug was INVISIBLE at B = 1.
+// At B ≥ 2 the flat lanes must map like LJ/NEUR/DELBIAS (batch-major:
+// DELBIAS[b·n_hidden_total + j] = LJ[b·n_hidden_total + j] · ψ_j, LJ and ψ
+// batch-major too), else update's gradient rows are SCRAMBLED across rows.
+// And the reduce must be ONE lane per hidden neuron (j-folding into the
+// batch loop, exactly ht dispatch lanes — gpu.rs's dispatch_flat_1d(ht)),
+// else the B per-row contributions race the SAME IBIAS/Adam-moment read-
+// modify-write and the update applies up to B× nondeterministically. Both
+// shapes are pinned here on the t19 rig at B = 2:
+//
+//   (c)-(1) three twin pairs (seed 0xF00D_0001/0002/0003) of 2-window
+//       batch-2 learn-bias walks run on SEPARATE fresh engines — the final
+//       learned W set AND the IBIAS readback must be BIT-IDENTICAL within
+//       each pair (the racy-old-code hazard: an update not applied exactly
+//       once per neuron per window would differ between the runs even
+//       under the shared mutex + fixed-order command stream, and the IBIAS
+//       values would carry a B-duplicated, run-dependent size);
+//   (c)-(3) each seeded twin pair's IBIAS must MOVE OFF ZERO (fresh-model
+//       IBIAS is all zeros) with an L1 far above round-off, proving the
+//       pair-identity arms are non-vacuous — the batch-major DELBIAS
+//       layout's LJ·ψ gradient is genuinely live in the trajectory;
+//   (c)-(2) the learned W set of each seeded pair is at least one bit off
+//       its init (the walks really learn);
+//   (d) the 12-window B = 2 learn-bias pair on the file's t19_train shape
+//       reasserts pair-identity + IBIAS-moves on a longer schedule.
+//
+// Determinism note: the GPU command stream stays fixed-order (no atomics;
+// the reduce loop folds the batch ascending-b, like reduce_apply), and
+// every run below shares the process mutex + the machine's default adapter,
+// so the comparisons are bitwise-stable (the same bitwise-stable reasoning
+// T17/T18/T19 use).
+
+/// T41 helper: learned-bits snapshot — learned weights + biases in bits
+/// (`weights` + `wout` + readout `bias`), and the IBIAS readback in bits
+/// (the hidden-bias family the batch-major DELBIAS path learns at B > 1).
+fn t41_w_and_i_bits(m: &Model) -> (Vec<u32>, Vec<u32>) {
+    let w = m
+        .weights
+        .iter()
+        .chain(m.wout.iter())
+        .chain(m.bias.iter())
+        .map(|f| f.to_bits())
+        .collect();
+    let i = m.hbias.iter().map(|f| f.to_bits()).collect();
+    (w, i)
+}
+
+/// T41 helper: the deterministic PRE-WALK init model for `seed` (the same
+/// construction the t19_train_seed twin walks take their Engine from —
+/// `Model::new_random(topo, seed, t19_meta())`, bit-identical by the
+/// SplitMix64 salt-stream determinism T17/T18/T19 rely on).
+fn init_for(seed: u64) -> Model {
+    let topo = Topology::from_hidden(&[3, 6, 3], NeuronParams::default()).unwrap();
+    Model::new_random(topo, seed, t19_meta())
+}
+
+#[test]
+fn t41_batch2_learn_bias_ibias_determinism() {
+    let _g = gpu_lock("t41");
+    // (c)-(1)/(c)-(2)/(c)-(3) on three INDEPENDENTLY SEEDED separate twin
+    // walks at B = 2 (three different seeds ⇒ three different inits, each
+    // pair of two SEPARATE engine runs over the SAME 2-window schedule).
+    // Any exactly-once-per-neuron-per-window reduction hazard (or a
+    // batch-major layout scramble that reaches the applied IBIAS) breaks
+    // the pair's bitwise identity; the fixed batch-major + single-owner
+    // path pins it.
+    let walk = |seed: u64| -> Option<(Model, Model, Model)> {
+        let a = match t19_train_seed(true, 2, seed) {
+            Ok(m) => m,
+            Err(GpuError::NoAdapter(s)) => {
+                skip(&GpuError::NoAdapter(s));
+                return None;
+            }
+            Err(e) => panic!("T41 walk A (seed {seed:#x}): {e:?}"),
+        };
+        let b = match t19_train_seed(true, 2, seed) {
+            Ok(m) => m,
+            Err(GpuError::NoAdapter(s)) => {
+                skip(&GpuError::NoAdapter(s));
+                return None;
+            }
+            Err(e) => panic!("T41 walk B (seed {seed:#x}): {e:?}"),
+        };
+        Some((a, b, init_for(seed)))
+    };
+    for seed in [0x_F00D_0001u64, 0x_F00D_0002u64, 0x_F00D_0003u64] {
+        let Some((a, b, init)) = walk(seed) else {
+            eprintln!("T41 ok (skipped at seed {seed:#x}: no adapter — prior arms already pinned)");
+            return;
+        };
+        let (wa, ia) = t41_w_and_i_bits(&a);
+        let (wb, ib) = t41_w_and_i_bits(&b);
+        let (winit, _) = t41_w_and_i_bits(&init);
+        // (c)-(1) BIT-IDENTITY of the separated twin walks, in the learned
+        // W set (W + WOUT + readout bias) AND in the IBIAS readback.
+        assert_eq!(
+            wa, wb,
+            "T41 (c)-(1): seed {seed:#x} learned W (weights+wout+bias) must be \
+             bit-identical between the separated twin walks"
+        );
+        assert_eq!(
+            ia, ib,
+            "T41 (c)-(1): seed {seed:#x} IBIAS must be bit-identical between the \
+             separated twin walks (the update applied exactly ONCE per neuron \
+             per window — the racy old reduction hazard)"
+        );
+        // (c)-(3) fixture premise + the IBIAS MOVES-OFF-ZERO pin: a fresh
+        // model's IBIAS is all zeros and the 2-window batch-2 walk must move
+        // it away by a real learn-signal amount (far above round-off).
+        // (The nonzero pin alone cannot REJECT a B ≥ 2 layout scrambling —
+        // a scrambled DELBIAS would still be nonzero — so the layout pin is
+        // the twin-pair BIT-IDENTITY above plus reduce_ibias's host-vs-
+        // batch-mean arithmetic already covered by the T14 batch-mean pin
+        // and T19 (i); this arm proves the pair pins are NON-VACUOUS: the
+        // IBIAS family is genuinely live in the trajectory.)
+        assert!(
+            init.hbias.iter().all(|&x| x == 0.0),
+            "T41 fixture premise: the pre-walk IBIAS is all zeros (seed {seed:#x})"
+        );
+        let moved = ia
+            .iter()
+            .map(|&y| f32::from_bits(y).abs())
+            .sum::<f32>();
+        assert!(
+            moved > 1e-6,
+            "T41 (c)-(3): the batch-2 window walk must MOVE IBIAS off zero \
+             (seed {seed:#x}, L1 = {moved})"
+        );
+        // (c)-(2) the twins really learn (the learned W set is at least one
+        // bit off its init) — the pair identity is not passing on a frozen
+        // engine.
+        assert_ne!(
+            wa, winit,
+            "T41 (c)-(2): the twin walk left the learned W at its init (seed {seed:#x})"
+        );
+        eprintln!("T41 (seed {seed:#x}): IBIAS L1 move {moved:.3e}");
+    }
+    // (d) the 12-window walk re-run (on a SEPARATE engine) at the file's
+    // B = 2 / learn-bias / 0xB17-seed (t19_train verbatim) shape:
+    // bit-identical pair AND IBIAS moved off the fresh-model all-zero
+    // IBIAS. Two SEPARATE runs = the exact exactly-once-per-neuron-per-window
+    // reduction hazard the fix closed (the racy old code would differ
+    // between runs even under the shared mutex: a B-fold-duplicated
+    // read-modify-write applied per batch row is nondeterministic at B ≥ 2
+    // unless ONE lane owns each neuron's update — the reduce's batch-fold
+    // is the owner).
+    let (m_on, m_on2) =
+        match (t19_train(true, 12), t19_train(true, 12)) {
+            (Ok(m1), Ok(m2)) => (m1, m2),
+            (Err(GpuError::NoAdapter(s)), _) | (_, Err(GpuError::NoAdapter(s))) => {
+                skip(&GpuError::NoAdapter(s));
+                eprintln!("T41 ok (skipped on adapter absence; all above pinned)");
+                return;
+            }
+            (Err(e), _) | (_, Err(e)) => panic!("T41 rig run: {e:?}"),
+        };
+    let init_t19 = init_for(0xB17);
+    let (w_on, i_on) = t41_w_and_i_bits(&m_on);
+    let w_on2 = t41_w_and_i_bits(&m_on2);
+    assert_eq!(
+        w_on, w_on2.0,
+        "T41 (d): the two 12-window batch-2 learn-bias runs must be bit-identical in W"
+    );
+    assert_eq!(
+        i_on, w_on2.1,
+        "T41 (d): the two 12-window batch-2 learn-bias runs must be bit-identical in IBIAS"
+    );
+    assert_ne!(
+        w_on,
+        t41_w_and_i_bits(&init_t19).0,
+        "T41 (d): the 12-window run left learned W at its init (no learning)"
+    );
+    assert!(
+        i_on.iter().any(|&x| x != 0u32),
+        "T41 (d): the 12-window walk's IBIAS stayed at the all-zero init"
+    );
+    eprintln!(
+        "T41 ok (batch-2 learn_bias: 2- + 12-window twin walks bit-identical in W \
+         AND IBIAS; IBIAS moved off zero on all four seeds; the batch-major \
+         DELBIAS layout pins are live)"
+    );
+}
+
 
 // ---- T22: A.2.1 / A.2.2 memory-layout contract tests ----------------------
 //
@@ -3602,6 +3833,192 @@ fn t18_state_noise_seeded_deterministic() {
         "T18 ok (noise runs byte-identical; noise vs zero W differ; losses \
          finite; zero path bit-identical; masked losses == 0.0 with noise \
          flowing and the following window's W movement noise-dependent)"
+    );
+}
+
+// ---- T18b: P7 B2 noise ROW-GRID layout pin (the upload is row-padded) ------
+//
+// T18 pins the noise SEMANTICS (determinism, perturbation, masking) but its
+// step-0-weighted pins are blind to the payload's BYTE LAYOUT: the binding-21
+// grid is addressed by encode_step at dynamic offset
+// `(t % NOISE_ROWS) · noise_row_stride(ht)` — one row every 256-B-aligned
+// ROW STRIDE — so a payload that packs its rows DENSELY (row s's ht samples
+// at f32 offset s·ht, byte s·ht·4) only agrees with the addressing when
+// ht % 64 == 0. The pre-fix build_noise_buffer did exactly that
+// (vec![…; ordinals·ht], queue-written contiguously at byte 0): on the
+// [3,6,3] rig (ht = 12) row s landed at device byte s·48 while
+// encode_step bound row s at byte s·256 — row 0 was written at [0, 48)
+// AND READ in [0, 48) (coincidentally correct ⇒ every step-0-keyed T18
+// assert stays green), but rows 1..3 were WRITTEN at bytes [48, 192) and
+// READ in [256, 448): the kernel saw zero-fill padding for those steps and
+// steps 1..3 ran noise-free — silent, validation-clean, exactly the class
+// of layout drift this pin exists to reject. The fix uploads ROW-PADDED
+// rows (row_f = noise_row_stride/4 f32 per row: ht samples + zero pad), so
+// the single contiguous write at byte 0 lands row s at device byte
+// s·noise_row_stride = the bound slot byte-exactly for EVERY ht.
+//
+// This test reads the WHOLE 64-row grid back through the engine contract
+// helper `read_noise_grid` (raw u32 bits, the read_buf_u32 pattern) and
+// asserts, after ONE 4-step learn window with noise on:
+//   (a)  for every row s in 0..4, the 12 SAMPLE words [s·64, s·64+12) are
+//        NOT all-zero bits (the Gaussian payload actually landed in the
+//        row its step binds — under the fix all four rows carry samples);
+//   (b)  for every row s in 0..4, the PAD words [s·64+12, s·64+64) are
+//        EXACTLY +0.0 bits (the row padding is structurally zero — pad is
+//        never read by the kernel and never sampled);
+//   (c)  for every row s in 4..64 (untouched by a 4-step call), the whole
+//        64-word row is exactly zero bits (the construction zero-fill);
+//   (d)  the noise window's losses are finite; and
+//   (e)  the SAME single window with noise_std = 0.0 moves W DIFFERENTLY —
+//        noise is live on EVERY step, not only step 0 (pre-fix the
+//        dense-vs-stride mismatch silenced steps 1..3's noise, so a
+//        one-window W-delta comparison strengthens (a) against
+//        "step 0 carried all the noise" degenerate layouts).
+//
+// PRE-FIX failure argument (the byte math): payload = min(4, 64) rows × 12
+// f32 = 48 words = 192 B dense, written contiguously at byte 0 — so the
+// device bytes [48, 192) hold rows 1..3's sample data and bytes ≥ 192 are
+// UNTOUCHED zero-fill — while row s is READ at byte (s % 64)·256 ⇒ (a)
+// fails for every s in 1..4 (sample words [s·64, s·64+12) = bytes
+// [s·256, s·256+48) ⊆ the never-written region ≥ 256, all-zero bits) and
+// (b) fails already at row 0 (its pad words [12, 64) = device bytes
+// [48, 256) overlap the written [48, 192): dense rows 1..3's samples spill
+// into the padding). POST-FIX both hold by construction (each row's
+// samples start at word s·row_f, its pad at [s·row_f + ht, (s+1)·row_f)
+// stays zero-fill). [Empirically confirmed: with the dense packing
+// restored, this test panicked at (a)/row 1 exactly as derived.]
+//
+// LOOSENESS RATIONALE (a): the assertion is deliberately "not all zeroes",
+// never exact sample BITS — the Box–Muller path runs through f64 libm
+// ln/cos/sqrt (rng.rs: "deterministic per platform build"), so exact sample
+// bits would couple this LAYOUT pin to libm rounding across builds; the
+// all-zero question is layout-only and bit-exact everywhere. (b)/(c) are
+// exact-bit pins because those words are STRUCTURAL zeros (never sampled,
+// never written by any kernel) — platform-independent by construction.
+// Determinism: no RNG beyond the engine's seeded SplitMix64 stream
+// (noise_seed = 0x_015EED, window_index 0 substream) — every comparison is
+// bit-exact and the fixture is reproducible in isolation.
+#[test]
+fn t18b_noise_row_grid_layout() {
+    let _g = gpu_lock("t18b");
+    // Rig: the T17/T18 tiny net ([3,6,3] ⇒ ht = 12) — the misaligned case.
+    let topo = Topology::from_hidden(&[3, 6, 3], NeuronParams::default()).unwrap();
+    // Layout contract preconditions, computed not assumed: ht = 12 rounds up
+    // to a 256 B row stride = 64 f32 words per row, which differs from the
+    // dense ht·4 = 48 B row width — if either guard fails the rig is no
+    // longer the bug-reproducing misaligned shape and the assertions below
+    // lose their point.
+    let stride = gpu::noise_row_stride(topo.hidden_total() as u32);
+    let row_f = (stride / 4) as usize;
+    assert_eq!(stride, 256, "T18b: ht=12 row stride must round up to 256 B");
+    assert_eq!(row_f, 64, "T18b: row width must be 64 f32 words");
+    assert_ne!(
+        stride,
+        topo.hidden_total() as u64 * 4,
+        "T18b: rig must stay the MISALIGNED shape (stride ≠ ht·4) — \
+         an aligned ht would make this pin vacuous (pre-fix rows already \
+         landed on their slots there)"
+    );
+    let model = Model::new_random(topo.clone(), 0xB17, t19_meta());
+    let Some(mut e) = from_result(Engine::from_model(
+        model.clone(), 2, 4, 0.5, 0x_015EED, false,
+    )) else {
+        return;
+    };
+    // ONE 4-step learn window: batch-major 8 bytes, targets shifted one
+    // window position (t18_train's fill loop, single iteration).
+    let corpus = t17_corpus();
+    let (t, b) = (4usize, 2usize);
+    let mut bytes = vec![0u8; t * b];
+    let mut targets = vec![0u8; t * b];
+    for tt in 0..t {
+        for bb in 0..b {
+            bytes[tt * b + bb] = corpus[bb + tt * b];
+            targets[tt * b + bb] = corpus[bb + (tt + 1) * b];
+        }
+    }
+    let out = e
+        .run_window(&bytes, Some(&targets), true)
+        .unwrap_or_else(|e| panic!("T18b noise window: {e:?}"));
+    // (d) the noise run's losses stay finite.
+    assert!(
+        out.losses.iter().all(|&l| l.is_finite()),
+        "T18b (d): non-finite loss with noise on: {:?}",
+        out.losses
+    );
+    // Whole-grid readback (the payload was uploaded BEFORE the steps
+    // dispatched; nothing rewrites the buffer afterwards).
+    let grid = e
+        .read_noise_grid()
+        .unwrap_or_else(|e| panic!("T18b read_noise_grid: {e:?}"));
+    assert_eq!(
+        grid.len(),
+        64 * row_f,
+        "T18b: grid must be the full 64-row × row_f grid"
+    );
+    // (a) every uploaded row's 12 SAMPLE words carry the Gaussian payload.
+    for s in 0..4usize {
+        assert!(
+            grid[s * row_f..s * row_f + 12].iter().any(|&w| w != 0),
+            "T18b (a): row {s}'s 12 sample words are ALL zero bits — the row's \
+             Gaussian payload did not land at the offset the dynamic offset \
+             binds (dense/row-padded layout drift)"
+        );
+    }
+    // (b) every uploaded row's PAD words stay exactly +0.0 bits.
+    for s in 0..4usize {
+        assert!(
+            grid[s * row_f + 12..(s + 1) * row_f]
+                .iter()
+                .all(|&w| w == 0),
+            "T18b (b): row {s}'s pad words are not exactly +0.0 (0u32) — a \
+             dense-payload drift wrote sample data into the padding"
+        );
+    }
+    // (c) rows beyond min(steps, 64) untouched: whole rows at the zero-fill.
+    for s in 4..64usize {
+        assert!(
+            grid[s * row_f..(s + 1) * row_f].iter().all(|&w| w == 0),
+            "T18b (c): untouched row {s} is not all-zero (the 4-step call \
+             wrote beyond its own min(steps, 64) ordinals?)"
+        );
+    }
+    // (e) control arm: the SAME window with noise OFF moves W differently
+    // (the payload perturbs the dynamics across the steps — noise is live
+    // beyond step 0; a step-0-only-noise layout leaves the one-window W
+    // delta equal to the zero-noise delta here).
+    let Some(mut ez) = from_result(Engine::from_model(
+        model, 2, 4, 0.0, 0x_015EED, false,
+    )) else {
+        return;
+    };
+    let outz = ez
+        .run_window(&bytes, Some(&targets), true)
+        .unwrap_or_else(|e| panic!("T18b control window: {e:?}"));
+    assert!(
+        outz.losses.iter().all(|&l| l.is_finite()),
+        "T18b (e): non-finite loss in the noise-free control arm"
+    );
+    let w_bits = |m: &Model| -> Vec<u32> {
+        m.weights
+            .iter()
+            .chain(m.wout.iter())
+            .chain(m.bias.iter())
+            .map(|f| f.to_bits())
+            .collect()
+    };
+    let wn = w_bits(&e.read_model().unwrap_or_else(|e| panic!("T18b read W(n): {e:?}")));
+    let wz = w_bits(&ez.read_model().unwrap_or_else(|e| panic!("T18b read W(0): {e:?}")));
+    assert_ne!(
+        wn, wz,
+        "T18b (e): one 4-step window's W movement is identical with and \
+         without noise — the per-step noise payload is not live beyond \
+         step 0 (step-0-only-noise degenerate layout)"
+    );
+    eprintln!(
+        "T18b ok (rows 0..3 carry nonzero sample words at word s·64, exact \
+         +0.0 pad in [s·64+12, s·64+64), rows 4..64 untouched zero-fill; \
+         losses finite; noise window's W delta ≠ noise-free delta)"
     );
 }
 

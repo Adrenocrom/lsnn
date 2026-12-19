@@ -61,8 +61,10 @@
 //! * `--burn-in B`: the FIRST `min(B, T)` STEPS of a reset window run as
 //!   NO_TARGET (`Engine::run_burnin_window`): the bytes still feed the
 //!   engine (the ring cursor advances through burn-in), loss contribution
-//!   is 0 and DELTA stays untouched (hence every e-prop gradient is 0),
-//!   while eligibility traces still integrate. The RE-BASELINE ORDER is
+//!   is 0 and DELTA stays untouched (hence every TARGET-ERROR e-prop
+//!   gradient is 0; the rate-regularizer term stays live and the
+//!   eligibility traces still integrate — pinned by T19 (iii)). The
+//!   RE-BASELINE ORDER is
 //!   fixed: reset_state() FIRST, then the fresh `read_model()` drift
 //!   baseline, then the window — documented in plan.md "GPU layout".
 //!   `--burn-in` alone (no `--reset-every`) applies to NO window (there is
@@ -70,10 +72,11 @@
 //!   never error a valid integer (see the flag-governance note below the
 //!   main.rs table).
 //!
-//! Burn-in applies ONLY to the window that immediately follows an
-//! in-training reset; every other window keeps the plain full-target
-//! behaviour, so default flags keep the training trajectory bit-identical
-//! to the pre-P7 engine.
+//! Burn-in applies ONLY to the RESET window itself: the clear runs at the
+//! top of that window's iteration, immediately before the window executes,
+//! so the masked prefix and the reset share the SAME window index; every
+//! other window keeps the plain full-target behaviour, so default flags
+//! keep the training trajectory bit-identical to the pre-P7 engine.
 //!
 //! P7 B4 — READOUT DOMINANCE INSTRUMENTATION (always on, no flag): the
 //! end-of-run summary gains an init-relative drift block answering
@@ -154,13 +157,20 @@ pub struct TrainCfg {
     /// written to the model file and restored from it. Off ⇒ the saved
     /// model carries no state and a reload is a cold boot.
     pub state: bool,
-    /// P7 `--burn-in B`: NO_TARGET-mask the first `min(B, T)` STEPS of the
-    /// window that immediately follows an in-training state reset (0 = no
-    /// masking; B without --reset-every is an accepted no-op — nothing
-    /// resets, so no window is ever a reset window).
+    /// P7 `--burn-in B`: NO_TARGET-mask the first `min(B, T)` BYTE groups
+    /// of the in-training state-reset window itself (the clear runs at the
+    /// top of that window's iteration, so the masked prefix and the reset
+    /// share the SAME window index; 0 = no masking; B without
+    /// --reset-every is an accepted no-op — nothing resets, so no window
+    /// is ever a reset window).
     pub burn_in: u32,
     /// P7 `--reset-every K` (K >= 1): randomized in-training state reset
     /// every K windows (None = never reset — the pre-P7 behaviour).
+    /// `--reset-every 0` is a hard usage ERROR at the flag layer
+    /// (main.rs validate: "--reset-every must be >= 1, got 0" — a K of 0
+    /// would fire every window/never, ill-defined; also a u64 underflow
+    /// in the schedule's `next = k - 1`), NOT a schedule-math case; the
+    /// reject mirrors --reset-jitter's >= 1 discipline (J < K).
     pub reset_every: Option<u32>,
     /// P7 `--reset-jitter J` (J < K): deterministic `SplitMix64` ±J jitter
     /// on the reset interval, drawn from the training rng stream (None = 0).
@@ -385,12 +395,15 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
     // ── P7 B1: the in-training reset + burn-in schedule ─────────────────
     //
     // `reset_at[i]` (a sorted Vec of window indices i, 0-based) holds the
-    // windows AFTER WHICH the engine state is reset — the reset happens
-    // right before window `i+1` runs, so window `i+1` (and only it) is the
-    // BURN-IN-eligible ("reset") window. Intervals are `K ± jitter` with
-    // the jitter drawn per reset from the training rng stream (one
-    // SplitMix64 seeded `salt(seed, SALT_RESET)` draw pair, deterministic
-    // in --seed exactly like the frozen-sampling stream).
+    // window indices i AT WHICH the engine state is cleared — the clear
+    // executes at the top of iteration i, right before window i runs, and
+    // window i itself is the BURN-IN-eligible ("reset") window (its first
+    // `min(B, T)` byte groups are MaskedLearn). Intervals are `K ± jitter`
+    // with the jitter drawn from the training rng stream (one SplitMix64
+    // seeded `salt(seed, SALT_RESET)`, ONE next_u64() draw per scheduled
+    // interval — and ZERO draws when --reset-jitter is unset: the stream
+    // is constructed but never advanced; deterministic in --seed exactly
+    // like the frozen-sampling stream).
     let mut reset_at: Vec<u64> = Vec::new();
     if steps > 0 {
         if let Some(k) = cfg.reset_every {
@@ -400,7 +413,7 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
             // (skipping windows already past `steps`); each iteration draws
             // the jitter even when the reset lands beyond the last window
             // (the stream consumption stays flag-set-deterministic).
-            let mut next = k - 1; // windows are 0-based: first reset after window k-1
+            let mut next = k - 1; // windows are 0-based: first reset (clear+mask) window is k-1
             while next < steps {
                 reset_at.push(next);
                 // Interval = K ± J (never < 1 window, never 0: K >= 1 and
@@ -425,7 +438,10 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
             }
         }
     }
-    // Burn-in length for the reset windows (the engine clamps to T again).
+    // Burn-in length for the reset windows: the clamp is LOCAL to the
+    // kinds construction below (masked_steps = burn_bytes; the loop bounds
+    // wtt < T) — `Engine::run_burnin_window`'s own min is reached only by
+    // the legacy path, never by this kinds path.
     let burn = cfg.burn_in;
     // Part 2 (2.3): the burn-in mask is BYTE-granular — `min(B, T)` BYTE
     // groups of the reset window are MaskedLearn (§D.1: "the first
@@ -549,9 +565,11 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
 
     for i in 0..steps {
         // ── P7 B1 reset point ────────────────────────────────────────────
-        // A reset happens right BEFORE window `i+1` runs (the reset
-        // schedule stores the AFTER-window indices), so window `i+1` is
-        // the burn-in-eligible reset window. The RE-BASELINE ORDER is
+        // A reset happens right BEFORE window `i` runs when `reset_at`
+        // contains `i` (the schedule stores the at-window indices), so
+        // window `i` is the burn-in-eligible reset window and `reset_here`
+        // (this same predicate) also keys the burn-in mask below — masking
+        // and reset MUST share the same index. The RE-BASELINE ORDER is
         // fixed and documented in plan.md "GPU layout" (GPU-layout
         // "burn-in semantics" paragraph):
         //   1. `reset_state()` — the same call /reset uses in chat —
@@ -570,13 +588,14 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
         //   3. the window runs (burn-in-masked when configured).
         // Exactly ONE baseline per reset, BEFORE the window steps; the
         // engine computes no loss/DELTA math in between.
-        if reset_at.binary_search(&i).is_ok() {
+        let reset_here = reset_at.binary_search(&i).is_ok();
+        if reset_here {
             engine.reset_state();
             match engine.read_model() {
                 Ok(m) => drift_baseline = Some(m),
                 Err(e) => println!("drift baseline unavailable: {e}"),
             }
-            println!("reset: network state cleared (after window {} of {})", i + 1, steps);
+            println!("reset: network state cleared (before window {} of {})", i, steps);
         }
         // Ring addressing: every corpus index in this window is taken
         // modulo L starting from `pos0` — reads that run past the corpus
@@ -600,15 +619,24 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
             drift_baseline = Some(engine.read_model().map_err(|e| e.to_string())?);
         }
         // The window itself: burn-in masking applies ONLY to the reset
-        // window — the RESET (engine state clearing) happens after window
-        // `r` (for every `r` in `reset_at`), so the window at index `r+1`
-        // is the reset window and gets the MaskedLearn prefix (2.3:
-        // burn-in composes at BYTE-GROUP granularity per §D.1 — the first
-        // `min(B, T)` BYTE groups are MaskedLearn, exactly the old
-        // min(B, T)-steps masked-prefix semantics at K-group granularity).
-        // The mask clamps to the window length T here (the engine clamps
-        // again — the same min(B, T) of the plan contract; clamping
-        // locally keeps the slot accounting below exact).
+        // window — the mask predicate keys the SAME index the reset does
+        // (`reset_here`: `reset_at` contains i — the clear runs at the top
+        // of iteration i, right before this window). The two MUST share
+        // the same index: the old `i − 1` keying trained the reset window
+        // fully-scored COLD (mask missed it) and then let window r+1's
+        // MaskedLearn prefix re-teach the previous window's last scored
+        // DELTA (the NO_TARGET masked steps leave DELTA stale-by-one
+        // instead of post-reset-cold — only `reset_state()` at the reset
+        // event itself clears DELTA). (2.3: burn-in composes at
+        // BYTE-GROUP granularity per §D.1 — the first `min(B, T)` BYTE
+        // groups are MaskedLearn, exactly the old min(B, T)-steps
+        // masked-prefix semantics at K-group granularity.)
+        // The mask clamps to the window length T here; the clamp is LOCAL
+        // to the kinds construction (masked_steps = burn_bytes; the loop
+        // bounds wtt < T) — `Engine::run_burnin_window`'s own min(B, T) of
+        // the plan contract is reached only by the legacy path, never by
+        // this kinds path (clamping locally keeps the slot accounting
+        // below exact).
         //
         // 2.3 chunking (§D.2(5)): the window's T bytes are split into
         // `ceil(T / bytes_per_call)` engine calls, each carrying
@@ -620,7 +648,7 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
         // `run_window`/`run_burnin_window` with kind vectors of all-
         // Scored / MaskedLearn-prefix — the byte-identical plumbing
         // T25 (i) pins (`expand_steps_per_byte` at K=1 is the identity).
-        let masked_steps = if i > 0 && reset_at.binary_search(&(i - 1)).is_ok() {
+        let masked_steps = if reset_here {
             burn_bytes
         } else {
             0usize
@@ -840,7 +868,10 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
         // 2.3 (§D.4): steps_trained counts SCORED MACRO-STEPS (= BYTES),
         // matching chat's per-byte steps_trained convention — NOT raw sim
         // steps (one byte group = one scored boundary regardless of K).
-        trained_added += cfg.window as u64; // scored macro-steps (= bytes)
+        // MaskedLearn (burn-in) byte groups contribute NO scored byte, so
+        // the reset window's masked prefix is subtracted (0 on every
+        // non-reset window — unchanged behavior there).
+        trained_added += cfg.window as u64 - masked_steps as u64;
 
         if i == 0 || (i + 1) % 25 == 0 {
             // `logged` recomputed here stays in lockstep with the readback

@@ -14,22 +14,46 @@
 //! identical command streams are bit-reproducible.
 //!
 //! P7 B2 `--noise-std` (state noise): the host CPU derives a seeded Gaussian
-//! current payload `[window × n_hidden_total]` f32 per window
-//! (`build_noise_buffer`: SplitMix64 over `salt(salt(seed, SALT_NOISE),
-//! window_index)` Box–Muller pairs, × noise_std) and uploads it into shader
-//! binding 21 (`NOISE`, read-only storage) before the window's steps
-//! dispatch. Row `t` perturbs step t's membrane current of every hidden
-//! neuron (`integrate`: `v0 = alpha·v + CUR + noise`); the perturbation
-//! flows in BOTH plain and burn-in-masked windows regardless of the target
-//! masking (ideas.md: perturb the DYNAMICS, never the loss math —
-//! `host_outputs` stays verbatim). ZERO PATH = uploaded all-zeros payload
-//! (the `+ 0.0` f32 identity, one uniform code path for every run), chosen
-//! over unbinding so a non-uploaded buffer could never be read
-//! uninitialized; `noise_std == 0` skips the RNG only (no draws consumed ⇒
-//! `SALT_NOISE` streams stay identical for later windows) and produces the
-//! same all-zero content as a legacy run sees with the noise machinery
-//! bypassed (`v0 + 0.0` is the IEEE identity for every finite value, so
-//! pre-B2 runs are bit-identical; T3/T4/T6/T7 pins stay green unchanged).
+//! current payload f32 per window (`build_noise_buffer`: SplitMix64 over
+//! `salt(salt(seed, SALT_NOISE), window_index)` Box–Muller pairs, ×
+//! noise_std) and uploads it into shader binding 21 (`NOISE`, read-only
+//! storage) before the window's steps dispatch. NOISE is a DYNAMIC-OFFSET
+//! slot binding — exactly the LOSS/STEPDATA/ADAMC pattern: `encode_step`
+//! supplies the per-step offset `(t % NOISE_ROWS) *
+//! noise_row_stride(hidden_total)` (one row = the whole hidden span,
+//! `ht·4` bytes rounded up to the 256 B dynamic-offset alignment — 2048
+//! hidden ⇒ an 8 KiB row stride), so the
+//! bound window shows row (slot) `t = the dispatched step's dynamic-offset
+//! slot index`, and row t's `info.x + j` entries perturb step t's membrane
+//! current of every hidden neuron (`integrate`: `v0 = alpha·v + CUR +
+//! noise`; the row is keyed by the SLOT index, not by the kernel's lane —
+//! see `noise_row_stride`). The payload is ROW-PADDED, not dense: one row
+//! = `row_f = noise_row_stride(hidden_total) / 4` f32 words, row s's ht
+//! samples occupy words `[s·row_f, s·row_f + ht)`, and the `[ht, row_f)`
+//! tail of every row stays zero — PAD words the kernel never reads (it
+//! indexes only `info.x + j < ht` inside the bound one-row window). The
+//! row padding is what makes the SINGLE CONTIGUOUS upload (one
+//! `queue.write_buffer` at byte 0 in `set_window_noise`) land every row on
+//! the device offset its step binds (`s · noise_row_stride`): rows are
+//! stored exactly as they are dynamically addressed, so the byte layout
+//! agrees with the slot grid without per-row writes (a DENSE packing — row
+//! s's samples at f32 offset `s·ht` — would agree with the addressing only
+//! when `ht % 64 == 0` and silently corrupt every misaligned row
+//! otherwise). The payload holds `NOISE_ROWS = 64` rows ALWAYS
+//! (independent of the window length): steps ≤ 64 (every CLI-legal window
+//! shape in practice) map row s = step s byte-exactly; a `min(steps,
+//! NOISE_ROWS)`-row upload leaves any not-covered row at its zero-fill.
+//! The perturbation flows in BOTH plain and burn-in-masked windows
+//! regardless of the target masking (ideas.md: perturb the DYNAMICS, never
+//! the loss math — `host_outputs` stays verbatim). ZERO PATH = uploaded
+//! all-zeros payload (the `+ 0.0` f32 identity, one uniform code path for
+//! every run), chosen over unbinding so a non-uploaded buffer could never
+//! be read uninitialized; `noise_std == 0` skips the RNG only (no draws
+//! consumed ⇒ `SALT_NOISE` streams stay identical for later windows) and
+//! produces the same all-zero content as a legacy run sees with the noise
+//! machinery bypassed (`v0 + 0.0` is the IEEE identity for every finite
+//! value, so pre-B2 runs are bit-identical; T3/T4/T6/T7 pins stay green
+//! unchanged).
 //!
 //! P7 B3 `--learn-bias` (learnable hidden bias I_bias): a per-hidden-neuron
 //! learned current `I_bias_j`, applied on EVERY membrane update
@@ -333,6 +357,60 @@ pub fn f16_unpack_host(word: u32) -> f32 {
 /// dynamic-offset alignment for storage AND uniform bindings, so one offset
 /// `t * 256` serves both dynamic entries.
 pub const STEP_STRIDE: u64 = 256;
+/// P7 B2: the binding-21 NOISE row stride in BYTES — one row = the whole
+/// hidden span (`hidden_total · 4`) rounded UP to the 256 B dynamic-offset
+/// alignment (the same alignment [`STEP_STRIDE`] satisfies). The stride is
+/// TOPOLOGY-DERIVED, not a fixed constant: `encode_step` multiplies the
+/// per-step dynamic offset by it, `Buffers::new` derives the whole buffer
+/// size from it and `dyn_row_buf(21, …)` bounds the binding window with it
+/// — all three must agree on the same value. Host mirror of the WGSL
+/// `noise_row_stride()` helper (same round-up arithmetic); e.g. 2048
+/// hidden ⇒ `8192` (= 32 × 256), 8 hidden ⇒ `256` (rounded up from 32).
+/// [`NOISE_ROWS`] rows at this stride = the whole payload allocation.
+pub fn noise_row_stride(hidden_total: u32) -> u64 {
+    let ht = u64::from(hidden_total);
+    // The round-up arithmetic is guarded by construction (the row span
+    // ht · 4 is bounded by the topology caps at ≈ 65535 · 4 bytes, far
+    // below u64::MAX) — asserted with an always-true checked form so the
+    // expression can never wrap silently, mirroring the staged-size guard
+    // style.
+    debug_assert!(ht <= u32::MAX as u64 / 4);
+    NOISE_ROW_STRIDE_ALIGN * (ht * 4).div_ceil(NOISE_ROW_STRIDE_ALIGN)
+}
+
+/// P7 B2: number of per-window NOISE slot rows the binding-21 payload
+/// always holds (independent of the window length — see
+/// [`noise_row_stride`]). `build_noise_buffer` maps payload row s = step s
+/// for steps ≤ 64 and cycles `s % NOISE_ROWS` beyond (an engine call
+/// dispatches at most `window` steps; rows beyond the first [`NOISE_ROWS`]
+/// ordinals reuse their wrapped row). The kernel's row index is the
+/// DYNAMIC-OFFSET SLOT index — the bound row the host supplies in
+/// `encode_step` — so a 64-row payload keeps EVERY (layer × neuron ×
+/// batch) integrate lane in bounds for any call ≤ 64 steps, the real
+/// engine shape. (`pub` so the test rigs share the row-count contract.)
+pub const NOISE_ROWS: u64 = 64;
+
+/// P7 B2: the dynamic-offset row-stride alignment class the stride
+/// guarantees (256 B — the storage-dynamic alignment [`STEP_STRIDE`]
+/// already satisfies; see `assemble`'s alignment debug_assert).
+const NOISE_ROW_STRIDE_ALIGN: u64 = 256;
+
+/// P7 B2 (checked construction): the binding-21 payload's total allocation
+/// as BYTES — [`NOISE_ROWS`] × [`noise_row_stride`] — `GpuError::Memory`
+/// on overflow (mirroring every staged-size guard). The total also bounds
+/// the largest per-step dynamic offset `t · stride` (t < [`NOISE_ROWS`]),
+/// so fitting u32::MAX keeps every `encode_step` offset cast safe.
+fn noise_bytes(hidden_total: u32) -> Result<u64, GpuError> {
+    let total = noise_row_stride(hidden_total)
+        .checked_mul(NOISE_ROWS)
+        .ok_or(GpuError::Memory("noise buffer size overflow"))?;
+    debug_assert!(
+        total <= u32::MAX as u64,
+        "NOISE payload {total} B exceeds the u32 dynamic-offset range"
+    );
+    Ok(total)
+}
+
 /// Chunked zero-fill granularity for [`Engine::reset_state`]; a
 /// `COPY_BUFFER_ALIGNMENT` (4) multiple small enough for every device's copy.
 const RESET_CHUNK: u64 = 0x400_000;
@@ -728,14 +806,39 @@ impl BGL {
             count: None,
         }
     }
+
+    /// READ-ONLY storage with dynamic offset — the per-step `NOISE`
+    /// (binding 21) slot-row window, exactly the LOSS/STEPDATA/ADAMC
+    /// dynamic-offset pattern but `var<storage, read>`: the entry binds a
+    /// one-row fixed window and `set_bind_group`'s dynamic offset (row
+    /// `t · noise_row_stride`, supplied by `encode_step`) selects the
+    /// row/slot the shaders decode. Kept SEPARATE from
+    /// [`Self::storage_dynamic`] so each helper's rw/ro semantics stay
+    /// unambiguous.
+    fn storage_ro_dynamic(binding: u32) -> wgpu::BindGroupLayoutEntry {
+        wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: true,
+                min_binding_size: None,
+            },
+            count: None,
+        }
+    }
 }
 
 /// Bind-group entry helper for the dynamic-offset buffers: the entry binds a
-/// FIXED one-slot window (`STEP_STRIDE` = 256 B) at sub-offset 0 and the real
-/// per-step offset `t * 256` is supplied to `set_bind_group` in the layout's
-/// dynamic-entry order — the final range [t*256, t*256+256) stays inside the
-/// slot grid (validation rejects dynamic offsets that shift an entire-buffer
-/// binding out of bounds).
+/// FIXED one-slot window at sub-offset 0 and the real per-step offset is
+/// supplied to `set_bind_group` in the layout's dynamic-entry order — the
+/// final range [offset, offset+size) stays inside the buffer (validation
+/// rejects dynamic offsets that shift an entire-buffer binding out of
+/// bounds). LOSS/STEPDATA/ADAMC windows are `STEP_STRIDE` (= 256 B); NOISE
+/// rides the same pattern with the TOPOLOGY-DERIVED row stride
+/// `noise_row_stride(hidden_total)` as its window size (`dyn_row_buf`) —
+/// the dynamic offset `t · stride` selects the row/slot the integrate
+/// kernel decodes.
 fn dyn_buf(binding: u32, buf: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
     wgpu::BindGroupEntry {
         binding,
@@ -743,6 +846,22 @@ fn dyn_buf(binding: u32, buf: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
             buffer: buf,
             offset: 0,
             size: wgpu::BufferSize::new(STEP_STRIDE),
+        }),
+    }
+}
+
+/// NOISE (binding 21) variant of [`dyn_buf`]: the bound one-slot window is
+/// ONE PAYLOAD ROW (`noise_row_stride` bytes wide, ≥ the row's whole
+/// `ht·4` per-step span) instead of the 256 B STEPDATA slot — the
+/// per-step dynamic offset supplied by `encode_step` (`t · row_stride`)
+/// slides it to row t of the slot grid.
+fn dyn_row_buf(binding: u32, buf: &wgpu::Buffer, row_bytes: u64) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry {
+        binding,
+        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer: buf,
+            offset: 0,
+            size: wgpu::BufferSize::new(row_bytes),
         }),
     }
 }
@@ -782,11 +901,20 @@ struct Buffers {
     htbl: wgpu::Buffer,
     fb: wgpu::Buffer,
     /// P7 B2 state-noise buffer (`NOISE`, shader binding 21): the per-window
-    /// Gaussian current payload, `[window × n_hidden_total]` f32. Contents
-    /// are HOST-derived (deterministic SplitMix64 per window; nothing on the
-    /// GPU samples randomness) and uploaded fresh per window by
-    /// [`Engine::encode_window`]. Sized in elements, `noise_elems()`, sized
-    /// in bytes below. NOT in [`Buffers::new`] (no seed access).
+    /// Gaussian current payload as a SLOT-ROW grid — `NOISE_ROWS = 64`
+    /// rows (independent of the window length) × one row per hidden span
+    /// (`noise_row_stride(hidden_total)` bytes wide; row-relative f32
+    /// elements `info.x + j`). The payload is DYNAMIC-OFFSET-ADDRESSED
+    /// (exactly the LOSS/STEPDATA/ADAMC pattern): a row's f32 slot content
+    /// is HOST-derived (deterministic SplitMix64 per window; nothing on
+    /// the GPU samples randomness), row s = step s for `steps ≤ 64` and
+    /// the HOST-DERIVED payload is ROW-PADDED to the same stride the
+    /// dynamic offsets step in (`row_f = noise_row_stride/4` f32 per row,
+    /// ht samples + zero pad — `build_noise_buffer`), so the single
+    /// contiguous upload lands row s at the device offset `encode_step`
+    /// binds (`s · noise_row_stride`). `encode_step` supplies
+    /// the per-step offset `t * noise_row_stride(ht)` so the dispatched
+    /// step t binds its OWN row. NOT in [`Buffers::new`] (no seed access).
     noise: wgpu::Buffer,
     /// P7 B3 learnable hidden bias (IBIAS, shader binding 22): one f32 per
     /// hidden neuron, the ALWAYS-APPLIED learned current. A learned
@@ -836,17 +964,6 @@ struct Buffers {
     /// v at n_out + k; reduce_ibias decodes m at 2·n_out + j and
     /// v at 2·n_out + ht + j (the shaders' documented offsets).
     adam_bias: wgpu::Buffer,
-}
-
-/// P7 B2: the per-window noise payload's element count as BYTES for the
-/// binding (row-major `[t][j]`, `t` = dynamic-offset slot index, `j` =
-/// absolute hidden neuron index) — `window * hidden_total * 4` with checked
-/// overflow (`GpuError::Memory`, mirroring every staged-size guard).
-fn noise_bytes(window: u32, hidden_total: u32) -> Result<u64, GpuError> {
-    u64::from(window)
-        .checked_mul(u64::from(hidden_total))
-        .and_then(|s| s.checked_mul(4))
-        .ok_or(GpuError::Memory("noise buffer size overflow"))
 }
 
 impl Buffers {
@@ -943,12 +1060,20 @@ impl Buffers {
         );
         // P7 B2: the noise buffer is created here (buffer-shape/ownership
         // lives with the other bindings) but its CONTENTS are host-derived
-        // per window with the --seed/--noise-std split — noise_bytes() is
-        // the single byte-length contract shared with the bind-group entry.
-        // `mk`'s queued zero-fill gives the all-zeros DEFAULT payload, i.e.
-        // the pre-first-window behaviour is the legacy `v0 + 0.0` identity
-        // (and construction itself never consumes an rng draw).
-        let noise_bytes = noise_bytes(window, topo.hidden_total() as u32)?;
+        // per window with the --seed/--noise-std split. The buffer holds
+        // EXACTLY NOISE_ROWS = 64 slot rows × noise_row_stride(hidden)
+        // bytes (INDEPENDENT of the window length) — the dynamic-offset
+        // row grid the integrate kernel reads (one row = the whole hidden
+        // span, row width rounded up to the 256 B dynamic-offset
+        // alignment), NOT a [window × hidden] plane any more; row s's f32
+        // span [s·stride, s·stride + ht·4) holds step s's per-neuron
+        // samples. noise_bytes() is the single byte-length contract shared
+        // with the bind-group entry (dyn_row_buf bounds the fixed
+        // one-row window with the same stride). `mk`'s queued zero-fill
+        // gives the all-zeros DEFAULT payload, i.e. the pre-first-window
+        // behaviour is the legacy `v0 + 0.0` identity (and construction
+        // itself never consumes an rng draw).
+        let noise_bytes = noise_bytes(topo.hidden_total() as u32)?;
         let noise = mk("noise", noise_bytes)?;
         // P7 B3: the learnable hidden bias (IBIAS) + its per-stream gradient
         // scratch (DELBIAS). IBIAS is a LEARNED PARAMETER: its initial
@@ -1360,11 +1485,12 @@ impl Engine {
     /// pass 0.0 (the exact zero path).
     ///
     /// Length discipline: the noise buffer is sized by
-    /// (window, hidden_total) but a [P7 B2] payload must only ever be
-    /// uploaded with the DISPATCHED window length (`run_window_steps`
-    /// partial windows read only row t < steps; longer rows would be
-    /// queue-written out of bounds and shorter ones under-read nothing) —
-    /// `set_window_noise` documents the per-call contract.
+    /// (NOISE_ROWS, hidden_total) — 64 slot rows independent of the
+    /// window — but a [P7 B2] payload must only ever be uploaded with the
+    /// DISPATCHED window length capped at NOISE_ROWS (`run_window_steps`
+    /// partial windows read only rows t < steps; longer uploads would be
+    /// queue-written out of bounds) — `set_window_noise` documents the
+    /// per-call contract.
     ///
     /// P7 B3 `learn_bias` (the `--learn-bias` CLI flag, train only): gates
     /// LEARNING of the hidden bias on learn windows. The IBIAS buffer is
@@ -1563,14 +1689,17 @@ impl Engine {
         let n_out = u64::from(topology.readout);
         let slots = (window as u64) * (batch as u64);
 
-        // FIX-n5: the three dynamic-offset buffers (LOSS/STEPDATA/ADAMC)
-        // address their 256 B slots with `t * STEP_STRIDE` offsets — that
-        // is only ever valid while STEP_STRIDE is a multiple of BOTH
-        // dynamic-offset alignments (wgpu's default limits guarantee 256;
-        // a future `Limits` tightening would make every dynamic dispatch
+        // FIX-n5: the four dynamic-offset buffers (LOSS/STEPDATA/ADAMC +
+        // the NOISE row grid) address their slots with per-step offsets —
+        // `t * STEP_STRIDE` for the 256 B entries and
+        // `t * noise_row_stride(hidden_total)` for NOISE — that is only
+        // ever valid while BOTH strides are multiples of the dynamic-
+        // offset alignments (wgpu's default limits guarantee 256; a
+        // future `Limits` tightening would make every dynamic dispatch
         // invalid). Construction-time insurance: cheap in dev builds, a
         // no-op in release (never an error path).
         let limits = device.limits();
+        let noise_stride = noise_row_stride(topology.hidden_total() as u32);
         debug_assert!(
             STEP_STRIDE as u32 % limits.min_uniform_buffer_offset_alignment == 0
                 && STEP_STRIDE as u32 % limits.min_storage_buffer_offset_alignment == 0,
@@ -1579,6 +1708,13 @@ impl Engine {
              t·STEP_STRIDE dynamic offsets on LOSS/STEPDATA/ADAMC would be \
              invalid",
             limits.min_uniform_buffer_offset_alignment,
+            limits.min_storage_buffer_offset_alignment,
+        );
+        debug_assert!(
+            noise_stride as u32 % limits.min_storage_buffer_offset_alignment == 0,
+            "noise_row_stride ({noise_stride}) is not a multiple of the \
+             device's storage dynamic-offset alignment ({}) — the \
+             t·noise_row_stride dynamic offsets on NOISE would be invalid",
             limits.min_storage_buffer_offset_alignment,
         );
 
@@ -1646,7 +1782,7 @@ impl Engine {
             mapped_at_creation: false,
         });
 
-        // ---- bind group layout (29 entries; dynamic STEPDATA + LOSS + ADAMC) ----
+        // ---- bind group layout (29 entries; dynamic STEPDATA + LOSS + ADAMC + NOISE) ----
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("lsnn-bgl"),
             entries: &[
@@ -1659,6 +1795,16 @@ impl Engine {
                 // 2 = LOSS (dynamic), 3 = STEPDATA (dynamic)
                 BGL::storage_dynamic(2),
                 BGL::storage_dynamic(3),
+                // 21 = P7 B2 NOISE ro f32 — DYNAMIC-OFFSET slot-row binding
+                // (the LOSS/STEPDATA/ADAMC READ-ONLY pattern): the entry
+                // binds a one-row window and `encode_step` supplies the
+                // per-step offset `t · noise_row_stride(ht)` (row = one
+                // whole hidden span; row t = step t's per-neuron samples —
+                // the kernel decodes its row by the SLOT index the offset
+                // selects, not by a lane). Non-empty by construction —
+                // Buffers::new sizes (64 rows, always) and zero-fills it,
+                // so naga's non-empty-storage rule holds.
+                BGL::storage_ro_dynamic(21),
                 // 24 = 3.2 ADAMC per-step constant grid (dynamic; the same
                 // 256 B slot window pattern as LOSS/STEPDATA)
                 BGL::storage_dynamic(24),
@@ -1668,10 +1814,6 @@ impl Engine {
                 BGL::ro(14, 16),
                 BGL::ro(15, 16),
                 BGL::ro(20, 16),
-                // 21 = P7 B2 NOISE ro f32 (per-window host-derived payload;
-                // non-empty by construction — Buffers::new sizes and
-                // zero-fills it, so naga's non-empty-storage rule holds)
-                BGL::ro(21, 4),
                 // 22 = P7 B3 IBIAS (learned parameter, always applied),
                 // 23 = DELBIAS (per-step gradient scratch) — rw f32
                 BGL::rw(22, None),
@@ -1785,10 +1927,18 @@ impl Engine {
                     binding: 20,
                     resource: bufs.htbl.as_entire_binding(),
                 },
-                wgpu::BindGroupEntry {
-                    binding: 21,
-                    resource: bufs.noise.as_entire_binding(),
-                },
+                // 21 = the DYNAMIC per-step NOISE row (the LOSS/STEPDATA
+                // window pattern): the entry binds a FIXED one-ROW window
+                // (`noise_row_stride(ht)` bytes ≧ the row's whole ht·4
+                // per-step span) at sub-offset 0, and `encode_step`
+                // supplies the per-step DYNAMIC offset `t · stride` — the
+                // bound range [t·stride, t·stride + stride) is row t of
+                // the 64-row slot grid (row t = step t's per-neuron
+                // samples). Buffers::new always allocates
+                // NOISE_ROWS · stride (= 64 rows, window-independent), so
+                // every t ≤ 63 stays in bounds; content uploaded per
+                // window by set_window_noise (see the P7 B2 note).
+                dyn_row_buf(21, &bufs.noise, noise_row_stride(topology.hidden_total() as u32)),
                 wgpu::BindGroupEntry {
                     binding: 22,
                     resource: bufs.ibias.as_entire_binding(),
@@ -2080,19 +2230,72 @@ impl Engine {
         self.read_buf_f32(&self.bufs.adamc, n as usize)
     }
 
+    /// P7 B2: readback of the WHOLE binding-21 NOISE slot-grid as RAW u32
+    /// BITS (`NOISE_ROWS` × `noise_row_stride/4` f32 words — read as u32
+    /// not f32 so the row-padding words can be pinned BIT-EXACTLY to
+    /// +0.0 (0u32): a raw-bits contract, exactly the [`Self::read_buf_u32`]
+    /// pattern used for NEUR's u32 lanes). Contract API for T18b's
+    /// row-grid layout pin: row s's ht SAMPLE words must actually land in
+    /// the buffer (nonzero under noise), the `[ht, row_f)` tail of every
+    /// uploaded row must stay EXACT +0.0 (pad, never read by the kernel)
+    /// and every untouched row s ≥ min(steps, 64) must stay at the
+    /// construction zero-fill — the three assertions that catch the
+    /// dense-vs-padded upload drift this helper was pinned against.
+    #[allow(dead_code)] // contract API: exercised only by the test targets
+    pub fn read_noise_grid(&self) -> Result<Vec<u32>, GpuError> {
+        let n = self.bufs.noise.size() / 4;
+        debug_assert_eq!(
+            n,
+            NOISE_ROWS * (noise_row_stride(self.topology.hidden_total() as u32) / 4),
+            "read_noise_grid: the buffer's word count is not the row-grid contract"
+        );
+        self.read_buf_u32(&self.bufs.noise, n as usize)
+    }
+
     /// P7 B2: build the window's deterministic Gaussian noise payload
     /// (CPU-side, per the plan's determinism contract "no host sync / no GPU
-    /// sampling"): `[steps × hidden_total]` f32, row-major [t][j], one
-    /// per-(step, neuron) N(0, noise_std) sample from Box–Muller pairs of a
-    /// SplitMix64 stream DERIVED PER WINDOW —
+    /// sampling"): the per-SLOT rows of the binding-21 grid — ROW-PADDED
+    /// row-major, one row = `row_f = noise_row_stride(hidden_total)/4` f32
+    /// words with the row's ht samples at words `[s · row_f, s · row_f +
+    /// ht)` and the `[ht, row_f)` tail of every row ZERO (PAD words the
+    /// integrate kernel never reads — it indexes only `info.x + j < ht`
+    /// inside the bound one-row window), one per-(slot, neuron) N(0,
+    /// noise_std) sample from Box–Muller pairs of a SplitMix64 stream
+    /// DERIVED PER WINDOW —
     /// `seed' = salt(salt(seed, SALT_NOISE), window_index)` — so any
     /// window's noise is reproducible in isolation from (seed,
     /// window_index) (tests re-run a single window; `--state`-resumed
-    /// cursor restarts reproduce the same payloads). `steps` must be the
-    /// DISPATCHED window length of the call that consumes it
-    /// (`encode_window` partial steps: never read beyond `steps` rows by
-    /// integrate; a shorter/longer payload would under-fill or queue-write
-    /// out of bounds — mirrors the step-data length discipline).
+    /// cursor restarts reproduce the same payloads).
+    ///
+    /// ROW-PADDED (NOT dense): the zero pad per row is exactly what makes
+    /// the single contiguous upload (`set_window_noise`'s one
+    /// `queue.write_buffer` at byte 0) land row s at device byte
+    /// `s · noise_row_stride` — the offset `encode_step` binds for step s.
+    /// A DENSE packing (row s's samples at f32 offset `s · ht`) would land
+    /// row s at byte `s · ht · 4`, which equals the bound offset only when
+    /// `ht % 64 == 0` (e.g. the [512, 2048] rig, ht = 2560) and SILENTLY
+    /// misaligns every row ≥ 1 otherwise (the [3, 6, 3] rig, ht = 12: row 1
+    /// dense byte 48, bound byte 256 — the kernel would read zero-fill
+    /// padding or a misaligned cross-row slice). The STREAM CONSUMPTION is
+    /// UNCHANGED: ordinals·n_hidden gaussian draws in the same order (all
+    /// ht samples of ordinal s before ordinal s+1's); the pad words consume
+    /// NO draws.
+    ///
+    /// ROW KEYING (the dynamic-offset contract): the payload rows are the
+    /// SLOT rows `encode_step`'s dynamic offsets bind — row s = SLOT s =
+    /// step s for `steps ≤ NOISE_ROWS` (= 64, the common case: every
+    /// call dispatches ≤ window steps ⇒ byte-exact per-step keying, one
+    /// DISTINCT row per step ordinal within the first 64); a call of
+    /// `steps > 64` steps cycles its rows `s % 64` (step t ≥ 64 re-reads
+    /// step `t % 64`'s row — per-ordinal distinctness holds within the
+    /// first 64 steps and repeats after; the CLI's usual windows are ≤ 64
+    /// so the wrap is the rare tail path). `encode_window` uploads
+    /// `min(steps, 64) ROW-PADDED rows — every bound row the dispatched
+    /// steps read carries THE CALL's fresh content (never stale: rows
+    /// beyond `min(steps, 64)` simply keep the zero-fill default payload).
+    /// A too-short payload can no longer leave a READ row uninitialized —
+    /// every row the reads visit is inside `min(steps, 64)` and therefore
+    /// freshly rewritten (or zero) this call.
     ///
     /// ZERO PATH: noise_std == 0.0 consumes NO draws (the SplitMix64 is
     /// never constructed) and returns all zeros — the exact all-zero
@@ -2101,13 +2304,22 @@ impl Engine {
     /// the same upload path (`set_window_noise`).
     fn build_noise_buffer(&self, steps: u32, window_index: u64) -> Vec<f32> {
         let n_hidden = self.topology.hidden_total() as usize;
+        // The row-padded payload width (f32 words per row): exactly the
+        // dynamic-offset row stride the bind group slides per step, divided
+        // into f32 words. Storing row s at f32 offset s · row_f is what
+        // makes set_window_noise's SINGLE contiguous queue.write_buffer
+        // land every row at the device offset encode_step binds.
+        let row_f = (noise_row_stride(self.topology.hidden_total() as u32) / 4) as usize;
         if self.noise_std <= 0.0 {
             // ZERO PATH: no rng stream is even constructed (no draws
             // consumed ⇒ the SALT_NOISE family stays untouched for later
             // windows with std > 0); the payload is the exact all-zero
             // content of the construction zero-fill, uploaded again —
-            // the same uniform code path as every other run.
-            return vec![0.0f32; steps as usize * n_hidden];
+            // the same uniform code path as every other run, still
+            // ROW-PADDED to the stride grid. (Row count is
+            // min(steps, NOISE_ROWS) — see the ROW KEYING note; the
+            // all-zeros content makes the row count content-irrelevant.)
+            return vec![0.0f32; (steps.min(NOISE_ROWS as u32) as usize) * row_f];
         }
         // Per-window substream: the outer derivation separates the noise
         // family from the init/reset streams (the salts diverge by
@@ -2119,13 +2331,28 @@ impl Engine {
             window_index,
         );
         let mut r = SplitMix64::new(stream_seed);
-        let mut out = Vec::with_capacity(steps as usize * n_hidden);
+        // Draw exactly min(steps, NOISE_ROWS) step-ordinal blocks (block t
+        // = step t's per-neuron samples): steps ≤ 64 keep every row keyed
+        // by its step ordinal byte-exactly; a steps > 64 call draws only
+        // its first 64 rows — step t ≥ 64 RE-READS row t % 64 (the
+        // documented first-64-wins row keying, identical content to the
+        // payload row the step's slot binds; the stream's fixed
+        // min(steps, 64) consumption is the deterministic per-window fact
+        // a --state-resumed run reproduces). The pad words ([ht, row_f)
+        // tail) are pre-zeroed and NEVER drawn.
+        let ordinals = (steps.min(NOISE_ROWS as u32)) as usize;
+        let mut out = vec![0.0f32; ordinals * row_f];
         let std = self.noise_std;
-        for _ in 0..(steps as usize * n_hidden) {
-            // Each draw consumes exactly the two u64 words documented on
-            // SplitMix64::gauss (fixed consumption ⇒ the substream replay
-            // stays reproducible); multiply AFTER the unit-normal draw.
-            out.push(r.gauss() * std);
+        for s in 0..ordinals {
+            for w in 0..n_hidden {
+                // Each draw consumes exactly the two u64 words documented on
+                // SplitMix64::gauss (fixed consumption ⇒ the substream replay
+                // stays reproducible); multiply AFTER the unit-normal draw.
+                // Word placement: row s's ht samples at
+                // [s·row_f, s·row_f + n_hidden) — the row-padded slot-grid
+                // layout, NOT the dense s·n_hidden packing.
+                out[s * row_f + w] = r.gauss() * std;
+            }
         }
         out
     }
@@ -2134,14 +2361,28 @@ impl Engine {
     /// dispatch (called by `encode_window`, the single choke point shared by
     /// run_window / run_window_steps / run_burnin_window — the noise flows
     /// in both plain and masked windows). `payload` must have been built
-    /// with [`Self::build_noise_buffer`] for the same `steps` count (the
-    /// length is validated; a too-short payload would leave rows
-    /// uninitialized — the wgpu non-empty-storage rule keeps the buffer
-    /// alive at construction, so the content MUST be refreshed per window).
+    /// with [`Self::build_noise_buffer`] for the same `steps` count: the
+    /// ROW-PADDED rows the dispatched steps bind via `encode_step`'s
+    /// dynamic offsets (one row = `row_f = noise_row_stride/4` f32; row
+    /// s's ht samples sit at f32 span
+    /// `[s · row_f, s · row_f + ht)` = device bytes
+    /// `[s · noise_row_stride, s · noise_row_stride + ht·4)`, so ONE
+    /// contiguous write at byte 0 keys every row to its slot byte-exactly;
+    /// the `[ht, row_f)` tail of each uploaded row is zero PAD the kernel
+    /// never reads: the kernel's
+    /// `[t_slot · n_hidden_total + info.x + j]` terms index only within
+    /// the row's `ht·4`-byte span). The length is validated against the
+    /// BUFFER (`min(steps, 64) · row_f ≤ NOISE_ROWS · row_f` always holds;
+    /// the per-slot rows are refreshed on every call; a call's
+    /// steps ≤ the payload's rows read only freshly rewritten content —
+    /// the wgpu non-empty-storage rule keeps the buffer alive at
+    /// construction, so the content MUST be refreshed per window for
+    /// any noise path that is not all-zeros).
     fn set_window_noise(&mut self, payload: &[f32]) -> Result<(), GpuError> {
         if payload.len() > self.bufs.noise.size() as usize / 4 {
             return Err(GpuError::Memory(
-                "noise payload exceeds the engine's noise buffer (steps > window?)",
+                "noise payload exceeds the engine's noise buffer (more than \
+                 NOISE_ROWS slot rows?)",
             ));
         }
         if payload.is_empty() {
@@ -2164,13 +2405,31 @@ impl Engine {
         learn: bool,
     ) {
         // Dynamic offsets come as `DynamicOffset` (= u32) in wgpu 30 — in
-        // BINDING-ORDER: 2 = LOSS, 3 = STEPDATA, 24 = 3.2 ADAMC (the t-slot
-        // of the per-step [c1, c2, 0, 1] constant grid; the reduce kernels
-        // decode their `t_slot()` base element from the same offset).
+        // BINDING-ORDER: 2 = LOSS, 3 = STEPDATA, 21 = P7 B2 NOISE, 24 = 3.2
+        // ADAMC (the t-slot of the per-step [c1, c2, 0, 1] constant grid;
+        // the reduce kernels decode their `t_slot()` base element from the
+        // same offset). LOSS/STEPDATA/ADAMC ride the 256 B STEPDATA slot
+        // stride; NOISE slides by ONE PAYLOAD ROW per step instead
+        // (`noise_row_stride = ht·4 rounded up to the 256 B dynamic-offset
+        // alignment` — the row t the integrate kernel decodes as its
+        // dynamic-offset slot index, so row content is selected by the
+        // per-step host offset, not by any kernel lane). The NOISE offset
+        // WRAPS at NOISE_ROWS (= 64 slot rows — the buffer's whole grid):
+        // rows s = step s are per-ordinal DISTINCT for the first 64 steps
+        // of a call and step t of a longer call re-binds row t % 64 — the
+        // exact row `build_noise_buffer` keyed to that step (first-64-wins
+        // row keying) — AND every offset stays inside the 64-row buffer
+        // (an unwrapped t ≥ 64 `t · stride` would fall out of bounds and
+        // fail wgpu's dynamic-offset validation; LOSS/STEPDATA/ADAMC need
+        // no wrap — their grids are window-slots wide, t < steps ≤ window).
+        let t_step = t * STEP_STRIDE as u32;
+        let t_noise =
+            (t % NOISE_ROWS as u32) * (noise_row_stride(self.topology.hidden_total() as u32) as u32);
         let offsets = [
-            t * STEP_STRIDE as u32,
-            t * STEP_STRIDE as u32,
-            t * STEP_STRIDE as u32,
+            t_step,  // 2 = LOSS (256 B slot)
+            t_step,  // 3 = STEPDATA (256 B slot; `cur_of`/`tgt_of` b-rows)
+            t_noise, // 21 = NOISE (one payload row per step; wraps mod 64)
+            t_step,  // 24 = 3.2 ADAMC (256 B slot; [c1, c2, 0, 1])
         ];
         pass.set_bind_group(0, &self.bg, &offsets);
         let b = self.batch;
@@ -2272,16 +2531,18 @@ impl Engine {
             dispatch_flat_1d(pass, &self.pipelines.reduce_bias, topo.readout);
             // P7 B3: apply the hidden-bias gradient at the same place in
             // the pass order where the readout bias learn runs (P8;
-            // dispatch_flat n×batch lanes over hidden_total × batch, the
-            // same lane shape update_ibias wrote — one owner per IBIAS
-            // entry, fixed batch order ⇒ deterministic). Same
+            // dispatch_flat_1d, ONE lane per hidden neuron (j = lane0(gid),
+            // batch as the fixed inner loop) — one owner per IBIAS/
+            // M_IBX entry, fixed batch order ⇒ deterministic; the
+            // kernel's documented lane contract, dispatch-shaped by the
+            // P7 B3 reduce_ibias over-dispatch fix). Same
             // --learn-bias gate as the accumulation above (update_ibias
             // overwrites every DELBIAS entry each learn step before this
             // reduce reads it, so a skipped accumulate + skipped apply is
             // exactly the frozen-bias contract; applying without
             // accumulating would read a stale scratch).
             if self.learn_bias {
-                flat(pass, &self.pipelines.reduce_ibias, ht);
+                dispatch_flat_1d(pass, &self.pipelines.reduce_ibias, ht);
             }
         }
     }
@@ -2657,17 +2918,27 @@ impl Engine {
         }
         // ── P7 B2: state-noise payload for this window ───────────────────
         //
-        // The [steps × hidden_total] Gaussian payload is uploaded ONCE per
-        // window (binding 21 is a plain whole-buffer read-only binding — no
-        // per-step dynamic offset needed, integrate indexes row t itself).
-        // steps (not the engine window!) is the payload length so
-        // run_window_steps partial windows stay in bounds. The payload
-        // length MUST follow the DISPATCHED window length (never a fixed
-        // window): a too-long upload would be an out-of-bounds queue write;
-        // a too-short one would leave rows t ≥ steps uninitialized for the
-        // NEXT call. run_burnin_window dispatches a FULL window (masked
+        // The per-SLOT Gaussian payload is uploaded ONCE per window
+        // (binding 21 is a DYNAMIC-OFFSET slot-row binding now — the
+        // LOSS/STEPDATA/ADAMC pattern): encode_step binds step t's
+        // dynamic offset to ROW t of the 64-row grid (row t = step t's
+        // per-neuron samples for steps ≤ NOISE_ROWS=64, i.e. every
+        // CLI-typical window byte-exactly; larger calls wrap rows mod 64
+        // and stay in bounds — see build_noise_buffer's ROW KEYING). The
+        // payload is ROW-PADDED (row_f = noise_row_stride/4 f32 per row;
+        // ht samples + zero pad), stream consumption unchanged
+        // (ordinals·n_hidden draws; the pad consumes no draws) — which is
+        // what makes this ONE contiguous write land every row s at the
+        // device offset its step binds (`s · noise_row_stride`; a dense
+        // ht·4-per-row packing would only agree when ht % 64 == 0).
+        // The upload holds min(steps, 64) rows so every row the dispatched
+        // steps read is freshly written (or zero) THIS call — never
+        // stale, never uninitialized. The payload length still follows
+        // the DISPATCHED window length (`min(steps, NOISE_ROWS)`), never
+        // a fixed window: a longer upload would be an out-of-bounds
+        // queue write; run_burnin_window dispatches a FULL window (masked
         // steps are an upload-semantic concern of the STEPDATA target
-        // column, not of the step count), so it also gets window-length
+        // column, not of the step count), so it also gets full-length
         // payloads; the noise FLOWS through masked windows (the ideas.md
         // point: perturb the dynamics, never the loss math) and through
         // frozen (learn=false) windows and in-training resets alike.

@@ -147,8 +147,10 @@ accepted set is a usage error, exit 2):
                          the plain clamped SGD with bias-corrected Adam
                          moments (memory = 2 f32/parameter, NOT batch
                          streams). The moments are ENGINE RUNTIME STATE —
-                         NOT saved in the model file — so a save/load or
-                         model load warm-restarts m = v = 0 (t resets to 0)
+                         NOT saved in the model file — so an engine
+                         construction or model load warm-restarts m = v = 0
+                         (t resets to 0); saving does NOT restart the
+                         running engine
                          (default off = the legacy clamped-SGD path;
                          train, run, chat)
   --adam-beta1 F         Adam first-moment decay, finite in [0,1) (default
