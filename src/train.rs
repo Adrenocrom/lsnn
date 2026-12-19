@@ -94,6 +94,18 @@
 //! never moves during the run (see `init_snapshot` in `run_train`, the
 //! `drift_stats` / `reservoir_verdict` helpers below `param_drift_l1` and
 //! the in-run_train summary block before the final `Model::save`).
+//!
+//! KP-TRAP FIX (task.md "Source fixes"): the per-window eval rows now also
+//! print the readout WOUT's absolute L1 mass as a TRAILING `wout` column —
+//! a silently decaying readout (the kp trap) was invisible in the
+//! W-dominated COMBINED drift column and is now visible per window, the
+//! same diagnostic the end-of-run block's `init drift WOUT: l1` endpoint
+//! record already gives for the run as a whole (no duplicate
+//! train-done summary line for it). The drift VALUE's text moved to the
+//! mixed format of `format_drift_l1` so sub-display-precision motion no
+//! longer collapses into `0.0000`; the `loss`/`acc` columns stay
+//! byte-compatible with run_experiments.sh's escape-gate parsers
+//! (`extract_loss_hits`/`extract_acc_hits`, awk fields $4/$6).
 
 use crate::gpu::{Engine, OptimCfg, StepKind};
 use crate::rng::{salt, SplitMix64};
@@ -777,11 +789,27 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
         // fresh post-reset snapshot). Computed BEFORE `drift_baseline` is
         // overwritten below.
         let mut drift = 0.0f32;
+        // KP-TRAP FIX (task.md "Source fixes" bullet 1): the absolute L1 norm
+        // of the readout WOUT matrix, printed on every logged window as the
+        // row's TRAILING `wout` column. A decaying/killed readout is
+        // invisible in the COMBINED drift column — that column is W-dominated
+        // (W 90.06% + WOUT 20.0% + bias 0.02% of the learnable floats) and
+        // reads sub-print-precision long before every family is still
+        // (task.md standing correction; sub-resolution motion now prints in
+        // scientific notation, see `format_drift_l1`) — while this column
+        // reports the readout's actual mass window-over-window: the kp
+        // collapse reads as `wout` sagging toward 0.0000 exactly (zero
+        // displays as zero, never as "below precision"). Derived from the
+        // SAME `after` snapshot the drift metric already read back —
+        // `read_model()` returns the whole `Model` including `wout`, so no
+        // second GPU readback is added.
+        let mut wout_l1: f64 = 0.0;
         if logged {
             let after = engine.read_model().map_err(|e| e.to_string())?;
             if let Some(prev) = &drift_baseline {
                 drift = param_drift_l1(prev, &after);
             }
+            wout_l1 = wout_l1_norm(&after.wout);
             drift_baseline = Some(after);
         }
 
@@ -888,12 +916,25 @@ pub fn run_train(cfg: &TrainCfg) -> Result<(), String> {
             // `logged` recomputed here stays in lockstep with the readback
             // gate above (same predicate, same window index).
             debug_assert!(logged);
+            // Eval-row format contract (run_experiments.sh:664-669 field map,
+            // run_experiments.sh:716/722 awk gate parsers): `loss` is $4 and
+            // `acc` is $6 — BYTE-COMPATIBLE positions, never reordered or
+            // re-formatted. The drift value sits at $9 (after the `drift L1`
+            // labels $7/$8) or later; it is NOT parsed by the gate, so its
+            // textual shape may grow digits (`format_drift_l1` — the old
+            // {:.4} collapsed sub-1e-4 motion into 0.0000, the "sub-print-
+            // precision" problem, task.md "Source fixes" bullet 2). The
+            // `wout` column ($10/$11) is a NEW TRAILING pair, appended after
+            // every existing column — the documented safe extension point
+            // ("appending a new trailing column after the current last
+            // column is the safe approach").
             println!(
-                "win {} loss {:.3} acc {:.3} drift L1 {:.4}",
+                "win {} loss {:.3} acc {:.3} drift L1 {} wout {:.4}",
                 i + 1,
                 w_loss,
                 w_acc,
-                drift
+                format_drift_l1(drift),
+                wout_l1
             );
         }
         if cfg.autosave_k > 0 && (i + 1) % cfg.autosave_k as u64 == 0 {
@@ -1078,6 +1119,49 @@ pub fn param_drift_l1(before: &Model, after: &Model) -> f32 {
         0.0
     } else {
         (sum / n as f64) as f32
+    }
+}
+
+/// Absolute L1 norm (sum of |w| — the house convention, cf. the init-drift
+/// block's per-family `l1` print) of the readout WOUT matrix.
+///
+/// Consumed by the per-window eval row's trailing `wout` column (the
+/// kp-trap fix): a decaying/dead readout is invisible in the W-dominated
+/// COMBINED drift column, but reads directly off this mass norm — exactly
+/// the diagnostic the end-of-run block's `init drift WOUT: l1 X` endpoint
+/// already gives, now per window (task.md "Source fixes" bullet 1).
+///
+/// f64 accumulation matching `param_drift_l1`/`drift_stats`: a ~1.3M-float
+/// W family summed in f32 visibly loses low-order digits (the campaign's
+/// l1 numbers, e.g. WOUT 2194.9/3000-window runs, need the precision).
+pub fn wout_l1_norm(wout: &[f32]) -> f64 {
+    wout.iter().map(|&w| (w as f64).abs()).sum()
+}
+
+/// Textual shape of the per-window `drift L1` value.
+///
+/// The old single `{:.4}` collapsed every sub-1e-4 (sub-display-precision)
+/// motion into `0.0000`, which campaign bookkeeping repeatedly misread as
+/// "weights frozen" (task.md "Source fixes" bullet 2 and the standing
+/// t8/t9 RESULT corrections). Mixed format (the task.md-suggested shape):
+/// below 9.9995e-4 print 3-digit scientific notation (still the same 3
+/// mantissa digits at the same rounding, but NO precision floor — an exact
+/// `0.0` prints `0.000e0`, visibly distinct from a real sub-1e-4 motion);
+/// at and above it keep the historical `{:.4}` fixed-point so
+/// previously-readable magnitudes are unchanged in text.
+///
+/// GATE-COMPATIBILITY: the run_experiments.sh escape gate
+/// (extract_loss_hits :716 / extract_acc_hits :722) parses $4/$6 only —
+/// the drift value's text may change shape freely.
+///
+/// Unit-pinned by `p9_format_drift_l1_exact_strings` (src/tests.rs); the
+/// row-shape parse pin on a real run lives in tests/cli_e2e.rs
+/// (`p_train_eval_row_wout_column_shape`).
+pub fn format_drift_l1(v: f32) -> String {
+    if v < 9.9995e-4 {
+        format!("{v:.3e}")
+    } else {
+        format!("{v:.4}")
     }
 }
 

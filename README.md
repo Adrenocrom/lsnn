@@ -94,13 +94,28 @@ repeats, and the loss/byte-accuracy metrics count each corpus position once
 per window (first presentation; the network still learns from every
 presentation).
 `steps_trained` accumulates `T` per window; loss / byte-accuracy / weight
-drift L1 print on the first and every 25th window. At the end of the run the
+drift L1 print on the first and every 25th window, as
+`win N loss X acc Y drift L1 D wout W`: the drift value uses a MIXED
+format (fixed point `{:.4}` at ≥ 9.9995e-4, 3-digit scientific
+`{:.3e}` below — sub-display-precision motion such as `5e-5` no longer
+collapses into a misleading `0.0000`; exact zero prints `0.000e0`),
+and the trailing `wout` column is the readout WOUT matrix's absolute
+L1 mass (sum of |w|) per window — a silently decaying readout (the kp
+trap), invisible in the W-dominated combined drift metric, is visible
+directly in this column (derived from the SAME `read_model()` readback
+the drift metric already takes — no second GPU readback is added; zero
+mass displays as an exact `0.0000`, never "below precision").
+`loss` stays awk-field $4 and `acc` stays $6
+(run_experiments.sh escape-gate compatibility; only the drift value's
+text and the appended trailing column changed). At the end of the run the
 summary additionally prints an ALWAYS-ON **init-relative drift block** (`init
 drift (vs pinned init, ideas.md readout-dominance check)` with the per-family
 `init drift W|WOUT|OUTBIAS|IBIAS: l1 X rel_l1 Y|n/a` lines and a final
 `verdict:` line) — see the B4 bullet under Mechanism below: it answers how
 far the recurrent weights moved from the model AS LOADED, distinct from the
 per-window RECENT drift line that re-baselines after every state reset.
+The init-drift block's WOUT row is the same mass norm as the per-window
+`wout` column, as a run-long endpoint record (no duplicate summary line).
 
 | flag | default | type & unit | valid range |
 |---|---|---|---|
@@ -764,6 +779,20 @@ Files written **before** the readout-skip block removal (still listing a
 retrain-or-regenerate message — no migration, and no version bump: the
 section layout is unchanged.
 
+**Integrity checksum (v4, section `9`)**: the writer ALWAYS appends a
+trailing checksum section `9` — exactly 2 u32 words (lo/hi halves of one
+FNV-1a 64-bit digest, offset basis `0xcbf29ce484222325`, prime
+`0x100000001b3`) computed over the serialized file bytes from the FIRST
+section header through the END of the last payload section (the
+checksum's own frame is necessarily outside the digest). The loader
+treats a MISSING section `9` as the legacy no-verdict shape — pre-checksum
+v4 artifacts (older `runs/*.lsnn`) load exactly as before; a PRESENT
+`9` is verified by re-hashing the on-disk section bytes and a mismatch
+hard-errors naming the file and the section (a spliced/wrong-count/
+misplaced checksum section is rejected as corruption too). Older binaries
+reading a new file hit "unknown section id 9" (a one-way writer-upgrade,
+accepted because only the new binary writes new files).
+
 Strict loader (schema, counts, duplicates, trailing bytes, non-finite
 floats incl. section 8); models load onto ANY matching engine. Byte-level
 contract: `validate()` requires exactly 256 input channels and a 256-way
@@ -773,9 +802,9 @@ load with a zero hidden bias.
 
 ## Tests
 
-`cargo test` runs five suites (**262** dev-binary tests after the
-`--reset-rates` wave; per-binary observable counts: 84 unit
-+ 58 CPU contract + 98 GPU contract (the kept T3–T39 pins incl. the 3.2/3.3
+`cargo test` runs the full suite — **287** tests green in the
+dated 2026-12-19 audit run; per-binary observable counts: 92 unit
++ 64 CPU contract + 108 GPU contract (the kept T3–T43 pins incl. the 3.2/3.3
 optimizer contract tests T30–T35: legacy bit-compat with both flags off (OFF-run == OFF-run
 bit-exact across all learned families and FB bit-identical to init), the
 Adam first-step formula on the reduce_out rig (bit-exact in the
@@ -793,24 +822,41 @@ ordinals, + the readout-descent pins T37–T39, + the new T40: the
 exact — the whole default-off trajectory contract), WOUT-only on the
 engine (FB + hidden W bit-identical twins, decayed WOUT l1 strictly
 smaller) with the decay OUTSIDE the Adam moment math (M_WOUT keeps the
-raw gradient moment))
-+ 17 CLI e2e (12 run-mode + the 3 chat tests living here count as chat;
-the 3.2/3.3 flag-governance/banner/REPL smoke is `r_optimizer_flags_e2e_smoke`,
-+ the fix-wave `s_optimizer_help_rows_say_chat` pin: all six
-`--adam*`/`--kp*` help rows name chat)
-+ 3 chat + 2 empirical validation harnesses (batch_control_e2e, the
+raw gradient moment), + the learn-bias batch pins T41–T42 (B = 2 IBIAS
+determinism on three independently seeded twin walks; batch replication
+invariance — d_B8 == d_B1 within the 8-term f32 fold tolerance, SGI and
+Adam) and + the T43 albert-fingerprint probe (a batch-16 learn-bias-on
+[256,256] run on the corpus.txt ring descends by > 0.25 nats over 60
+windows, with IBIAS live off its all-zero init, and the b16 vs b1
+last-6-mean ceiling gap ≤ 1.0 — the corrupted-engine anti-fingerprint,
+per-arm curves dumped to target/t43_albert_fingerprint.txt))
++ 18 CLI e2e (all in tests/cli_e2e.rs: the a–j run-mode pins —
+train→save→run/generate, the REPL learn/stats/quit smoke, learn-off save,
+mode-governance exit codes, position-independent --help,
+no-model-file-without-save, ring streaming, small-corpus + 1-byte ring,
+state-survives-save-load — plus the later waves' pins `n` reset/burn-in,
+`o` learn-bias, `t` init-wout zero, `r`/`s` 3.2/3.3 governor + help rows,
+`q` the K=3 empty-line REPL pin, `p` the drift-summary smoke and the
+2026-12-19 `p_train_eval_row_wout_column_shape`; the 3 chat tests live in
+the separate tests/chat_e2e.rs binary, counted as chat below)
++ 3 chat + the 2 empirical validation harnesses (batch_control_e2e, the
 batch-mean control; adam_kp_e2e, the 3.2/3.3 three-arm sgd/adam/adam-kp
 trajectory experiment, ~35 s). Honesty note: earlier
-headline numbers ("240 tests after the 3.2/3.3 fix wave") had drifted from
-the observable per-binary counts before the `--l2-wout` wave (the actual
-pre-wave total was 254); the authoritative decomposition is
-84 unit + 3 chat + 17 CLI + 58 CPU + 98 GPU + 1 adam_kp e2e (+ 1 batch-control
-investigation harness) = 262 dev-binary (the `--reset-rates` wave added the
+headline numbers ("240 tests after the 3.2/3.3 fix wave"; then "262
+tests after the `--reset-rates` wave") had drifted from the
+observable per-binary counts as further waves landed (the
+pre-wave totals 254/262 and a late "260 passing tests" reading in
+run_experiments.sh became stale with every append); the authoritative
+decomposition measured in the 2026-12-19 audit run is
+92 unit + 3 chat + 18 CLI + 64 CPU + 108 GPU + 1 adam_kp e2e
+(+ 1 batch-control investigation harness) = 287 dev-binary green
+(the `--reset-rates` wave added the
 two unit tests `reset_rates_parse_default_values_and_governance` and
 `reset_rates_cli_priority_merge_default_identity_and_trap` to src/tests.rs;
 a headline
 number that does not decompose into the harness totals was replaced by these
-observable ones rather than kept uncritically):
+observable ones rather than kept uncritically — re-measured, not
+extrapolated, on every doc edit):
 CPU contract (rng streams + salts incl. the P7 B2 SALT_NOISE registry note, topology
 packing/validate incl. 3-layer
 asymmetric and u32-carry guard, byte-level 256-in/256-out validation pin,
@@ -851,13 +897,19 @@ silent on this fixture, a documented design choice); T21 (reset→re-convergence
 speed, T11's rig
 verbatim) pins that after a full state reset re-training re-crosses the
 T11 threshold FAST (measured n2 = 38 < n1 = 57 windows, ratio 0.67) —
-the ideas.md fast-recovery reading: the knowledge lives in the weights) and CLI e2e (15 tests: the 12 run-mode
-ones —
+the ideas.md fast-recovery reading: the knowledge lives in the weights)
+and CLI e2e (18 tests in tests/cli_e2e.rs: the a–j run-mode pins —
 train → save → run REPL with learning → generate, mode-governance exit
 codes, position-independent --help, no-model-file-without-save, ring
 streaming past the corpus end, corpus-smaller-than-one-window-span +
-1-byte-corpus ring training, state-survives-save-load — plus the 3 chat
-tests (P6, tests/chat_e2e.rs): two learn turns with stats/tape/bot pins,
+1-byte-corpus ring training, state-survives-save-load — plus the later
+waves' `n_train_reset_burnin_smoke`, `o_train_learn_bias_smoke`,
+`t_init_wout_zero_train_smoke_and_governance`, the 3.2/3.3
+`r_optimizer_flags_e2e_smoke` + `s_optimizer_help_rows_say_chat`,
+`q_run_k3_empty_line_does_not_error`, `p_train_drift_summary_smoke` and
+the 2026-12-19 `p_train_eval_row_wout_column_shape`). Plus the 3 chat
+tests (P6, tests/chat_e2e.rs): two learn turns with
+stats/tape/bot pins,
 the bare-`chat` and `chat --hidden` exit-2 governance pins, and the
 learn-off turn pinning that a frozen turn adds NO steps_trained while
 still replying). Every GPU-touching test **soft-skips when no

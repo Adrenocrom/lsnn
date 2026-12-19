@@ -995,6 +995,112 @@ fn p_train_drift_summary_smoke() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// KP-trap logging fixes (task.md "Source fixes"): the per-window eval row
+/// now carries a TRAILING `wout` column — the readout WOUT matrix's
+/// absolute L1 mass — and a drift value formatted by `format_drift_l1`
+/// (mixed e-notation/fixed point) so sub-display-precision motion no
+/// longer collapses into `0.0000`. Shape pin: a real `lsnn train` run's
+/// first row must parse as
+///   win N loss X acc Y drift L1 D wout W
+/// with EXACTLY eleven whitespace tokens (win/loss/acc label+value pairs +
+/// the TWO-TOKEN `drift L1` label + the wout pair), the labels at awk
+/// fields 1/3/5/7 (run_experiments.sh's field map, :664-669) and the
+/// parsed values at $4/$6/$9/$11. This is the gate-compatibility proof
+/// AND the row-shape pin: appending `wout` AFTER every existing column
+/// keeps `loss` at $4 and `acc` at $6 byte-compatible with the escape-gate
+/// awk parsers (extract_loss_hits :716 reads $4, extract_acc_hits :722
+/// reads $6 — neither consumes the drift column's text, so the mixed
+/// drift format is free to change; run_experiments.sh itself is NOT
+/// edited here or anywhere in this change).
+///
+/// The WOUT-visibility arm: a fresh gaussian readout carries mass, so the
+/// win-1 row's `wout` value must be finite and > 0 — i.e. the mass IS
+/// being traced per window (the collapse itself — WOUT → 0.0000 — would
+/// now read directly off this column; its numeric monotonicity is a GPU
+/// scheduler property outside a 3-window smoke's scope, and the l1-sum
+/// arithmetic is unit-pinned by `p9_wout_l1_norm_convention`).
+#[test]
+fn p_train_eval_row_wout_column_shape() {
+    let dir = temp_dir("rowshape");
+    let corpus = dir.join("corpus.txt");
+    std::fs::write(&corpus, "abcabcabc".repeat(8)).unwrap();
+    let model = dir.join("m.lsnn");
+    let (code, out) = run(
+        &[
+            "train",
+            "--source",
+            corpus.to_str().unwrap(),
+            "--hidden",
+            "16,16",
+            "--window",
+            "8",
+            "--steps",
+            "3",
+            "--save",
+            model.to_str().unwrap(),
+            "--seed",
+            "7",
+        ],
+        None,
+    );
+    if skipped(code, &out) {
+        eprintln!("SKIP e2e p_rowshape: no GPU adapter");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    assert_eq!(code, 0, "row-shape training failed:\n{out}");
+    let row = out
+        .lines()
+        .find(|l| l.starts_with("win "))
+        .expect("at least one eval row (window 1 always logs):\n{out}");
+    let toks: Vec<&str> = row.split_whitespace().collect();
+    assert!(
+        toks.len() == 11,
+        "eval row must have exactly 11 tokens (win/loss/acc pairs + the \
+         two-token `drift L1` label + the wout pair), got {} in {row:?}\n{out}",
+        toks.len()
+    );
+    assert_eq!(toks[0], "win", "field 1 label: {row:?}");
+    assert!(toks[1].parse::<u32>().is_ok(), "win number parses: {row:?}");
+    assert_eq!(toks[2], "loss", "field 3 label: {row:?}");
+    assert!(toks[3].parse::<f32>().is_ok(), "field 4 value (loss, the gate's $4): {row:?}");
+    assert_eq!(toks[4], "acc", "field 5 label: {row:?}");
+    assert!(toks[5].parse::<f32>().is_ok(), "field 6 value (acc, the gate's $6): {row:?}");
+    assert_eq!(toks[6], "drift", "field 7 label: {row:?}");
+    assert_eq!(toks[7], "L1", "field 8 label: {row:?}");
+    // The drift VALUE — mixed format of format_drift_l1: scientific
+    // ("5.000e-5", incl. the zero mantissa "0.000e0") or historical fixed
+    // point ("0.0011"). Both parse as f64 and must be finite (>= 0: it is
+    // a mean of absolute deltas).
+    let drift = toks[8]
+        .parse::<f64>()
+        .expect("field 9 value parses as f64 (mixed format_drift_l1 shape):\n{out}");
+    assert!(
+        drift.is_finite() && drift >= 0.0,
+        "drift value finite >= 0, got {drift} in {row:?}"
+    );
+    assert_eq!(toks[9], "wout", "field 10 label (the NEW trailing column): {row:?}");
+    let wout = toks[10]
+        .parse::<f64>()
+        .expect("field 11 value (wout l1) parses as f64:\n{out}");
+    assert!(
+        wout.is_finite() && wout >= 0.0,
+        "wout mass finite >= 0, got {wout} in {row:?}"
+    );
+    // Fresh gauss readout ⇒ the initial WOUT mass is nonzero: the column
+    // visibly carries a real (non-degenerate) mass value.
+    assert!(
+        wout > 0.0,
+        "fresh-model win-1 row must carry a positive wout mass (the kp-trap \
+         column is live), got {wout} in {row:?}"
+    );
+    // Nothing may follow the wout VALUE (the columns end exactly here —
+    // future extensions append AFTER with a new label+pair by the same
+    // trailing-column contract this pin freezes).
+    assert_eq!(toks.len(), 11, "the row must end at the wout value: {row:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Extract the "steps_trained N" counter of the LAST `/stats` line (the
 /// banner's "loaded: … (steps_trained N)" line is older, so the reverse
 /// scan finds the `/stats` line first).

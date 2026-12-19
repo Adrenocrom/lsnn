@@ -23,6 +23,12 @@
 //!   8 = hbias   (P7 B3, len = topology.hidden_total() — the learnable hidden
 //!                bias current I_bias; the writer ALWAYS writes it in v4
 //!                files, all-zeros when never learned)
+//!   9 = checksum (u32 WORDS, exactly 2 — lo/hi halves of the FNV-1a 64-bit
+//!                digest over the byte range from the first section header
+//!                byte through the end of the last payload section; the
+//!                writer ALWAYS emits it, v4 files written before the
+//!                checksum existed simply lack it and load with no
+//!                integrity verdict)
 //! ```
 //! v3 adds the FULL NETWORK STATE sections — the recurrent/adaptive buffers
 //! that carry the network's context across steps. Without them a reload is
@@ -76,6 +82,24 @@
 //! (old headers legitimately lack them and load as 0.0 = the unset
 //! sentinel, see `Meta`); the current writer ALWAYS emits both.
 //!
+//! The checksum section 9 rides the same version-free optional-on-read
+//! shape (the eta_bias/l2_wout optionality precedent, but as a SECTION
+//! instead of a header key): the current writer ALWAYS emits it; a v4
+//! file written before the checksum existed carries no section 9 and
+//! still loads — with NO integrity verdict (the t7 l2_wout pattern:
+//! always-on writes, optional reads, per-version section-id gate widened
+//! in the same no-version-bump style). Present ⇒ the loader recomputes
+//! FNV-1a-64 over the re-read section bytes (first section header through
+//! the last payload section, EXCLUDING the checksum section's own frame —
+//! the reader hashes on-disk bytes, not the in-memory image it just
+//! built, so a corrupted frame or a corrupted/shortened payload both
+//! poison the digest) and hard-errors on mismatch naming the file and
+//! the section; absent ⇒ legacy verdict-free load (see
+//! `load_checksum`'s WHY comments). Older binaries reading a NEW file hit
+//! "unknown section id 9" — a forward-reader break accepted because only
+//! this new binary writes new files (v4 files are version-compatible
+//! section-wise; the section list is extended in place, VERSION stays 4).
+//!
 //! Float roundtrip: numbers are written with `{:e}` (shortest roundtrip
 //! digits); the writer verifies the string parses back bit-exactly as f32 and
 //! falls back to a `"f32bits:xxxxxxxx"` string marker otherwise. Non-finite
@@ -93,7 +117,17 @@ pub const MAGIC: &[u8; 8] = b"LSNNMODL";
 /// cold boot. v1 files are REJECTED (square feedback matrix + no
 /// `r_target` key). v4 files written before the readout-skip removal are
 /// REJECTED too (their header lists a block kind that no longer parses;
-/// no version bump — the section layout is unchanged).
+/// no version bump — the section layout is unchanged). The integrity
+/// checksum (section 9) rides the same no-bump extension style with a
+/// deliberate ASYMMETRY: this reader accepts v4 files with AND without
+/// section 9 (old-run artifacts keep loading), while any OTHER binary
+/// reading a section-9 file without knowing id 9 hits its own
+/// "unknown section id" path — see the module doc's forward-reader note.
+/// The l2_wout META key's t7 precedent never had this problem because a
+/// key splice keeps the byte shape for old keys — but the eta_bias
+/// doc's framing ("old readers reject ids ≥ N the same way this loader
+/// rejects unknown ids in older versions") is exactly the accepted
+/// situation here, mirrored to the new N = 10 boundary of this reader.
 pub const VERSION: u32 = 4;
 /// Oldest file version this loader still accepts (v2 = parameters only).
 pub const MIN_VERSION: u32 = 2;
@@ -126,8 +160,20 @@ pub const SEC_EPSA: u32 = 7;
 /// writer ALWAYS writes it (all-zeros when never learned); a v2/v3 file
 /// legitimately lacks it and the loader fills zeros.
 pub const SEC_HBIAS: u32 = 8;
+/// Integrity checksum (the documented sweep-3 gap): 2 words — the lo/hi
+/// 32-bit halves of an FNV-1a 64-bit digest with the standard offset basis
+/// `0xcbf29ce484222325` and prime `0x100000001b3`, computed over the byte
+/// range `[first_section_header_byte, end_of_last_payload_section)`
+/// (byte-exact specification in `load_checksum` and the module doc).
+/// WHY FNV-1a 64: a 64-bit digest over an f32-quantised payload catches
+/// every realistic single-bit flip and every truncation that leaves a
+/// parseable frame (collision odds vs a random flip ≈ 2⁻⁶⁴), costs one
+/// pass and ZERO crate dependencies (checked Cargo.toml first; no new
+/// dependency is permitted for this fix). A v4 writer ALWAYS appends it;
+/// pre-checksum v4 files legitimately lack it and load with NO verdict.
+pub const SEC_CHECKSUM: u32 = 9;
 /// Number of section ids the v4 format defines.
-pub const SEC_COUNT: usize = 9;
+pub const SEC_COUNT: usize = 10;
 
 /// Per-buffer PRNG salts (see `rng::salt`). Each buffer gets its own stream
 /// `SplitMix64::new(salt(seed, SALT_*))` so buffers are independent for a
@@ -265,6 +311,14 @@ pub struct StateBlob {
     pub batch: u32,
     /// Training cursor: how many corpus bytes had been fed to the network
     /// when the state was captured. 0 = unset (run/generate modes).
+    ///
+    /// RING SEMANTICS (the GAP-2 bound-check's WHY): this is a CUMULATIVE
+    /// RING BYTE COUNTER, not an in-corpus offset — it counts every byte
+    /// the ring advanced, so it is EXPECTED to exceed `corpus_len` on any
+    /// long run (the runs/t8.lsnn artifact stores cursor 192000 over a
+    /// 1357-byte corpus; train.rs ring-wraps `(pos0 % corpus_len)` per
+    /// window). Do NOT "fix" an out-of-range cursor here — in-coherence
+    /// lives only in the pairs rejected at the load-side bound-check.
     pub cursor: u64,
     /// Length of the corpus the cursor refers to; 0 = unset. A resume only
     /// trusts the cursor when the corpus length still matches.
@@ -487,6 +541,11 @@ impl Model {
     /// (the header keeps the v2-shaped two keys).
     /// v4 (P7 B3): the hidden-bias section 8 is ALWAYS appended last (even
     /// all-zeros), after the optional state sections.
+    /// v4 checksum: the trailing integrity-checksum section 9 is ALWAYS
+    /// appended after section 8 (its FNV-1a 64 digest covers the exact
+    /// serialized byte range `[first section header, end of section 8)`;
+    /// the loader treats a MISSING section 9 as the legacy no-verdict
+    /// shape — see `load`'s checksum paragraph).
     pub fn save(&self, path: &Path) -> Result<(), String> {
         self.topology.validate()?;
         let sc = self.topology.synapse_count();
@@ -585,6 +644,18 @@ impl Model {
         buf.extend_from_slice(&VERSION.to_le_bytes());
         buf.extend_from_slice(&(json.len() as u32).to_le_bytes());
         buf.extend_from_slice(json.as_bytes());
+        // The checksum's protected range STARTS here (byte offset 16 +
+        // json_len = the first section-header byte): everything before it —
+        // magic, version word, json_len, header JSON — is intentionally
+        // OUTSIDE the digest. Rationale: the header is re-parsed and
+        // re-validated STRUCTURALLY on load (strict JSON schema + the
+        // versioned section-id gate + every count bound), so a header
+        // corruption already fails loudly without any checksum; covering
+        // the payload sections' exact serialized bytes (frames included)
+        // is where the checksum adds the load-silently protection. (A
+        // header-vs-payload length mismatch can equally not hide: the
+        // section stream is byte-fenced by the per-section count bound.)
+        let header_end = buf.len();
         write_section(&mut buf, SEC_WEIGHTS, &self.weights)?;
         write_section(&mut buf, SEC_WOUT, &self.wout)?;
         write_section(&mut buf, SEC_BIAS, &self.bias)?;
@@ -597,12 +668,32 @@ impl Model {
             write_section(&mut buf, SEC_X1IN, &st.x1in)?;
             write_section(&mut buf, SEC_EPSA, &st.epsa)?;
         }
-        // v4 (P7 B3): the hidden-bias parameter section closes the file in
-        // strictly ascending id order (0..3 < 4..7 < 8). The writer ALWAYS
+        // v4 (P7 B3): the hidden-bias parameter section closes the PAYLOAD
+        // in strictly ascending id order (0..3 < 4..7 < 8). The writer ALWAYS
         // writes it (even all-zeros) so a v4 file is strictly
         // self-describing — the loader treats a missing section 8 in a v4
         // file as corruption, mirroring the four parameter sections.
         write_section(&mut buf, SEC_HBIAS, &self.hbias)?;
+        // v4 integrity checksum (the documented sweep-3 gap): ALWAYS append
+        // the trailing checksum section 9. The digest covers the already-
+        // serialized range `[first section header, end of section 8)` —
+        // computed over the exact BYTES this writer emits (section frames
+        // included), so a reader that re-hashes the same re-read range
+        // verifies the file's integrity bit for bit; the checksum's own
+        // frame is necessarily outside the range. A checksum is the ONLY
+        // payload section with an OPTIONAL-on-read loader contract (see
+        // load_checksum) — but the writer is strictly ALWAYS-emit (even for
+        // a checksum-never-changed all-fresh model), the t7 l2_wout
+        // always-emit / optional-read symmetry.
+        //
+        // Forward-reader note (honest): an OLDER lsnn binary reading this
+        // file hits its own "unknown section id 9" (its max-id gate is
+        // section 8) and refuses the load. Accepted: only new binaries
+        // write new files; every existing runs/*.lsnn artifact predates
+        // this section and stays checksum-less (and loadable both ways).
+        let payload_end = buf.len();
+        let digest = fnv1a64(&buf[header_end..payload_end]);
+        write_checksum_section(&mut buf, digest)?;
         // Atomic publish: write the .tmp sibling, then rename over `path`.
         let tmp = {
             let mut name = path.as_os_str().to_os_string();
@@ -637,6 +728,25 @@ impl Model {
     /// (missing = error) and defaults to zeros in v2/v3 files; a section id
     /// 8 in a version < 4 file is rejected like v2 rejects ids 4..7
     /// ("section id {id} is not valid in version {version}").
+    ///
+    /// v4 checksum (section 9): OPTIONAL on read (the t7 l2_wout optional
+    /// key precedent, as a section — see the module doc). Present ⇒ the
+    /// FNV-1a 64 digest over the re-read `[first section header, last
+    /// payload section end)` byte range is hard-compared against the
+    /// stored one and a mismatch is a load ERROR naming the file + both
+    /// digests ("truncation or corruption"); absent ⇒ NO verdict, the
+    /// legacy checksum-less v4 artifacts (runs/*.lsnn) keep loading.
+    /// Strict frame shape even when only the checksum was spliced/broken:
+    /// count must be exactly 2 words and the section must be the file's
+    /// LAST one.
+    ///
+    /// v4 cursor bound-check (the other documented sweep-3 gap): the state
+    /// header is rejected when `cursor > 0 && corpus_len == 0` (no writer
+    /// produces that pair). The cursor is a CUMULATIVE RING BYTE COUNTER,
+    /// NOT an in-corpus offset — `cursor > corpus_len` is the healthy ring
+    /// shape (the t8 artifact documents cursor 192000 over a 1357-byte
+    /// corpus; train.rs ring-wraps per window) and is deliberately NOT
+    /// rejected — see the WHY comment at the check site in `load`.
     pub fn load(path: &Path) -> Result<Model, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("load {}: {e}", path.display()))?;
         if bytes.len() < 16 {
@@ -682,6 +792,14 @@ impl Model {
         // refractory counter is a u32, not a float).
         let mut sections: [Option<Vec<u32>>; SEC_COUNT] = std::array::from_fn(|_| None);
         let mut pos = 16 + json_len;
+        // End offset of the LAST PAYLOAD section (id < SEC_CHECKSUM), i.e.
+        // exactly where the checksum's protected byte range ends: the
+        // payload sections are written strictly ascending with the checksum
+        // last, so the final non-checksum section's end IS the protected
+        // end (0 = the file carries no payload sections — impossible for a
+        // valid save, but the guard keeps the hash of a corrupted-into-
+        // nothing file harmless).
+        let mut last_payload_end: usize = 0;
         while pos < bytes.len() {
             if bytes.len() - pos < 8 {
                 return Err("load: truncated section header".to_string());
@@ -692,13 +810,14 @@ impl Model {
             // Per-version section-id gate: a section id the file's version
             // does not define is a format error, not a silently ignored
             // extension. v2 rejects ids >= 4 (SEC_NEUR), v3 rejects id >= 8
-            // (SEC_HBIAS) — extended per the P7 B3 v4 bump.
+            // (SEC_HBIAS), v4 rejects ids >= 10 (SEC_CHECKSUM is the v4-era
+            // last id — see the max_id comment below for the asymmetry).
             let max_id = if version < STATE_VERSION {
                 SEC_NEUR - 1
             } else if version < HBIAS_VERSION {
                 SEC_EPSA
             } else {
-                SEC_HBIAS
+                SEC_CHECKSUM
             };
             if id > max_id {
                 return Err(format!(
@@ -720,13 +839,26 @@ impl Model {
                     "load: truncated section {id} payload ({count} {unit})"
                 ));
             }
+            // The checksum section must be EXACTLY one u64 (2 words): a
+            // hand-spliced 0-word/1-word/3+-word "checksum" is corruption,
+            // not a digest (it would otherwise load as a bogus-but-parseable
+            // verdict or shift the whole interpretation of the file).
+            if id == SEC_CHECKSUM && count != 2 {
+                return Err(format!(
+                    "load: section {SEC_CHECKSUM} count {count} != expected 2 (u64 digest)"
+                ));
+            }
             let mut data = Vec::with_capacity(count as usize);
             for k in 0..count {
                 let word = u32::from_le_bytes(
                     bytes[pos..pos + 4].try_into().expect("section word"),
                 );
                 pos += 4;
-                if id != SEC_NEUR {
+                // NEUR and CHECKSUM payloads are RAW u32 words (refractory
+                // counters, digest halves): they are decoded VERBATIM and
+                // must NOT go through the float finiteness gate (a digest
+                // half-word is legal non-finite f32 bits).
+                if id != SEC_NEUR && id != SEC_CHECKSUM {
                     let f = f32::from_bits(word);
                     if !f.is_finite() {
                         return Err(format!(
@@ -735,6 +867,20 @@ impl Model {
                     }
                 }
                 data.push(word);
+            }
+            // The checksum is strictly the LAST section of the frame order
+            // (the writer appends it after every payload section). A
+            // checksum followed by any other section means re-spliced bytes
+            // the writer never produced — refuse rather than trust a digest
+            // whose protected range has already been tampered with by the
+            // splice itself.
+            if id == SEC_CHECKSUM && pos < bytes.len() {
+                return Err(format!(
+                    "load: {SEC_CHECKSUM} (checksum) must be the last section"
+                ));
+            }
+            if id < SEC_CHECKSUM {
+                last_payload_end = pos;
             }
             sections[id as usize] = Some(data);
         }
@@ -822,6 +968,98 @@ impl Model {
             }
             None => vec![0.0f32; topology.hidden_total() as usize],
         };
+        // ── Integrity checksum verdict (the documented sweep-3 gap) ──────
+        //
+        // OPTIONAL on read, exactly the t7 l2_wout META-KEY precedent
+        // (writer ALWAYS emits; reader: present ⇒ authoritative, absent ⇒
+        // sentinel), but as a SECTION. Present ⇒ hard-verify; absent ⇒ load
+        // with NO verdict (a v4 file written before the checksum existed —
+        // every runs/*.lsnn artifact, e.g. the planned warm-start target
+        // runs/t8.lsnn — still loads untouched).
+        //
+        // WHY this protected byte range: the digest is recomputed over the
+        // SAME range the writer hashed — the freshly RE-READ section bytes
+        // `[first section header, last payload section end)`, framing words
+        // included, checksum frame excluded (`checksum_protected_range`). A
+        // reader-side hash over the in-memory image the loader just BUILT
+        // would only verify the loader against itself (it would re-hash the
+        // section values it already decoded — bit flips would already have
+        // been laundered into "legitimate" values long before any verdict);
+        // hashing the on-disk bytes they were decoded FROM is what makes a
+        // storage flip or a truncated append detectable. Payload values NOT
+        // covered: any corruption the header JSON carries (rejected by the
+        // strict schema + bound parsing) or the v-word/magic carry
+        // (rejected outright) — see the save-side range-seam comment.
+        if let Some(words) = sections[SEC_CHECKSUM as usize].take() {
+            // Pathological corner first: a file with the checksum section
+            // but NO payload sections (last_payload_end still 0) has no
+            // range to hash — refuse it before slicing (a
+            // `bytes[start..0]` slice would panic; the writer can never
+            // produce this shape).
+            if last_payload_end == 0 {
+                return Err(
+                    "load: section 9 (checksum) present but the file carries no \
+                     payload sections (truncated or corrupted file)"
+                        .to_string(),
+                );
+            }
+            let protected = checksum_protected_range(&bytes, json_len, last_payload_end);
+            // words[0] = lo half, words[1] = hi half (little-endian u64).
+            let stored = u64::from(words[0]) | (u64::from(words[1]) << 32);
+            let h = fnv1a64(protected);
+            if h != stored {
+                // Silent acceptance of a mismatching digest is exactly the
+                // defect this closes: name the file, the section/frame,
+                // and both digests.
+                return Err(format!(
+                    "load {}: section {SEC_CHECKSUM} checksum mismatch \
+                     (truncation or corruption): expected digest {h:016x}, \
+                     stored {stored:016x}",
+                    path.display()
+                ));
+            }
+            // Verdict PASSED — continue (no marker needed: every later
+            // section/frame error path rejects independently).
+        }
+        // ── GAP 2: the resume cursor rides the header unvalidated ────────
+        //
+        // The state header's cursor/corpus_len are now bound-checked for
+        // INTERNAL coherence. Deliberately NOT checked: `cursor <=
+        // corpus_len` — the cursor is a CUMULATIVE RING BYTE COUNTER, not
+        // an in-corpus offset (src/train.rs:511-531: `pos0 = cursor`
+        // verbatim, ring-wrapped per window at `(pos0 % corpus_len)`,
+        // train.rs:625; savefile.rs:266-270's own field doc already says
+        // "0 = unset"). run_experiments.sh:528 / task.md:563 document the
+        // runs/t8.lsnn artifact legitimately storing cursor 192000 over a
+        // 1357-byte corpus, and the pre-registered t11w warm start resumes
+        // exactly that (task.md:563 "(5)"); a savefile-side `cursor >
+        // corpus_len` reject would hard-break that artifact's load (and
+        // every future ≥10k-step save — the overflow needs no corruption).
+        // An out-of-range-but-same-length cursor is equally harmless at
+        // the ring: every window reads `(base + i) % corpus_len`, and
+        // train.rs's `cursor > 0 && clen == corpus_len` arm resumes it
+        // exactly like any other phase (the saved NEXT-window position is
+        // what the ring continues from — no in-validity exists).
+        //
+        // What IS incoherent (and rejected here): `cursor > 0` with
+        // `corpus_len == 0` — no writer can produce that pair (train mode
+        // saves stamp corpus_len > 0 — an empty corpus is refused at
+        // train.rs:269 before any window; run/chat saves stamp cursor 0
+        // with corpus_len 0, src/run.rs:725, src/gpu.rs:3526-3527
+        // `cursor: 0, corpus_len: 0`), so the file was truncated,
+        // hand-edited or corrupted past the checksum. The mirror
+        // `corpus_len > 0` with `cursor == 0` stays legal (a warm-captured
+        // but never-advanced state; train.rs's `cursor > 0` arms ignore it
+        // without needing a reject — the "no training cursor" notice
+        // fires, train.rs:532-534).
+        if let Some((_, cursor, corpus_len)) = state_header {
+            if cursor > 0 && corpus_len == 0 {
+                return Err(format!(
+                    "state: cursor {cursor} > 0 but corpus_len is 0 (truncated \
+                     or corrupted file)"
+                ));
+            }
+        }
         // v3: rebuild the state blob (all four sections are present here —
         // the consistency check above guaranteed it).
         let state = match state_header {
@@ -1019,6 +1257,63 @@ fn write_section_u32(buf: &mut Vec<u8>, id: u32, data: &[u32]) -> Result<(), Str
         buf.extend_from_slice(&w.to_le_bytes());
     }
     Ok(())
+}
+
+/// FNV-1a 64-bit (the 32→64 variant of the Fowler–Noll–Vo hash): offset
+/// basis `0xcbf29ce484222325`, prime `0x00000100000001b3`, per byte
+/// `h = (h ^ byte) * prime`. Dependency-free (checked Cargo.toml first:
+/// pollster/bytemuck/wgpu only — no hash crate may be ADDED for this fix),
+/// one pass, deterministic across platforms, and trivially re-implementable
+/// by an external verifier pinning the format. Documented constants match
+/// the canonical FNV-1a 64 specification (and its known test vectors).
+pub const FNV1A64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+pub const FNV1A64_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// FNV-1a 64 over a byte slice (the checksum's whole algorithm; public for
+/// the contract tests that pin the digest against the canonical vectors).
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h = FNV1A64_OFFSET_BASIS;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(FNV1A64_PRIME);
+    }
+    h
+}
+
+/// Frame of the trailing integrity-checksum section the v4 writer appends
+/// AFTER every payload section: `[u32 id 9][u32 count 2][u64le digest]`.
+/// `digest` is the ALREADY-COMPUTED FNV-1a 64 over the serialized byte
+/// range the section protects — from the first section header byte to the
+/// end of the last payload section (see the module doc + the `save` call
+/// site for the WHY of the range). 2 words = one u64: the checksum rides
+/// the same every-section `[id][count][count × u32le]` framing the loader
+/// parses, so no special reader arm is needed beyond accepting/
+/// optionally-demanding id 9.
+fn write_checksum_section(buf: &mut Vec<u8>, digest: u64) -> Result<(), String> {
+    write_section_u32(buf, SEC_CHECKSUM, &[digest as u32, (digest >> 32) as u32])
+}
+
+/// Recompute the writer's protected byte range from the ON-DISK section
+/// bytes the loader just parsed: `[8-byte magic+version+json_len prefix |
+/// json_len-byte header][section frames...]` — the range STARTS at the
+/// first section header (16 + json_len) and ENDS at the last payload
+/// section's last payload byte (the checksum section's own frame +
+/// payload are EXCLUDED: the digest cannot include itself; excluding only
+/// the framing while hashing the payload words would also be defensible,
+/// but hashing the whole range INCLUDING all framing bytes gives the
+/// verifier strictly more covered mutations — a tampered or duplicated
+/// frame header of any payload section flips the digest too).
+///
+/// Returns the byte range as a slice of `bytes` — the caller hashes this
+/// SAME slice both for the verdict computation and (after the section
+/// loop) for the expected-digest comparison, so a mid-loop truncation or
+/// a re-spliced file always invalidates cleanly (see the call-site WHY).
+fn checksum_protected_range<'a>(
+    bytes: &'a [u8],
+    json_len: usize,
+    last_payload_end: usize,
+) -> &'a [u8] {
+    &bytes[16 + json_len..last_payload_end]
 }
 
 /// f32 → JSON number token, bit-exactly: `{:e}` shortest roundtrip digits,
@@ -2770,10 +3065,17 @@ mod tests {
         let bytes = std::fs::read(&p).unwrap();
         std::fs::remove_file(&p).unwrap();
         let offs = section_offsets(&bytes);
-        assert_eq!(offs.len(), 9, "four parameter + four state + hbias (v4)");
+        assert_eq!(
+            offs.len(),
+            10,
+            "four parameter + four state + hbias + checksum (v4)"
+        );
         // Splice section 5 (y) out of the file: the remaining sections 4, 6
         // and 7 are still there, so the loader must notice that the state
-        // set is incomplete.
+        // set is incomplete. (The spliced file drops the checksum's
+        // protected bytes with section 5; the loader's state-set error
+        // fires BEFORE any checksum verdict — the section 5 splice never
+        // reaches the id-9 arm.)
         let (_, off5, cnt5) = *offs
             .iter()
             .find(|(id, _, _)| *id == SEC_Y)
@@ -2967,8 +3269,8 @@ mod tests {
         let ids: Vec<u32> = offs.iter().map(|(id, _, _)| *id).collect();
         assert_eq!(
             ids,
-            vec![SEC_WEIGHTS, SEC_WOUT, SEC_BIAS, SEC_FB, SEC_HBIAS],
-            "a state-less v4 file must carry exactly the parameter sections + 8"
+            vec![SEC_WEIGHTS, SEC_WOUT, SEC_BIAS, SEC_FB, SEC_HBIAS, SEC_CHECKSUM],
+            "a state-less v4 file must carry exactly the parameter sections + 8 + the checksum 9"
         );
         let back = Model::load(&p).unwrap_or_else(|e| panic!("load: {e}"));
         std::fs::remove_file(&p).unwrap();
@@ -2985,8 +3287,8 @@ mod tests {
             .collect();
         assert_eq!(
             ids2,
-            vec![SEC_WEIGHTS, SEC_WOUT, SEC_BIAS, SEC_FB, SEC_NEUR, SEC_Y, SEC_X1IN, SEC_EPSA, SEC_HBIAS],
-            "ids must be strictly ascending with 8 last"
+            vec![SEC_WEIGHTS, SEC_WOUT, SEC_BIAS, SEC_FB, SEC_NEUR, SEC_Y, SEC_X1IN, SEC_EPSA, SEC_HBIAS, SEC_CHECKSUM],
+            "ids must be strictly ascending with the payload closing at 8 and the checksum 9 last"
         );
         let back2 = Model::load(&p2).unwrap_or_else(|e| panic!("load: {e}"));
         std::fs::remove_file(&p2).unwrap();
@@ -3008,10 +3310,26 @@ mod tests {
         model.save(&p).unwrap();
         let bytes = std::fs::read(&p).unwrap();
         std::fs::remove_file(&p).unwrap();
-        // Splice off the trailing section 8 (its [id][count][payload]).
+        // Splice off BOTH trailing non-v3 sections (the v4 file's tail is
+        // [section 8][checksum section 9]): a legacy v3 file carried
+        // NEITHER section 8 NOR the checksum. Drop the whole tail after
+        // section 7 and rewrite the version word to 3 — the loader must
+        // fill hbias with zeros (legacy shape, no error) with NO checksum
+        // verdict (the pre-checksum artifact contract).
         let offs = section_offsets(&bytes);
-        let (_, off8, cnt8) = *offs.last().expect("sections present");
-        assert_eq!(off8 + 8 + cnt8 as usize * 4, bytes.len(), "section 8 is last");
+        let (_, off8, _) = *offs
+            .iter()
+            .find(|(id, _, _)| *id == SEC_HBIAS)
+            .expect("section 8 present");
+        // The checksum (if present) starts right after section 8's frame.
+        let tail_is_checksum = offs
+            .last()
+            .map(|(id, _, _)| *id == SEC_CHECKSUM)
+            .unwrap_or(false);
+        assert!(
+            tail_is_checksum,
+            "fixture premise: the current writer ALWAYS appends the checksum section"
+        );
         let v3_bytes = bytes[..off8].to_vec();
         let mut v3 = v3_bytes.clone();
         v3[8..12].copy_from_slice(&3u32.to_le_bytes());
@@ -3043,7 +3361,14 @@ mod tests {
         let bytes = std::fs::read(&p).unwrap();
         std::fs::remove_file(&p).unwrap();
         let offs = section_offsets(&bytes);
-        let (_, off8, _) = *offs.last().expect("sections present");
+        // The splice point is SECTION 8's start — NOT the file's last
+        // section (the checksum 9 now trails it; splicing at the file tail
+        // would produce a "must be the last section" rejection instead of
+        // the targeted missing-8 error).
+        let (_, off8, _) = *offs
+            .iter()
+            .find(|(id, _, _)| *id == SEC_HBIAS)
+            .expect("section 8 present");
         let v4_no8 = bytes[..off8].to_vec();
         // keep VERSION = 4 (the source file's own version word)
         let p4 = tmp_path("v4_no8");
@@ -3107,13 +3432,29 @@ mod tests {
         model.save(&p).unwrap();
         let bytes = std::fs::read(&p).unwrap();
         std::fs::remove_file(&p).unwrap();
-        // Append a SECOND section 8 (same payload as the first).
-        let mut b = bytes.clone();
-        b.extend_from_slice(&SEC_HBIAS.to_le_bytes());
-        b.extend_from_slice(&(topo.hidden_total() as u32).to_le_bytes());
-        for i in 0..topo.hidden_total() as usize {
-            b.extend_from_slice(&model.hbias[i].to_le_bytes());
-        }
+        // INSET a SECOND section 8 (same payload as the first) between the
+        // last payload section (8) and the trailing checksum: the loader
+        // must reject the duplicate id. (Appending the second 8 after the
+        // checksum would take the "checksum must be the last section"
+        // frame error instead — the duplicate arm is what this test pins.)
+        let section8 = {
+            let mut s = Vec::new();
+            s.extend_from_slice(&SEC_HBIAS.to_le_bytes());
+            s.extend_from_slice(&(topo.hidden_total() as u32).to_le_bytes());
+            for i in 0..topo.hidden_total() as usize {
+                s.extend_from_slice(&model.hbias[i].to_le_bytes());
+            }
+            s
+        };
+        // The checksum section is the file's last frame (the writer's
+        // contract); its start offset is where the duplicate is inserted.
+        let offs = section_offsets(&bytes);
+        let (last_id, off_c, _) = *offs.last().expect("sections present");
+        assert_eq!(last_id, SEC_CHECKSUM, "fixture premise: the checksum trails");
+        let mut b = Vec::new();
+        b.extend_from_slice(&bytes[..off_c]);
+        b.extend_from_slice(&section8);
+        b.extend_from_slice(&bytes[off_c..]);
         let p2 = tmp_path("dup8");
         std::fs::write(&p2, &b).unwrap();
         let r = Model::load(&p2);
@@ -3141,16 +3482,22 @@ mod tests {
         assert!(msg.contains("hbias"), "{msg}");
         assert!(!p.exists(), "the target must not be written");
         // Loader side: take a valid saved v4 body, drop its (all-zero)
-        // trailing section 8 and append one whose FIRST payload word is NaN
-        // — the same non-finite rejection the other sections get, exercised
-        // for section 8 at the raw-bytes level.
+        // trailing section 8 (NOT the checksum that follows it) and INSET
+        // a rewritten one whose FIRST payload word is NaN — the same
+        // non-finite rejection the other sections get, exercised for
+        // section 8 at the raw-bytes level.
         let p2 = tmp_path("hbias_body_src");
         let clean = Model::new_random(topo.clone(), 39, Meta::default());
         clean.save(&p2).unwrap();
         let bytes_full = std::fs::read(&p2).unwrap();
         std::fs::remove_file(&p2).unwrap();
         let offs_full = section_offsets(&bytes_full);
-        let (_, off8_full, _) = *offs_full.last().expect("sections present");
+        let (_, off8_full, _) = *offs_full
+            .iter()
+            .find(|(id, _, _)| *id == SEC_HBIAS)
+            .expect("section 8 present");
+        let (_, offc_full, _) = *offs_full.last().expect("the checksum trails");
+        assert_eq!(offc_full, off8_full + 8 + topo.hidden_total() as usize * 4, "fixture premise: the checksum directly follows section 8");
         let mut b = bytes_full[..off8_full].to_vec();
         b.extend_from_slice(&SEC_HBIAS.to_le_bytes());
         b.extend_from_slice(&(topo.hidden_total() as u32).to_le_bytes());
@@ -3158,6 +3505,11 @@ mod tests {
         for _ in 1..topo.hidden_total() as usize {
             b.extend_from_slice(&0.0f32.to_le_bytes());
         }
+        // The untouched checksum section rides after the spliced NaN body
+        // (its digest no longer matches the tampered payload — the
+        // non-finite check fires FIRST, at section-parse time, which is
+        // the point of this fixture).
+        b.extend_from_slice(&bytes_full[offc_full..]);
         let p3 = tmp_path("hbias_nan_load");
         std::fs::write(&p3, &b).unwrap();
         let r = Model::load(&p3);
@@ -3167,5 +3519,305 @@ mod tests {
             msg.contains(&format!("non-finite float in section {SEC_HBIAS}")),
             "{msg}"
         );
+    }
+
+    // ---------- v4 integrity checksum (section 9) + cursor bound-check ----
+
+    #[test]
+    fn fnv1a64_canonical_vectors() {
+        // The checksum algorithm is pinned against the canonical FNV-1a 64
+        // test vectors (the published draft-eastlake-fnv vectors; "" must
+        // return the offset basis itself) — an external verifier can
+        // reproduce every file digest from this constant pair alone.
+        assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a64(b"foobar"), 0x8594_4171_f739_67e8);
+    }
+
+    #[test]
+    fn checksum_roundtrip_always_emitted_and_bit_exact() {
+        // (a) The writer ALWAYS appends the checksum section (the t7
+        // l2_wout always-emit/optional-read shape): for state-less AND
+        // state-carrying files the section id list ends [.., 8, 9], the
+        // frame is exactly [u32 9][u32 2][u64le], the file ends with it,
+        // and the STORED digest equals fnv1a64 over the exact protected
+        // byte range the loader re-hashes (`checksum_protected_range`).
+        let topo = small_topo();
+        for with_state in [false, true] {
+            let mut model = Model::new_random(topo.clone(), 45, Meta::default());
+            if with_state {
+                model.state = Some(state_blob(&topo, 1));
+            }
+            let p = tmp_path("cksum_rt");
+            model.save(&p).unwrap();
+            let back = Model::load(&p).unwrap_or_else(|e| panic!("load: {e}"));
+            // The roundtrip stays bit-exact (checksum presence adds bytes,
+            // never changes values).
+            assert_eq!(back.topology, model.topology);
+            assert_eq!(back.meta, model.meta);
+            assert_bits_eq(&model.weights, &back.weights);
+            assert_bits_eq(&model.wout, &back.wout);
+            assert_bits_eq(&model.bias, &back.bias);
+            assert_bits_eq(&model.fb, &back.fb);
+            assert_bits_eq(&model.hbias, &back.hbias);
+            if with_state {
+                let st = model.state.as_ref().unwrap();
+                let got = back.state.as_ref().expect("state survives");
+                assert_eq!(got.batch, st.batch);
+                assert_eq!(got.cursor, st.cursor);
+                assert_eq!(got.corpus_len, st.corpus_len);
+                assert_eq!(got.neur, st.neur, "neur words bit-exact");
+                assert_bits_eq(&st.y, &got.y);
+                assert_bits_eq(&st.x1in, &got.x1in);
+                assert_bits_eq(&st.epsa, &got.epsa);
+            }
+
+            let bytes = std::fs::read(&p).unwrap();
+            std::fs::remove_file(&p).unwrap();
+            let offs = section_offsets(&bytes);
+            let (last_id, off_c, last_cnt) = *offs.last().expect("sections present");
+            assert_eq!(last_id, SEC_CHECKSUM, "the checksum section must be last");
+            assert_eq!(last_cnt, 2, "the checksum payload is exactly one u64");
+            assert_eq!(
+                off_c + 8 + last_cnt as usize * 4,
+                bytes.len(),
+                "the checksum frame closes the file"
+            );
+            // Stored digest == recomputed digest over the protected range.
+            let json_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+            let payload_start = 16 + json_len;
+            let digest = fnv1a64(&bytes[payload_start..off_c]);
+            let stored = u64::from_le_bytes(bytes[off_c + 8..off_c + 16].try_into().unwrap());
+            assert_eq!(digest, stored, "stored digest == range digest");
+            // The loader's helper picks the SAME range for its verdict.
+            assert_eq!(
+                checksum_protected_range(&bytes, json_len, off_c),
+                &bytes[payload_start..off_c],
+                "the reader hashes the same byte range the writer hashed"
+            );
+        }
+    }
+
+    #[test]
+    fn checksum_detects_payload_bit_flip_and_digest_flip() {
+        // (b) ONE flipped bit in a payload byte region (mantissa bit of the
+        // first weights word — the flipped f32 stays finite, so the load
+        // reaches the CHECKSUM verdict, not a non-finite rejection) is a
+        // hard error naming the file, the section and both digests; a
+        // flipped bit inside the checksum's own u64 storage takes the SAME
+        // verdict path (stored no longer equals the recomputed digest).
+        let topo = small_topo();
+        let model = Model::new_random(topo, 46, Meta::default());
+        let p = tmp_path("cksum_flip_src");
+        model.save(&p).unwrap();
+        let bytes = std::fs::read(&p).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        let json_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let first_weights_byte = 16 + json_len + 8;
+
+        let mut flip = bytes.clone();
+        flip[first_weights_byte] ^= 0x01;
+        let fp = tmp_path("cksum_flip");
+        std::fs::write(&fp, &flip).unwrap();
+        let r = Model::load(&fp);
+        let _ = std::fs::remove_file(&fp);
+        let msg = r.err().expect("a flipped payload bit must be rejected");
+        assert!(msg.contains("checksum mismatch"), "{msg}");
+        assert!(msg.contains("(truncation or corruption)"), "{msg}");
+        assert!(
+            msg.contains(&format!("section {SEC_CHECKSUM}")),
+            "the message names the checksum section: {msg}"
+        );
+        assert!(msg.contains("expected digest"), "{msg}");
+        assert!(msg.contains("stored"), "{msg}");
+        assert!(
+            msg.contains(&fp.display().to_string()),
+            "the message names the file: {msg}"
+        );
+
+        let offs = section_offsets(&bytes);
+        let (last_id, _, _) = *offs.last().expect("sections present");
+        assert_eq!(last_id, SEC_CHECKSUM);
+        let mut flip2 = bytes.clone();
+        let digest_hi_byte = flip2.len() - 1; // the u64's top byte
+        flip2[digest_hi_byte] ^= 0x01;
+        let fp2 = tmp_path("cksum_flip_self");
+        std::fs::write(&fp2, &flip2).unwrap();
+        let r2 = Model::load(&fp2);
+        let _ = std::fs::remove_file(&fp2);
+        let msg2 = r2.err().expect("a flipped digest bit must be rejected");
+        assert!(msg2.contains("checksum mismatch"), "{msg2}");
+    }
+
+    #[test]
+    fn checksum_truncation_single_byte_rejected_whole_section_is_legacy() {
+        // (b, truncation) A single-byte truncation of the file's last bytes
+        // is the classic interrupted-append / trimmed-tail shape: the
+        // checksum frame loses bytes → the section loop's truncated-payload
+        // error fires. Truncating EXACTLY ONE SECTION (the whole checksum
+        // frame, 16 bytes) takes the other enumerated path: the remaining
+        // bytes are byte-identical to a pre-checksum v4 file, so the
+        // OPTIONAL-on-read contract loads with NO verdict (the legacy
+        // absence path, not an error and not a mismatch — pinned honestly).
+        let topo = small_topo();
+        let model = Model::new_random(topo.clone(), 47, Meta::default());
+        let p = tmp_path("cksum_trunc_src");
+        model.save(&p).unwrap();
+        let bytes = std::fs::read(&p).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        let offs = section_offsets(&bytes);
+        let (last_id, off_c, last_cnt) = *offs.last().expect("sections present");
+        assert_eq!(last_id, SEC_CHECKSUM);
+        assert_eq!(off_c + 8 + last_cnt as usize * 4, bytes.len());
+
+        let trunc1 = &bytes[..bytes.len() - 1];
+        let tp = tmp_path("cksum_trunc1");
+        std::fs::write(&tp, trunc1).unwrap();
+        let r = Model::load(&tp);
+        let _ = std::fs::remove_file(&tp);
+        let msg = r.err().expect("a single-byte truncation must be rejected");
+        assert!(
+            msg.contains(&format!("truncated section {SEC_CHECKSUM} payload")),
+            "{msg}"
+        );
+
+        let whole = &bytes[..off_c];
+        let tp2 = tmp_path("cksum_trunc_whole");
+        std::fs::write(&tp2, whole).unwrap();
+        let back = Model::load(&tp2);
+        let _ = std::fs::remove_file(&tp2);
+        let back = back
+            .unwrap_or_else(|e| panic!("the legacy (checksum-less) shape must load: {e}"));
+        assert_bits_eq(&model.weights, &back.weights);
+    }
+
+    #[test]
+    fn legacy_file_without_checksum_section_still_loads() {
+        // (c) The runs/*.lsnn artifact contract: a v4 file the PRE-checksum
+        // writer produced carries NO section 9 — byte-identical to save's
+        // output minus the trailing checksum frame — and MUST still load
+        // (optional on read, the t7 l2_wout old-headers-load precedent;
+        // this is the shape every runs/t1..t10.lsnn artifact has).
+        let topo = small_topo();
+        let mut model = Model::new_random(topo.clone(), 48, Meta::default());
+        model.state = Some(state_blob(&topo, 1));
+        let p = tmp_path("legacy_src");
+        model.save(&p).unwrap();
+        let bytes = std::fs::read(&p).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        let offs = section_offsets(&bytes);
+        let (last_id, off_c, _) = *offs.last().expect("sections present");
+        assert_eq!(
+            last_id, SEC_CHECKSUM,
+            "fixture premise: the current writer emits the checksum"
+        );
+        let legacy = bytes[..off_c].to_vec();
+        let legacy_offs = section_offsets(&legacy);
+        assert!(
+            legacy_offs.iter().all(|(id, _, _)| *id != SEC_CHECKSUM),
+            "fixture premise: no checksum section in the legacy shape"
+        );
+        assert_eq!(
+            legacy_offs.last().map(|(id, _, _)| *id),
+            Some(SEC_HBIAS),
+            "the legacy shape ends at section 8"
+        );
+        let lp = tmp_path("legacy");
+        std::fs::write(&lp, &legacy).unwrap();
+        let back = Model::load(&lp);
+        let _ = std::fs::remove_file(&lp);
+        let back =
+            back.unwrap_or_else(|e| panic!("a pre-checksum v4 file must load: {e}"));
+        assert_eq!(back.topology, model.topology);
+        assert_bits_eq(&model.weights, &back.weights);
+        assert_bits_eq(&model.wout, &back.wout);
+        assert_bits_eq(&model.bias, &back.bias);
+        assert_bits_eq(&model.fb, &back.fb);
+        assert_bits_eq(&model.hbias, &back.hbias);
+        let st = model.state.as_ref().unwrap();
+        let got = back.state.as_ref().expect("the legacy state survives");
+        assert_eq!(got.batch, st.batch);
+        assert_eq!(got.cursor, st.cursor);
+        assert_eq!(got.corpus_len, st.corpus_len);
+    }
+
+    #[test]
+    fn state_cursor_bound_checks() {
+        // (d) Cursor bound-checks: (1) `cursor > 0` with `corpus_len == 0`
+        // is REJECTED (no writer produces that pair — train saves stamp
+        // corpus_len > 0, run/chat saves stamp 0/0 — so it is a truncated
+        // or edited file); (2) `cursor == corpus_len` loads; (3) the RING
+        // shape loads — the cursor is a CUMULATIVE RING BYTE COUNTER, not
+        // an in-corpus offset (train.rs:518 takes `pos0 = cursor` raw and
+        // ring-wraps per window), so `cursor > corpus_len` is the healthy
+        // long-run shape: the runs/t8.lsnn artifact documents cursor
+        // 192000 over a 1357-byte corpus (run_experiments.sh:528,
+        // task.md:563) and is pinned here with those exact numbers.
+        let topo = small_topo();
+        let mut model = Model::new_random(topo.clone(), 49, Meta::default());
+        model.state = Some(state_blob(&topo, 1)); // cursor 1234, corpus_len 5678
+        let p = tmp_path("curbnd_src");
+        model.save(&p).unwrap();
+        let bytes = std::fs::read(&p).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        let json_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        // The section bytes are IDENTICAL under a header splice, so the
+        // checksum still verifies (the header is outside the protected
+        // range BY DESIGN — structural errors fire, digest errors don't).
+        let splice_header =
+            |needle: &str, value: &str, tag: &'static str| -> std::path::PathBuf {
+                let header = std::str::from_utf8(&bytes[16..16 + json_len])
+                    .unwrap()
+                    .to_string();
+                let replaced = header.replacen(needle, value, 1);
+                assert_ne!(
+                    replaced, header,
+                    "fixture premise ({tag}): needle '{needle}' must be present"
+                );
+                let mut buf = Vec::new();
+                buf.extend_from_slice(MAGIC);
+                buf.extend_from_slice(&VERSION.to_le_bytes());
+                buf.extend_from_slice(&(replaced.len() as u32).to_le_bytes());
+                buf.extend_from_slice(replaced.as_bytes());
+                buf.extend_from_slice(&bytes[16 + json_len..]);
+                let path = tmp_path(tag);
+                std::fs::write(&path, &buf).unwrap();
+                path
+            };
+
+        // (1) corpus_len 0 + cursor 1234: the incoherent pair → rejected
+        // with the canonical message shape.
+        let p0 = splice_header("\"corpus_len\":5678", "\"corpus_len\":0", "cur_zero");
+        let r0 = Model::load(&p0);
+        let _ = std::fs::remove_file(&p0);
+        let msg = r0
+            .err()
+            .expect("cursor > 0 with corpus_len == 0 must be rejected");
+        assert!(
+            msg.contains("state: cursor 1234 > 0 but corpus_len is 0"),
+            "{msg}"
+        );
+        assert!(msg.contains("truncated"), "{msg}");
+
+        // (2) cursor == corpus_len: a consistent pair → loads, values ride.
+        let p1 = splice_header("\"corpus_len\":5678", "\"corpus_len\":1234", "cur_eq");
+        let r1 = Model::load(&p1);
+        let _ = std::fs::remove_file(&p1);
+        let ok = r1.unwrap_or_else(|e| panic!("cursor == corpus_len must load: {e}"));
+        let st = ok.state.as_ref().expect("state present");
+        assert_eq!(st.cursor, 1234);
+        assert_eq!(st.corpus_len, 1234);
+
+        // (3) the t8 ring shape verbatim: cursor 192000 > corpus_len 1357
+        // (the planned t11w warm-start fixture) → loads.
+        let p2 = splice_header("\"cursor\":1234,", "\"cursor\":192000,", "cur_t8");
+        let r2 = Model::load(&p2);
+        let _ = std::fs::remove_file(&p2);
+        let ok2 =
+            r2.unwrap_or_else(|e| panic!("cursor 192000 over corpus_len 5678 must load: {e}"));
+        let st2 = ok2.state.as_ref().expect("state present");
+        assert_eq!(st2.cursor, 192000);
+        assert_eq!(st2.corpus_len, 5678);
+        assert!(st2.cursor > st2.corpus_len, "the pinned shape IS cursor > corpus_len");
     }
 }

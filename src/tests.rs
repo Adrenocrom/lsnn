@@ -697,6 +697,70 @@ fn p7b4_reservoir_verdict_branches() {
     assert!(reservoir_verdict(None).contains("n/a"));
 }
 
+// ---- KP-trap logging fixes (task.md "Source fixes") -----------------------
+//
+// Pins for the two 2026-12-19 engine-logging changes:
+//   * `format_drift_l1` — the per-window `drift L1` value's mixed text
+//     (fixed-point at ≥ 9.9995e-4, {:d+.3e}-style scientific below)
+//     stopping the sub-display-precision collapse of sub-1e-4 motion
+//     into `0.0000`;
+//   * `wout_l1_norm` — the absolute L1 mass norm feeding the eval row's
+//     trailing `wout` column (the kp-trap readout-death visibility fix).
+
+/// Exact text of the mixed drift formatter (boundary-adjacent points):
+/// the registered pin values are 0.0, 5.0e-5, 1.0e-3, 2.5 and
+/// 1.2345678e2, plus the formatter's internal 9.9995e-4 boundary.
+#[test]
+fn p9_format_drift_l1_exact_strings() {
+    use crate::train::format_drift_l1;
+
+    // Exactly zero stays exactly zero — but distinguishably from "motion
+    // below precision" NOW (the old {:.4} printed both as 0.0000). Rust's
+    // {:.3e} pads the zero mantissa (three fractional digits; the exponent
+    // is unprefixed/unpadded — `e0`, not `e+0`): the pinned text is the raw
+    // formatter truth.
+    assert_eq!(format_drift_l1(0.0), "0.000e0");
+    // The canonical sub-precision case (task.md: 0.0000 flicker): 5e-5
+    // used to print 0.0000; now 3 significant scientific digits.
+    assert_eq!(format_drift_l1(5.0e-5), "5.000e-5");
+    // Just below the fixed-point boundary: still scientific, keeping the
+    // 4th significant digit the old {:.4} also carried (0.9999e-3 class
+    // was printed 0.0010 there); here 0.001-1e-7 ≈ 9.999e-4 stays
+    // distinguishable from a true 1.0e-3.
+    assert_eq!(format_drift_l1(1.0e-3 - 1e-7 /* 9.999e-4 */), "9.999e-4");
+    // At the fixed-point boundary (9.9995e-4 rounds to 1.00e-3 as
+    // 3-digit sci — the formatter's threshold sits just below it): the
+    // mixed-format crossover is pinned so a future edit to the boundary
+    // is an INTENTIONAL format change, not a silent drift.
+    assert_eq!(format_drift_l1(9.9995e-4), "0.0010");
+    // Plain magnitudes keep the historical {:.4} fixed-point text.
+    assert_eq!(format_drift_l1(0.0011), "0.0011");
+    assert_eq!(format_drift_l1(2.5), "2.5000");
+    // Large values too (the metric can spike; f32 formatting of 123.45678
+    // prints the f32-nearest 4-decimal value).
+    assert_eq!(format_drift_l1(123.45678), "123.4568");
+}
+
+/// The `wout` column's number: absolute L1 (sum of |w|) with f64
+/// accumulation — same convention as the init-drift block's per-family
+/// `l1` and `param_drift_l1`/`drift_stats` (f64 sums, f32 display).
+#[test]
+fn p9_wout_l1_norm_convention() {
+    use crate::train::wout_l1_norm;
+
+    assert_eq!(wout_l1_norm(&[]), 0.0);
+    assert_eq!(wout_l1_norm(&[1.0, -2.0, 3.0, -0.5]), 6.5);
+    // Negative entries' magnitudes only (absolute, not signed) — the
+    // mass norm, not a net; a decaying readout must MONOTONOUSLY shrink
+    // this value regardless of where its negative weights sit.
+    assert_eq!(wout_l1_norm(&[-1.25, -2.25]), 3.5);
+    // f64 accumulation precision: 2^24+1 exact in f64 math (wider than
+    // f32's 24-bit mantissa, which would round 16777217.0 to 16777216.0).
+    assert_eq!(wout_l1_norm(&[1.0, 16_777_216.0]), 16_777_217.0);
+    // NaN-free by construction for the caller's finite readbacks.
+    assert_eq!(wout_l1_norm(&[0.0; 256]), 0.0);
+}
+
 // ---- train.rs helpers mirroring the e2e corpus ---------------------------
 
 /// Corpus "abcabc..." ×40 (360 bytes) used by the e2e tests.

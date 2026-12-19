@@ -298,8 +298,9 @@ build_t7() {
     # t3e's 6034 — the dose's saturated mass walk) with ONLY --l2-wout 0.1
     # added (the decoupled WOUT weight decay — src/gpu.rs:454-467 and
     # shaders.wgsl reduce_out:1102; the former adam_pad1 uniform word, the
-    # uniform stays 96 B via the compile-time assert; verified by 260 passing
-    # tests incl. T40 t40_l2_wout_decoupled_decay_rig_and_engine). Mechanism:
+    # uniform stays 96 B via the compile-time assert; verified by 287
+    # passing tests (re-measured 2026-12-19 audit run) incl. T40
+    # t40_l2_wout_decoupled_decay_rig_and_engine). Mechanism:
     # reduce_out multiplies WOUT by (1 - k) AFTER the Adam update (OUTSIDE
     # the moment math), WOUT ONLY, where k = clamp(eta_out * l2_wout, 0,
     # 0.5) = 0.0025/step ⇒ half-life ≈ 277 steps; per-step WOUT growth from

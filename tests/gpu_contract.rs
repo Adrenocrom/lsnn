@@ -3064,9 +3064,11 @@ fn t19_learnable_hidden_bias() {
                 "T19 (iv): IBIAS[{i}] not bit-identical across the v4 roundtrip"
             );
         }
-        // The v3 splice: drop the trailing section 8, rewrite the version
-        // word to 3 — the loader must yield an all-zero hbias (legacy
-        // zeros-fill, no error).
+        // The v3 splice: drop the trailing non-v3 tail sections (8 = hbias
+        // AND the v4 integrity checksum 9 the writer now ALWAYS appends)
+        // and rewrite the version word to 3 — a legacy v3 file carried
+        // NEITHER, so the loader must yield an all-zero hbias (legacy
+        // zeros-fill, no error, no checksum verdict).
         let p2 = temp_model_path("v3src");
         m_on
             .save(&p2)
@@ -3075,24 +3077,34 @@ fn t19_learnable_hidden_bias() {
         let _ = std::fs::remove_file(&p2);
         let json_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
         let mut pos = 16 + json_len;
+        let mut section8_start = usize::MAX;
         let mut last_section_start = pos;
         while pos < bytes.len() {
+            let id = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
             let count =
                 u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            if id == savefile::SEC_HBIAS {
+                section8_start = pos;
+            }
             last_section_start = pos;
             pos += 8 + count * 4;
         }
+        assert!(section8_start != usize::MAX, "T19 (iv): section 8 present");
+        // The file's LAST section must be the integrity checksum (9) —
+        // the v4 writer's always-emit contract.
         let id = u32::from_le_bytes(
             bytes[last_section_start..last_section_start + 4]
                 .try_into()
                 .unwrap(),
         );
         assert_eq!(
-            id, savefile::SEC_HBIAS,
-            "T19 (iv): the last section must be 8"
+            id, savefile::SEC_CHECKSUM,
+            "T19 (iv): the last section must be the v4 checksum (9)"
         );
-        // v3-splice: everything before section 8 + the version word → 3.
-        let mut v3 = bytes[..last_section_start].to_vec();
+        // v3-splice: everything before section 8 (dropping section 8 AND
+        // the trailing checksum — a legacy v3 file carried neither) + the
+        // version word → 3.
+        let mut v3 = bytes[..section8_start].to_vec();
         v3[8..12].copy_from_slice(&3u32.to_le_bytes());
         let p3 = temp_model_path("v3fix");
         std::fs::write(&p3, &v3).unwrap();
@@ -3304,6 +3316,439 @@ fn t41_batch2_learn_bias_ibias_determinism() {
         "T41 ok (batch-2 learn_bias: 2- + 12-window twin walks bit-identical in W \
          AND IBIAS; IBIAS moved off zero on all four seeds; the batch-major \
          DELBIAS layout pins are live)"
+    );
+}
+
+
+// ---- T42: learn-bias batch-replication invariance (the SEMANTIC pin ------
+//      T41's pins deliberately cannot provide; the sweep-4 gap) -------------
+//
+// T41 pins DETERMINISM + NONZERO MOTION of batch-2 learn-bias, but both of
+// those pins also pass on the historical buggy shapes: a j-major DELBIAS
+// scramble is deterministic at any B and still nonzero, and only the ht×B
+// reduce-race shape is caught by the twin-bit-identity arm. T15(b) pins the
+// batch-MEAN semantics of DELW/DELWOUT/BIASBUF — but its engines run with
+// learn_bias = FALSE, so the IBIAS family has NO batch-mean pin at all
+// (update_ibias/reduce_ibias are never dispatched there).
+//
+// T42 closes the hole with T15(b)'s exact proof shape over the hidden-bias
+// family: feed the SAME byte/target row to EVERY stream — then every
+// stream's e-prop gradient is identical by construction and a correct
+// batch-mean reduce must apply EXACTLY the B=1 update. A B=1 engine runs
+// `row`; a B=8 engine runs `rep` (every stream = row), both from the same
+// deterministic init (asserted bit-identical), with --learn-bias ON:
+//   (a) IBIAS deltas B=8 vs B=1 within T42_IBIAS_TOL (a j-major scramble or
+//       an 8×-duplicated reduce lands far outside),
+//   (b) W + WOUT + readout-bias deltas within T15_ULP_TOL (the
+//       learn-bias-ON × batch>1 combination T15 never exercised),
+//   (c) per-slot stream-k losses identical to the B=1 slot and to each
+//       other (the forward pass is stream-independent on identical rows),
+// in BOTH optimizer arms (SGD + --adam: the Adam arm additionally exercises
+// the M_IBX moment slots reduce_ibias writes at 2·n_out + j / 2·n_out + ht + j —
+// exactly the slots the historical race corrupted).
+// Input block ×16 (T8's recipe) so the [48,32] default init really spikes —
+// ψ at its tent maximum ⇒ the IBIAS delta is far above the tolerance and
+// far below the failure signal (a reverted 8× sum ≈ 8× the delta).
+
+/// T42 fixture: model_with(T14_ETA) with the Input block scaled ×16 (T8's
+/// recipe — the [48,32] default init never spikes unscaled), so the ψ lanes
+/// the DELBIAS = LJ·ψ gradient consumes are genuinely live.
+fn t42_model() -> Model {
+    let mut m = model_with(T14_ETA);
+    let in_syn = topo().hidden[0] as usize * 256;
+    for w in m.weights[..in_syn].iter_mut() {
+        *w *= 16.0;
+    }
+    m
+}
+
+/// T42 IBIAS-family tolerance: the expected |d_B8 − d_B1| is the 8-term f32
+/// fold-rounding error ≈ 7·2⁻²⁴·(8·|d|) ≈ 1.4e-8 at this fixture's delta
+/// scale; a reverted SUM (8× delta) or a scrambled-row mean is orders above.
+const T42_IBIAS_TOL: f32 = 1.0e-7;
+const T42_BATCH: u32 = 8;
+const T42_WINDOW: u32 = 8;
+
+/// T42 helper: the before/after models of ONE arm's two engines (SGD when
+/// `adam` is false; otherwise the `--adam` optimizer plane).
+fn t42_arm(adam: bool) -> Result<(Model, Model, Model, Model), GpuError> {
+    let t = T42_WINDOW as usize;
+    let b = T42_BATCH as usize;
+    let row_bytes = window_bytes(T42_WINDOW, 1);
+    let row_targets = window_targets(T42_WINDOW, 1, 5);
+    // The batch-replicated feed: every stream carries the SAME byte/target
+    // at every step (T15(b)'s identical-rows construction, at B = 8).
+    let mut rep_bytes = Vec::with_capacity(t * b);
+    let mut rep_targets = Vec::with_capacity(t * b);
+    for tt in 0..t {
+        for _bb in 0..b {
+            rep_bytes.push(row_bytes[tt]);
+            rep_targets.push(row_targets[tt]);
+        }
+    }
+    let optim = || gpu::OptimCfg {
+        adam,
+        ..gpu::OptimCfg::default()
+    };
+    let mut e1 = Engine::from_model_cfg(
+        t42_model(),
+        1,
+        T42_WINDOW,
+        0.0,
+        0x_F00D,
+        true,
+        optim(),
+    )?;
+    let before1 = e1.read_model()?;
+    let out1 = e1.run_window(&row_bytes, Some(&row_targets), true)?;
+    let after1 = e1.read_model()?;
+
+    let mut e8 = Engine::from_model_cfg(
+        t42_model(),
+        T42_BATCH,
+        T42_WINDOW,
+        0.0,
+        0x_F00D,
+        true,
+        optim(),
+    )?;
+    let before8 = e8.read_model()?;
+    let out8 = e8.run_window(&rep_bytes, Some(&rep_targets), true)?;
+    let after8 = e8.read_model()?;
+
+    // Premise: the two engines start from a bit-identical model.
+    let bits = |m: &Model| -> Vec<u32> {
+        m.weights
+            .iter()
+            .chain(m.wout.iter())
+            .chain(m.bias.iter())
+            .chain(m.hbias.iter())
+            .map(|f| f.to_bits())
+            .collect()
+    };
+    assert_eq!(
+        bits(&before1),
+        bits(&before8),
+        "T42 premise: the B=1 and B=batch engines must start bit-identical"
+    );
+    // (c) the forward pass on identical rows is stream-independent: every
+    // replicated stream's slot-t loss equals the B=1 slot-t loss (1e-6, the
+    // T7 batch-equivalence convention).
+    for tt in 0..t {
+        for bb in 0..b {
+            assert!(
+                (out8.losses[tt * b + bb] - out1.losses[tt]).abs() <= 1e-6,
+                "T42 (c): slot {tt} stream {bb} loss {} vs B=1 loss {} \
+                 (identical rows must forward-pass identically)",
+                out8.losses[tt * b + bb],
+                out1.losses[tt]
+            );
+        }
+    }
+    Ok((before1, after1, before8, after8))
+}
+
+#[test]
+fn t42_learn_bias_batch_replication_invariance() {
+    let _g = gpu_lock("t42");
+    let mut hbias_sgd: Option<Vec<f32>> = None;
+    for adam in [false, true] {
+        let tag = if adam { "adam" } else { "sgd" };
+        let (b1, a1, b8, a8) = match t42_arm(adam) {
+            Ok(r) => r,
+            Err(GpuError::NoAdapter(s)) => {
+                skip(&GpuError::NoAdapter(s));
+                eprintln!(
+                    "T42 ok (skipped at arm {tag}: no adapter — prior arms already pinned)"
+                );
+                return;
+            }
+            Err(e) => panic!("T42 ({tag}): {e:?}"),
+        };
+        let delta = |after: &Model, before: &Model| -> Vec<f32> {
+            after
+                .hbias
+                .iter()
+                .zip(before.hbias.iter())
+                .map(|(x, y)| x - y)
+                .collect()
+        };
+        let d1 = delta(&a1, &b1);
+        let d8 = delta(&a8, &b8);
+        // Non-vacuity: the IBIAS family is genuinely live (ψ > 0 for the
+        // scaled net's firing / positive-membrane neurons ⇒ DELBIAS ≠ 0).
+        let l1: f32 = d1.iter().map(|&d| d.abs()).sum();
+        assert!(
+            d1.iter().any(|&d| d != 0.0) && l1 > 1e-7,
+            "T42 ({tag}): the B=1 arm did not move IBIAS (L1 = {l1}) — fixture \
+             premise broken (fix the ×16 input scale, not the pin)"
+        );
+        // No clamp masking (T15's sanity convention): a delta touching the
+        // ±0.05 clamp region would let a reverted sum hide inside the clamp.
+        for (i, (&x, &y)) in d8.iter().zip(d1.iter()).enumerate() {
+            assert!(
+                x.abs() < 0.04 && y.abs() < 0.04,
+                "T42 ({tag}): IBIAS delta {x}/{y} at neuron {i} reached the \
+                 ±0.05 clamp region (pin (a) would be clamp-masked)"
+            );
+        }
+        // (a) THE PIN: batch replication invariance of the applied IBIAS —
+        // identical feeds ⇒ the batch-mean reduce must reproduce the B=1
+        // delta (a j-major DELBIAS scramble or an 8× reduce lands ~8× off).
+        for (i, (&x, &y)) in d8.iter().zip(d1.iter()).enumerate() {
+            assert!(
+                (x - y).abs() <= T42_IBIAS_TOL,
+                "T42 ({tag}) (a): IBIAS delta at neuron {i}: B=batch {x} vs \
+                 B=1 {y} — reduce_ibias is not batch-mean-correct (a j-major \
+                 DELBIAS scramble or an over-dispatched reduce is 8× off)"
+            );
+        }
+        // (b) the other learned families ride the same batch-mean reduces;
+        // pin them in the learn-bias-ON × batch>1 combination T15(b) never
+        // combined (its engines ran learn_bias = false).
+        let wdelta = |model: &Model| -> Vec<f32> { model.weights.clone() };
+        let odelta = |model: &Model| -> Vec<f32> { model.wout.clone() };
+        let bdelta = |model: &Model| -> Vec<f32> { model.bias.clone() };
+        for (tag2, fam1, fam8) in [
+            ("W", (wdelta(&b1), wdelta(&a1)), (wdelta(&b8), wdelta(&a8))),
+            ("WOUT", (odelta(&b1), odelta(&a1)), (odelta(&b8), odelta(&a8))),
+            ("OUTBIAS", (bdelta(&b1), bdelta(&a1)), (bdelta(&b8), bdelta(&a8))),
+        ] {
+            for (i, ((&x1, &y1), (&x8, &y8))) in fam1
+                .0
+                .iter()
+                .zip(fam1.1.iter())
+                .zip(fam8.0.iter().zip(fam8.1.iter()))
+                .enumerate()
+            {
+                let d1f = y1 - x1;
+                let d8f = y8 - x8;
+                assert!(
+                    (d8f - d1f).abs() <= T15_ULP_TOL,
+                    "T42 ({tag}) ({tag2}): delta at {i}: B=batch {d8f} vs B=1 {d1f}"
+                );
+            }
+        }
+        if adam {
+            // Arm honesty: the --adam arm must drive the bias through its
+            // OWN moment slots, not re-derive the SGD trajectory.
+            let prev = hbias_sgd.take().expect("the sgd arm always runs first");
+            assert!(
+                prev.iter().zip(d1.iter()).any(|(&x, &y)| x != y),
+                "T42 (arm honesty): the adam arm's IBIAS trajectory must \
+                 differ from the sgd arm's (the optimizer plane is live)"
+            );
+        } else {
+            hbias_sgd = Some(d1);
+        }
+        eprintln!("T42 ({tag}) ok: IBIAS L1 move {l1:.3e}");
+    }
+    eprintln!(
+        "T42 ok (learn-bias batch replication: IBIAS + W/WOUT/OUTBIAS deltas \
+         B=8-identical-rows == B=1 in BOTH optimizer arms; losses stream-invariant)"
+    );
+}
+
+
+// ---- T43: the albert-fingerprint probe (batch-16 learn-bias-on DESCENT) ----
+//
+// The ORIGINAL user-visible bug was not a crash and not a determinism break —
+// it was a TRAINING FINGERPRINT: the batch-16 --learn-bias on --adam on run
+// (output2.txt) pinned at the uniform ceiling (~5.6 ≈ ln 256 + 0.05 on the
+// 1357-byte ring) and ROSE after win 1, while the batch-1 twin descended.
+// T41 pins determinism + motion at B = 2 and T42 pins batch-MEAN semantics
+// (identical-rows B=8 == B=1) — neither answers the empirical question "does
+// a REAL batch-16 learn-bias-on trajectory on the REAL corpus ring descend
+// like batch-1 now". This probe runs three SEPARATE engines on the actual
+// corpus.txt (include_str — 1357 bytes) at albert-shaped hyperparameters
+// (window 64, seed 42, eta 0.01 / eta_out 0.008, --adam on, --kp off, the
+// flagless eta_bias stamp), scaled to a [256,256] net and 60 windows so the
+// suite stays fast:
+//   (a) every arm stays finite;
+//   (b) the ON arms really learn the bias (IBIAS moved off zero) and every
+//       arm DESCENDS: mean(loss, windows 9..15) > mean(loss, windows 55..61)
+//       + T43_DESCENT by a calibrated margin, and the last-6 min is below
+//       the first-6 min − T43_MIN_DROP — the corrupted engine could do
+//       neither (its per-step applied IBIAS was scrambled B-fold garbage:
+//       the loss pinned at the ceiling and rose);
+//   (c) the batch-16 ON arm does not sit a ceiling-gap above the batch-1 ON
+//       twin: last-6-mean(b16 ON) ≤ last-6-mean(b1 ON) + T43_BATCH_GAP.
+// The full per-arm loss curves are dumped to target/t43_albert_fingerprint.txt
+// (house adam_kp-mirror precedent) so the numbers are auditable post-run.
+// Deterministic on a given adapter (fixed-order command stream, process
+// mutex); cross-adapter float noise is ≤ 1e-3, orders below the margins.
+
+const T43_BATCH: u32 = 16;
+const T43_WINDOW: u32 = 64;
+const T43_WINDOWS: u64 = 60;
+
+/// Calibrated descent margin (nats): an albert-shaped healthy run descends
+/// by ≫ this over 60 windows; the corrupted signature was ≤ 0 (flat/rising).
+const T43_DESCENT: f32 = 0.25;
+/// The last-6 min must sit at least this far under the first-6 min.
+const T43_MIN_DROP: f32 = 0.10;
+/// The b16-ON vs b1-ON ceiling gap bound (the corrupted run sat ≥ 1.1 above).
+const T43_BATCH_GAP: f32 = 1.0;
+
+fn t43_corpus() -> Vec<u8> {
+    include_str!("../corpus.txt").as_bytes().to_vec()
+}
+
+/// T43 helper: the train.rs-shaped ring walk (T19's indexing at (t, b)) for
+/// `windows` windows; returns (bytes, targets) per window.
+fn t43_walk(
+    corpus: &[u8],
+    windows: usize,
+    t: usize,
+    b: usize,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut out = Vec::with_capacity(windows);
+    let mut base: usize = 0;
+    for _ in 0..windows {
+        let mut bytes = vec![0u8; t * b];
+        let mut targets = vec![0u8; t * b];
+        for tt in 0..t {
+            for bb in 0..b {
+                bytes[tt * b + bb] = corpus[(base + bb + tt * b) % corpus.len()];
+                targets[tt * b + bb] = corpus[(base + bb + (tt + 1) * b) % corpus.len()];
+            }
+        }
+        base += t * b;
+        out.push((bytes, targets));
+    }
+    out
+}
+
+#[test]
+fn t43_albert_fingerprint_probe() {
+    let _g = gpu_lock("t43");
+    let corpus = t43_corpus();
+    assert!(corpus.len() > (T43_WINDOW * T43_BATCH) as usize);
+    let topo = Topology::from_hidden(&[256, 256], NeuronParams::default()).unwrap();
+
+    let model_for = || -> Model {
+        let mut meta = Meta::default();
+        meta.eta = 0.01;
+        meta.eta_out = 0.008;
+        // The flagless fresh-build stamp (the albert runs predate --eta-bias;
+        // the loader resolution pins eta_bias == eta_out there).
+        meta.eta_bias = 0.008;
+        meta.l2_wout = 0.0;
+        meta.lambda_reg = 0.001;
+        // The albert run's seed (42); the learn-bias gate is an ENGINE
+        // construction flag (from_model_cfg), not meta.
+        Model::new_random(topo.clone(), 42, meta)
+    };
+
+    // One arm: `windows` train.rs-shaped windows on fresh engines; returns
+    // (per-window mean losses, final model).
+    let run_arm = |(batch, learn_bias): (u32, bool)| -> Result<(Vec<f32>, Model), GpuError> {
+        let mut meta_model = model_for();
+        meta_model.meta.batch = batch;
+        meta_model.meta.window = T43_WINDOW;
+        let mut e = Engine::from_model_cfg(
+            meta_model,
+            batch,
+            T43_WINDOW,
+            0.0,
+            0x_F00D,
+            learn_bias,
+            gpu::OptimCfg {
+                adam: true, // the albert run's optimizer: --adam on --kp off
+                ..gpu::OptimCfg::default()
+            },
+        )?;
+        let walk = t43_walk(&corpus, T43_WINDOWS as usize, T43_WINDOW as usize, batch as usize);
+        let mut means = Vec::with_capacity(walk.len());
+        for (bytes, targets) in &walk {
+            let out = e.run_window(bytes, Some(targets), true)?;
+            let n = out.losses.len() as f32;
+            assert!(n > 0.0 && out.losses.iter().all(|&l| l.is_finite()));
+            means.push(out.losses.iter().sum::<f32>() / n);
+        }
+        Ok((means, e.read_model()?))
+    };
+
+    let arms = [
+        ("b16_on", (T43_BATCH, true)),
+        ("b16_off", (T43_BATCH, false)),
+        ("b1_on", (1u32, true)),
+    ];
+    let mut results: Vec<(String, Vec<f32>, Model)> = Vec::new();
+    for (name, arm) in arms {
+        match run_arm(arm) {
+            Ok((means, model)) => results.push((name.to_string(), means, model)),
+            Err(GpuError::NoAdapter(s)) => {
+                skip(&GpuError::NoAdapter(s));
+                eprintln!("T43 ok (skipped at arm {name}: no adapter)");
+                return;
+            }
+            Err(e) => panic!("T43 ({name}): {e:?}"),
+        }
+    }
+
+    // Dump the auditable artifact (adam_kp-mirror precedent).
+    let mut dump = String::from("# T43 albert fingerprint probe ([256,256] scale, corpus.txt, adam on)\n");
+    for (name, means, model) in &results {
+        dump.push_str(&format!(
+            "# arm {name}: IBIAS l1 after = {:.6} (init all zeros)\n",
+            model.hbias.iter().map(|&x| x.abs()).sum::<f32>()
+        ));
+        for (i, l) in means.iter().enumerate() {
+            dump.push_str(&format!("{name} win {:>3} loss {l:.4}\n", i + 1));
+        }
+        let first6: f32 = means[..6].iter().sum::<f32>() / 6.0;
+        let last6: f32 = means[means.len() - 6..].iter().sum::<f32>() / 6.0;
+        dump.push_str(&format!(
+            "# arm {name}: first6 {first6:.4} last6 {last6:.4} descent {:.4}\n",
+            first6 - last6
+        ));
+    }
+    let _ = std::fs::write("target/t43_albert_fingerprint.txt", &dump);
+
+    let summary = |name: &str| -> (f32, f32, f32) {
+        let (_, means, _) = results.iter().find(|(n, _, _)| n == name).unwrap();
+        let first6 = means[..6].iter().sum::<f32>() / 6.0;
+        let last6 = means[means.len() - 6..].iter().sum::<f32>() / 6.0;
+        let min_last = means[means.len() - 6..].iter().cloned().fold(f32::INFINITY, f32::min);
+        let min_first = means[..6].iter().cloned().fold(f32::INFINITY, f32::min);
+        (first6, last6, min_last.min(min_first))
+    };
+    let (first6_off, last6_off, _) = summary("b16_off");
+    let (first6_b1, last6_b1, _) = summary("b1_on");
+    let (first6_b16, last6_b16, _) = summary("b16_on");
+
+    // (a) finiteness is asserted per window above. (b) every arm descends.
+    for (name, first6, last6) in [
+        ("b16_on", first6_b16, last6_b16),
+        ("b16_off", first6_off, last6_off),
+        ("b1_on", first6_b1, last6_b1),
+    ] {
+        assert!(
+            first6 - last6 > T43_DESCENT,
+            "T43 (b): arm {name} did not descend over 60 windows \
+             (first6 {first6:.4} last6 {last6:.4}) — the corrupted-engine \
+             fingerprint (ceiling-pin/rise) reappeared"
+        );
+    }
+    // (b2) the ON arms really learn the bias (the flag is live in both).
+    for (name, _, model) in results.iter() {
+        if name.ends_with("_on") {
+            assert!(
+                model.hbias.iter().any(|&x| x != 0.0),
+                "T43 (b2): arm {name} left IBIAS at its all-zero init (learn-bias not live)"
+            );
+        }
+    }
+    // (c) no ceiling gap between the b16-ON and b1-ON twins.
+    assert!(
+        last6_b16 <= last6_b1 + T43_BATCH_GAP,
+        "T43 (c): b16-ON last6 {last6_b16:.4} sits more than {T43_BATCH_GAP} nats \
+         above b1-ON last6 {last6_b1:.4} — the corrupted-run ceiling gap"
+    );
+    eprintln!(
+        "T43 ok (b16_on {first6_b16:.4}→{last6_b16:.4}; b16_off \
+         {first6_off:.4}→{last6_off:.4}; b1_on {first6_b1:.4}→{last6_b1:.4})"
     );
 }
 

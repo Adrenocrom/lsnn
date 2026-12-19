@@ -78,7 +78,14 @@ struct ChildLog {
 }
 
 /// Parse the printed lines of one `lsnn train` invocation.
-/// Log format: "win {i+1} loss {l:.3} acc {a:.3} drift L1 {d:.4}".
+/// Log format (2026-12-19, task.md "Source fixes"): the drift VALUE is
+/// mixed-format (`format_drift_l1` — scientific below 9.9995e-4, incl. the
+/// zero mantissa "0.000e0", historical {:.4} above) and a TRAILING `wout`
+/// mass pair was appended: "win {i+1} loss {l:.3} acc {a:.3} drift L1 {d}
+/// wout {w:.4}".
+/// This trimmed parser keys `loss`/`acc` by LABEL, so the row change does
+/// not affect it; `loss` stays awk-$4 and `acc` stays awk-$6
+/// (run_experiments.sh gate compatibility).
 fn parse_child_log(stdout: &str) -> ChildLog {
     let mut points = Vec::new();
     let mut baseline = None;
